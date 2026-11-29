@@ -121,12 +121,13 @@ public class WorkerExecutionRouter {
         }
 
         if (engineMode == WorkerEngineType.DEEPSEEK_WORKTREE) {
-            return deepSeekEngine.dispatch(task, account, mode);
+            AccountEntity targetAccount = resolveDeepSeekTargetAccount(account);
+            return deepSeekEngine.dispatch(task, targetAccount, mode);
         }
 
         // HYBRID MODE with sovereign Cranes Homeostasis: DeepSeek -> LOCAL_AGY (never Google Jules)
         if (hasAvailableDeepSeekAccountOrKey()) {
-            AccountEntity targetAccount = account != null ? account : findAvailableDeepSeekAccount().orElse(null);
+            AccountEntity targetAccount = resolveDeepSeekTargetAccount(account);
             try {
                 log.info("WorkerExecutionRouter (HYBRID): Attempting dispatch via sovereign DeepSeek Worktree...");
                 return deepSeekEngine.dispatch(task, targetAccount, mode);
@@ -134,7 +135,7 @@ public class WorkerExecutionRouter {
                 log.warn("Cranes Homeostasis triggered! DeepSeek account {} quota/rate limit error ({}): {}. Falling back to LOCAL_AGY...",
                         targetAccount != null ? targetAccount.getName() : "default", e.getStatusCode(), e.getMessage());
 
-                if (targetAccount != null) {
+                if (isDeepSeekAccount(targetAccount)) {
                     targetAccount.setStatus(AccountStatus.api_blocked);
                     targetAccount.setStatusChangedAt(java.time.Instant.now());
                     accountRepository.save(targetAccount);
@@ -227,9 +228,20 @@ public class WorkerExecutionRouter {
         return findAvailableDeepSeekAccount().isPresent();
     }
 
+    public static boolean isDeepSeekAccount(AccountEntity account) {
+        return account != null && "DEEPSEEK".equalsIgnoreCase(account.getProvider());
+    }
+
+    private AccountEntity resolveDeepSeekTargetAccount(AccountEntity account) {
+        return isDeepSeekAccount(account) ? account : findAvailableDeepSeekAccount().orElse(null);
+    }
+
     public Optional<AccountEntity> findAvailableDeepSeekAccount() {
+        if (accountRepository == null) {
+            return Optional.empty();
+        }
         return accountRepository.findAll().stream()
-                .filter(a -> "DEEPSEEK".equalsIgnoreCase(a.getProvider()))
+                .filter(WorkerExecutionRouter::isDeepSeekAccount)
                 .filter(AccountEntity::isEnabled)
                 .filter(a -> a.getStatus() == AccountStatus.idle)
                 .findFirst();

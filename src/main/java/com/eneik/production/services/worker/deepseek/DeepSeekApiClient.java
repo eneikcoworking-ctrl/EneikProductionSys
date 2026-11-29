@@ -289,7 +289,10 @@ public class DeepSeekApiClient {
     }
 
     private String resolveApiKey(AccountEntity account) {
-        if (account != null && account.getApiKey() != null && !account.getApiKey().isBlank()) {
+        if (account != null
+                && "DEEPSEEK".equalsIgnoreCase(account.getProvider())
+                && account.getApiKey() != null
+                && !account.getApiKey().isBlank()) {
             return account.getApiKey();
         }
         if (settingsService != null) {
