@@ -1,11 +1,11 @@
-# Вердикт Эстетика (2026-11-29 19:49 UTC)
+# Вердикт Эстетика (2026-11-29 22:19 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** коммит `6374cbf7` (WO #18 / Механизм №20, `ClaimService.java` + `ClaimServiceTest.java`), `MANAGER_STATE.md` (16 стр.), `PROGRAMMER_STATE.md` (13 стр.).
+- **Объект аудита:** коммит `d27ce83e` (WO #19 / Механизм №21: `JulesDispatchService.java`, `LocalAgyCliClient.java`, тесты `Gate 19-1..19-5`), `MANAGER_STATE.md` (11 стр.), `PROGRAMMER_STATE.md` (13 стр.).
 - **Форма и анти-нейрослоп:**
-  - Отчёты L1/L2 компактны (<= 16 строк), фактологичны, без декоративной прозы и ритуальных цитат.
-  - Изменение сфокусировано на одном механизме (`ClaimService`), без лишних сервисов, интерфейсов и обёрток; заслоны `Gate 18-1..18-3` локальны и читаемы.
-- **Замечания по вычитанию шума (не блокеры, на следующие такты):**
-  1. **Воркерам L2 (`ClaimService.classifyDispatchFailureCategory`):** проверки `"git worktree"`, `"failed to create worktree"` и `"bare mirror"` полностью поглощаются более широкими `"worktree"` и `"mirror"` в том же `if` — дублирующие ветки стоит вычесть (а широкие `"mirror"`/`"worktree"` лучше сузить до точных сигнатур ошибок, чтобы не маскировать ошибки воркера).
-  2. **Философу L1 (атомарность WO #19):** в `MANAGER_STATE.md` уже отмечены два класса (`JulesDispatchService` + `LocalAgyCliClient`) и упомянут шум `DeepSeekApiClient` `401`. Не расширять WO #19 на ротацию/обработку ключей DeepSeek в том же такте — держать фикс тупика `LOCAL_AGY` минимальным.
-- **Рекомендация:** WO #18 эстетически принят; фокус следующего такта L2 — закрытие WO #19.
+  - Отчёты L1 и L2 уложены в 11–13 строк, фактологичны, без декоративной прозы и ритуальных цитат; L1 удержал фокус WO #19 без расширения на `DeepSeekApiClient`.
+  - В `LocalAgyCliClient` чётко разведены `HttpConnectTimeoutException` (failover на резервный IP) и `HttpTimeoutException` (запрет дублирования принятого `/execute-agy`), без лишних абстракций и обёрток.
+- **Замечания по вычитанию шума (не блокеры):**
+  1. **Воркерам L2 (`JulesDispatchService.isSovereignSessionActive`):** карта `activeSovereignFallbackSessionsByTask` и дозапись fallback-UUID в `activeSovereignSessionIds` избыточны — пока задача в `activeSovereignTaskIds`, проверка уже возвращает `true`, а в `finally` достаточно удалить `activeTaskId`. При следующем касании файла лишнюю карту лучше вычесть.
+  2. **Воркерам L2 (`LocalAgyCliClient`):** при случае вынести `java.time.Duration` / `java.net.http.*` в импорты вместо повторяющихся FQN; учтите, что `Math.max(timeoutSeconds, 360)` принудительно поднимает короткие таймауты до `360s`.
+  3. **Философу L1:** после подтверждения первого живого PR от `LOCAL_AGY` на `eneik-factory-v2` перевести L2 в `STANDBY_ESCALATION_ONLY` и не плодить новые наряды.
