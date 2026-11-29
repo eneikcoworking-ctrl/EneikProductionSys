@@ -730,33 +730,32 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## §23. Work Order #21 (Механизм №23, P0 — Провайдерная изоляция аккаунтов в `WorkerExecutionRouter` и `DeepSeekApiClient.resolveApiKey`, `D002`/`D003`/`D013`/`D008`)
-
-- **Квантование (`GEMINI.md §1` + рекомендация Эстетика `c2fadeb6`):** строго **ОДИН механизм за такт** (только провайдерная изоляция аккаунтов/ключей в `WorkerExecutionRouter` + `DeepSeekApiClient.resolveApiKey`; greenfield `SCOPE_INSUFFICIENT` вынесен в `§24` WO #22, JSON-парсер — в `§25` WO #23; `LOCKED_AUTONOMY` и репозитории продуктов не трогать).
-- **Каузальный диагноз по коду и живым логам (`2026-11-29 22:39–23:22 UTC`):**
-  1. В `WorkerExecutionRouter.java:128–145` в режиме `HYBRID` выполняется `AccountEntity targetAccount = account != null ? account : findAvailableDeepSeekAccount().orElse(null);`. Когда оркестратор передаёт не-`DEEPSEEK` аккаунт (`LOCAL_AGY` / legacy `JULES`, профили `remotecli3..10`), он передаётся в `deepSeekEngine.dispatch(task, targetAccount, mode)`.
-  2. `DeepSeekApiClient.java:291–294` (`resolveApiKey(AccountEntity account)`) слепо возвращает `account.getApiKey()` без проверки `provider == "DEEPSEEK"`, отправляя чужой ключ в `api.deepseek.com` и получая `HTTP 401` (`DeepSeekQuotaExhaustedException`).
-  3. `WorkerExecutionRouter.java:137–141` в `catch (DeepSeekQuotaExhaustedException)` безусловно переводит `targetAccount` (то есть `remotecli3..10`!) в `AccountStatus.api_blocked` и сохраняет в БД, отравляя суверенный пул `LOCAL_AGY` и компилятор вишлистов.
-- **Обязательные изменения L2:**
-  1. **`src/main/java/com/eneik/production/services/worker/WorkerExecutionRouter.java`:**
-     - Ввести предикат `isDeepSeekAccount(AccountEntity account)` (`account != null && "DEEPSEEK".equalsIgnoreCase(account.getProvider())`).
-     - В ветках `HYBRID` (строка 129) и `DEEPSEEK_WORKTREE` (строка 123) выбирать DeepSeek-аккаунт строго как `isDeepSeekAccount(account) ? account : findAvailableDeepSeekAccount().orElse(null)` — никогда не передавать не-`DEEPSEEK` аккаунт в `deepSeekEngine.dispatch(...)`.
-     - В `catch (DeepSeekQuotaExhaustedException e)` (строки 137–141) выставлять `AccountStatus.api_blocked` и сохранять аккаунт **ТОЛЬКО** при `isDeepSeekAccount(targetAccount)`. Не-`DEEPSEEK` аккаунты (`LOCAL_AGY`, `remotecli*`) категорически запрещено переводить в `api_blocked` по ошибке DeepSeek; при фоллбэке в `dispatchLocalAgyOnly(task, account, mode, ...)` исходный `account` передаётся нетронутым.
-  2. **`src/main/java/com/eneik/production/services/worker/deepseek/DeepSeekApiClient.java` (`resolveApiKey`, строки 291–302):**
-     - Защита в глубину (`D003`): читать `account.getApiKey()` **ТОЛЬКО** если `"DEEPSEEK".equalsIgnoreCase(account.getProvider())`; для любых других провайдеров (или `null`-провайдера) переходить к глобальному `settingsService.effectiveValue("deepseek_api_key")` / `DEEPSEEK_API_KEY`.
-  3. **Попперовские тесты-заслоны (`Gate 21-1..21-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
-     - `Gate 21-1`: в режиме `HYBRID` вызов `WorkerExecutionRouter.dispatch(task, localAgyAccount, mode)` (где `provider="LOCAL_AGY"`, `apiKey="non-deepseek-key"`) НЕ передаёт `localAgyAccount` в `deepSeekEngine.dispatch(...)`, а при `DeepSeekQuotaExhaustedException(401)` НЕ переводит `localAgyAccount` в `AccountStatus.api_blocked` (и не вызывает `accountRepository.save(localAgyAccount)`) и корректно уходит в `localAgyEngine.dispatch(task, localAgyAccount, mode)`.
-     - `Gate 21-2`: для подлинного аккаунта с `provider="DEEPSEEK"` при `DeepSeekQuotaExhaustedException(401/429)` гомеостаз Крейна сохранён: аккаунт переводится в `AccountStatus.api_blocked` и сохраняется.
-     - `Gate 21-3`: `DeepSeekApiClient` игнорирует `account.getApiKey()`, если `account.getProvider()` != `"DEEPSEEK"`, и использует `deepseek_api_key` из настроек/env.
-     - `Gate 21-4`: `DennettAutonomyFalsificationTest` остаётся `6/6 green` (плюс 100% green `WorkerExecutionRouterTest` / `DeepSeekApiClientTest`).
-  4. **Живой рантайм:** пересобрать `eneikproductionsys-backend-1` (`docker compose up -d --build backend`), проверить `:8080/actuator/health = UP`, диск `/` `< 70%`, и подтвердить по живым логам отсутствие ложных `DeepSeek quota exhausted (401)` / `api_blocked` для `LOCAL_AGY` аккаунтов.
-  5. **Фиксация:** семантический коммит `fix(d002,d003): isolate non-DeepSeek accounts from DeepSeek dispatch and api_blocked poisoning` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+## §23. Work Order #21 (Механизм №23, P0 — ПРИНЯТО L1 `a2c93c12` / `AESTHETIC_PASS` `e0921993`, 2026-11-29 23:41 UTC)
+- **Статус приёмки:** **ПРИНЯТО L1** — провайдерная изоляция аккаунтов в `WorkerExecutionRouter` (`isDeepSeekAccount` + `resolveDeepSeekTargetAccount`) и `DeepSeekApiClient.resolveApiKey` подтверждена заслонами `Gate 21-1..21-4` (`26/26 green`, `DennettAutonomyFalsificationTest` `6/6 green`) и живым рантаймом (`eneikproductionsys-backend-1` `UP`, `0` ложных `DeepSeek 401`/`api_blocked`, `doneTasks: 4 -> 5`, задача `56786839` -> PR #13). Неблокирующие замечания Эстетика `e0921993` (симметрия fallback `DEEPSEEK -> dispatchLocalAgyOnly`, переиспользование `isDeepSeekAccount`) зафиксированы отдельно, чтобы не нарушать квантование.
 
 ---
 
-## §24. Work Order #22 (Механизм №24, P0 — Очередь после приёмки WO #21: greenfield 1-шаговый ретрай при `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` в `DeepSeekWorktreeExecutionEngine`, `D002`/`D008`/`D013`)
-- **Каузальный диагноз:** в живом логе `23:21:41 UTC` `DeepSeekWorktreeExecutionEngine.java:209–233` на greenfield-задаче `15e68666` (`eneik-factory-v2`) немедленно завершает сессию со `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` на новые файлы, которые задача **просит создать**, без 1-шагового ретрая «создай с нуля» (в отличие от `LocalAgyWorktreeExecutionEngine.java:188–212`), уводя валидные задачи в backoff / `blocked (NEEDS_RECOMPILATION)`.
-- **Статус:** Запланирован следующим тактом строго после приёмки WO #21 (квантование: 1 механизм за такт).
+## §24. Work Order #22 (Механизм №24, P0 — 1-шаговый greenfield retry при `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` в `DeepSeekWorktreeExecutionEngine`, `D002`/`D008`/`D013`)
+
+- **Квантование (`GEMINI.md §1`):** строго **ОДИН механизм за такт** (только `DeepSeekWorktreeExecutionEngine` + тесты; `§25` WO #23 по JSON-парсеру не смешивать; `LOCKED_AUTONOMY` и репозитории продуктов не трогать).
+- **Каузальный диагноз (`DeepSeekWorktreeExecutionEngine.java:189–233`, живой лог `23:21:41 UTC`, task `15e68666`):**
+  - В ветке `response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT`, когда `!poisonedCrossStack && allMissingNonExistent` (задача просит создать новые файлы того же стека, которых ещё нет в репозитории), движок немедленно закрывает сессию со статусом `scope_insufficient` (`SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)`), уводя валидные greenfield-задачи в backoff / `blocked (NEEDS_RECOMPILATION)`.
+- **Обязательные изменения L2 (`src/main/java/com/eneik/production/services/worker/DeepSeekWorktreeExecutionEngine.java`):**
+  1. Перед циклом Multiple Drafts завести ограниченный однократный флаг `boolean greenfieldRetryUsed = false;` (с верхней границей числа попыток `maxAttempts <= 3`, чтобы исключить бесконечные циклы).
+  2. При `response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT`:
+     - **Инвариант безопасности (Механизм №13 / 4B):** если `poisonedCrossStack == true` (`isCrossStackPoisonedScope(missingFiles, repoFiles)`), ретрай **КАТЕГОРИЧЕСКИ ЗАПРЕЩЁН** — немедленный fail-fast с `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT` и `BelnapStatus.FALSE`.
+     - Если `!poisonedCrossStack && allMissingNonExistent && !greenfieldRetryUsed`:
+       - выставить `greenfieldRetryUsed = true;` и при необходимости расширить `maxAttempts` не более чем на `+1` (строго `<= 3`);
+       - отфильтровать безопасные относительные пути из `response.missingFiles()` (без `..`, ведущего `/`, `.git/`) и при непустом `declaredScope` допускать их в scope задачи (чтобы `fileScopeEnforcer.enforce(...)` не отклонил вновь созданные файлы на следующей попытке);
+       - сформировать явный `reflectionFeedback`: запрошенные файлы `response.missingFiles()` ещё не существуют, так как это greenfield-создание — создай их с нуля с полным содержимым и верни `scope_status = "SUFFICIENT"`, не возвращай `SCOPE_INSUFFICIENT` повторно; выполнить `continue`.
+     - Во всех остальных случаях (`greenfieldRetryUsed == true` или `!allMissingNonExistent`) сохранить штатный терминальный выход `scope_insufficient` (`WorkerDispatchResult.failed(...)`).
+  3. **Попперовские тесты-заслоны (`Gate 22-1..22-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 22-1` (greenfield recovery): попытка #1 возвращает `SCOPE_INSUFFICIENT` на несуществующие Java-файлы в `pom.xml`-репо → движок делает ровно 1 greenfield-ретрай с `reflectionFeedback`, попытка #2 возвращает `SUFFICIENT` с созданием этих файлов → патч успешно применяется (и проходит `fileScopeEnforcer`).
+     - `Gate 22-2` (верхняя граница ретрая): если попытка #2 повторно возвращает `SCOPE_INSUFFICIENT` на несуществующие файлы → детерминированный выход `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` после ровно 1 ретрая (2 вызова `deepSeekClient`, без зацикливания).
+     - `Gate 22-3` (сохранение барьера 4B): при `isCrossStackPoisonedScope == true` (например, `app/main.py` в `pom.xml`-репо) движок падает на попытке #1 (`1` вызов, `0` ретраев, `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT`, `BelnapStatus.FALSE`).
+     - `Gate 22-4`: `DennettAutonomyFalsificationTest` остаётся `6/6 green` (плюс 100% green `DeepSeekWorktreeExecutionEngineTest`).
+  4. **Живой рантайм:** пересобрать `eneikproductionsys-backend-1` (`docker compose up -d --build backend`), проверить `:8080/actuator/health = UP`, диск `/` `< 70%`, `0` ошибок старта/регрессий.
+  5. **Фиксация:** семантический коммит `fix(d002,d008): add bounded 1-step greenfield retry on non-existent SCOPE_INSUFFICIENT in DeepSeekWorktreeExecutionEngine` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 
 ---
 
