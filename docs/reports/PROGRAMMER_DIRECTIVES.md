@@ -585,3 +585,33 @@ rounded-2xl, чистая микро-граница, естественная м
 2. Прогнать в Docker Maven (`-m 2g`): `FrozenWishlistConsolidationTest`, `FlywayMigrationValidationTest`, `DennettAutonomyFalsificationTest` (100% green), `ProjectFlowIntegrationTest` / `ProjectFlowServiceTest`, `ClientDeliverableReadinessServiceTest`.
 3. Пересобрать `eneikproductionsys-backend-1`, проверить на живом рантайме `UP`, `0` ошибок старта/Flyway, 3 существующих вишлиста `knowledge-base-crie` не тронуты вручную.
 4. Коммит `feat(d010,d012): accumulate wishlists for frozen projects and consolidate with lineage on unfreeze`, отчёт `<= 20` строк в `docs/reports/PROGRAMMER_STATE.md`.
+
+
+---
+
+## 17. Work Order #15 (Механизм №17, `D003`/`D002`/`D008`): Устранение `H2 22001` на `projects.github_repository_status`, защита от double-fault при провижининге и завершение онбординга `eneik-factory-v2`
+
+**Основание (живой факт из рантайма `2026-11-29` + директива Оператора «Да запускай всё аккуратно»):**
+- При создании продукта `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) `POST /api/projects` создал репозиторий `https://github.com/eneikdru/eneik-factory-v2` (GitHub ID `1476742914`) и запись в `projects`, но финальный `projectRepository.save(saved)` в `ProjectFlowService.createProject` (`lines 394-404`) упал с `H2 22001: Value too long for column "GITHUB_REPOSITORY_STATUS CHARACTER VARYING(512)"` (строка предупреждения о webhook длиной `901` символ).
+- Кроме того, в `catch (Exception e)` (`lines 405-411`) `saved` сохранял грязное поле `githubRepositoryStatus` длиной `901` и повторно падал на `projectRepository.save(saved)` (**double-fault**, `D002 Invalid state`), оставив `repository_url = NULL`, `repo_url = NULL`, `github_repository_id = NULL`, `factory_status = NULL`.
+
+**Философский базис (RAG-корпус):**
+- `SABINA_LEONELLI` (`D003 Contract drift`): контракт схемы БД обязан соответствовать реальному диапазону внешних провижининг-статусов, а граница персистентности обязана валидировать/нормализовать длину без потери диагностики.
+- `KARL_POPPER_01_FALSIFICATION_HARNESS` (`D008 False green`): воспроизводимый тест-заслон на реальной H2 + Flyway `V1..V149` с 901+ символьным `githubRepositoryStatus` и проверкой защиты от double-fault в `catch`.
+
+### 17.1. Обязательные изменения L2 (строго 1 механизм за такт)
+1. **Миграция Flyway `V149__widen_project_provisioning_status_columns.sql`:**
+   - Расширить `projects.github_repository_status` (и `linear_project_status`, если оно также `VARCHAR(512)`) до `VARCHAR(4096)` (или `TEXT`, совместимого с H2 и PostgreSQL).
+   - Идемпотентно завершить онбординг застрявшей записи `eneik-factory-v2` (`id = 'a5e92846-907c-4f8a-ae55-f7f85403e7ab'`), **только если** `repository_url IS NULL`: заполнить `repository_url = 'https://github.com/eneikdru/eneik-factory-v2'`, `repo_url = 'https://github.com/eneikdru/eneik-factory-v2'`, `github_repository_id = '1476742914'`, `github_repository_status = 'created_with_webhook_warning'`, `factory_status = 'ready_with_warnings'` (не трогая `status = 'active'` и остальные проекты).
+2. **Контракт модели и защита от переполнения (`ProjectEntity.java`, `ProjectFactoryService.java`, `ProjectFlowService.java`):**
+   - **Разрешение L1 на хирургическую правку в защищённых файлах:** допускается только обновление `@Column(name = "github_repository_status", length = 4096)` (и безопасное усечение/нормализация статуса до лимита колонки, например `MAX_PROVISION_STATUS_LEN = 4000`, в `ProjectFactoryService` / `ProjectEntity`) и защита от double-fault в `ProjectFlowService.createProject` (`catch`: очищать/безопасно усекать длинные статусные поля перед `save(saved)`). Логику автономии Деннетта и `ProjectStatus` **не трогать** (`DennettAutonomyFalsificationTest` обязан остаться `100% green`).
+3. **Тесты-заслоны (`KARL_POPPER_01_FALSIFICATION_HARNESS`, Docker Maven `-m 2g`):**
+   - Добавить тест-заслон (например, `ProjectProvisioningStatusContractTest.java`):
+     - **Заслон 15-1 (`D003`):** `createProject` / сохранение `ProjectEntity` с `githubRepositoryStatus` длиной `> 901` символов (и `> 4096` символов) на реальной H2 + Flyway `V1..V149` проходит без `SQL 22001`, сохраняет `repositoryUrl`, `repoUrl`, `factoryStatus` и диагностику статуса.
+     - **Заслон 15-2 (`D002` Double-Fault Guard):** при исключении в `projectFactoryService.provision` или ошибке сохранения `catch`-блок `createProject` не падает повторно и фиксирует валидный `factoryStatus = "provision_failed"`.
+     - **Заслон 15-3 (`FlywayMigrationValidationTest` + `DennettAutonomyFalsificationTest`):** `100% green` без ослабления проверок.
+4. **Живая верификация (`docker compose up -d --build backend`):**
+   - Проверить `V149` в логе старта бэкенда (`0` ошибок Flyway/Hikari), `:8080/actuator/health` → `UP`.
+   - Проверить через `GET /api/projects`, что у `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) заполнены `repositoryUrl`, `repoUrl`, `githubRepositoryId = "1476742914"`, `factoryStatus != null`, `status = "active"`.
+   - Ручных правок репозитория `eneik-factory-v2` и других продуктов **не производить**.
+5. **Фиксация:** коммит `fix(d003,d002): widen github_repository_status (V149), guard double-fault and finish eneik-factory-v2 onboarding` + отчёт `<= 20` строк в `docs/reports/PROGRAMMER_STATE.md`.
