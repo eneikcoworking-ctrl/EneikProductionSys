@@ -538,6 +538,9 @@ public class JulesDispatchService {
     @org.springframework.context.annotation.Lazy
     private com.eneik.production.services.worker.WorkerExecutionRouter workerExecutionRouter;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient;
+
     private final java.util.concurrent.ExecutorService sovereignWorkerExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(8);
     private final java.util.Set<UUID> activeSovereignSessionIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -572,6 +575,10 @@ public class JulesDispatchService {
 
     public void setWorkerExecutionRouter(com.eneik.production.services.worker.WorkerExecutionRouter router) {
         this.workerExecutionRouter = router;
+    }
+
+    public void setJudgmentAgentClient(com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient) {
+        this.judgmentAgentClient = judgmentAgentClient;
     }
 
     // 2026-08-14 (bug-hunt sweep): these 4 dispatch(...) overloads all previously carried their own
@@ -3609,7 +3616,7 @@ public class JulesDispatchService {
             return;
         }
         if (!julesFeatureEnabled) {
-            log.info("PR review fallback: skipping Jules reviewer fallback batch ({} item(s)) because GOOGLE_JULES_DECOMMISSIONED.", items.size());
+            dispatchSovereignPrReviewBatch(items);
             return;
         }
         UUID projectId = items.get(0).task().getProject().getId();
@@ -4156,10 +4163,363 @@ public class JulesDispatchService {
     // docs/ENGINEERING_INVARIANTS_CHARTER.md and ReviewConcernEntity). Parses a bare string entry as a
     // "low"-severity concern for backward compatibility with any in-flight verdict written before this
     // schema change - never fails parsing outright over a missing severity field.
-    private record ConcernEntry(String text, String severity) {
+    public record ConcernEntry(String text, String severity) {
     }
 
-    private record ReviewVerdictEntry(int sourceIndex, String verdict, String criticalReason, List<ConcernEntry> concerns) {
+    public record ReviewVerdictEntry(int sourceIndex, String verdict, String criticalReason, List<ConcernEntry> concerns) {
+    }
+
+    public record SovereignDiffMetrics(int linesChanged, int filesChanged, List<String> changedFiles, boolean hasTestChanges) {
+    }
+
+    private static final int SOVEREIGN_PR_REVIEW_DIFF_CHAR_LIMIT = 28_000;
+
+    private static final String SOVEREIGN_PR_REVIEW_SYSTEM_INSTRUCTION = """
+            You are the sovereign automated code reviewer for an autonomous software factory.
+            Review the pull request diff against the task description and acceptance criteria.
+
+            Be lenient by design: work must never stall waiting on style opinions.
+            Block a PR ("verdict": "block") ONLY for genuinely critical defects evidenced in the diff:
+            - a real security vulnerability or hardcoded secrets/credentials,
+            - data loss risk or destructive schema/migration error,
+            - committed generated/build artifacts (target/, node_modules/, coverage/, playwright-report/, .class files) outside .eneik/records/,
+            - missing required tests for an explicit QA/testing task,
+            - an unguarded read-then-save overwriting a terminal lifecycle status reachable from concurrent call sites,
+            - a direct contradiction of the task's stated Acceptance Criteria / DoD.
+            Do NOT block for factory internal records under .eneik/, style preferences, naming, or non-critical suggestions.
+            For non-critical findings, set "verdict": "approve" and list them concisely in "concerns" (at most 3 items).
+
+            Respond ONLY with a single valid JSON object (no markdown commentary outside JSON):
+            {"verdict": "approve", "criticalReason": "", "concerns": [{"text": "short concern", "severity": "low"}]}
+            or
+            {"verdict": "block", "criticalReason": "concrete, specific blocking defect tied to the diff", "concerns": []}
+            """;
+
+    /**
+     * WO #20 (Mechanism #22, D002/D003/D013/D008): Sovereign PR reviewer replacing the decommissioned
+     * Google Jules reviewer fallback batch. Runs network calls (GitHub snapshot, diff fetch,
+     * JudgmentAgentClient, GitHub CI checks) strictly outside any DB transaction (Charter Invariant #11),
+     * then applies the verdict via a short transactional write.
+     */
+    void dispatchSovereignPrReviewBatch(List<PendingFallbackReview> items) {
+        if (items == null || items.isEmpty()) {
+            return;
+        }
+        ProjectEntity project = items.get(0).task() != null ? items.get(0).task().getProject() : null;
+        if (project == null) {
+            log.warn("Sovereign PR review: batch has no project reference; leaving {} item(s) untouched.", items.size());
+            return;
+        }
+        if (judgmentAgentClient == null) {
+            log.warn("Sovereign PR review: JudgmentAgentClient is not configured; leaving {} item(s) in pending_review for next cycle.",
+                    items.size());
+            return;
+        }
+
+        GitHubPullRequestService.PullRequestSnapshot prSnapshot =
+                gitHubPullRequestService.pullRequestSnapshot(project);
+        java.util.Set<String> reviewablePrUrls = reviewablePrUrls(prSnapshot);
+        java.util.Map<String, GitHubPullRequestService.GitHubPullRequest> closedUnmergedByUrl =
+                closedUnmergedByUrl(prSnapshot);
+
+        JulesDispatchService targetProxy = self != null ? self : this;
+
+        for (PendingFallbackReview item : items) {
+            if (item == null || item.task() == null) {
+                continue;
+            }
+            TaskEntity task = item.task();
+            String prUrl = item.prUrl();
+            if (isTerminalTask(task)) {
+                log.info("Sovereign PR review: target task {} is already terminal; skipping obsolete review.",
+                        task.getId());
+                continue;
+            }
+            if (reviewablePrUrls != null && !reviewablePrUrls.contains(prUrl)) {
+                GitHubPullRequestService.GitHubPullRequest closedUnmerged = closedUnmergedByUrl.get(prUrl);
+                if (closedUnmerged != null) {
+                    log.info("Sovereign PR review: PR {} is closed without a merge; settling task {} (§9).",
+                            prUrl, task.getId());
+                    targetProxy.reconcileClosedUnmergedPullRequest(task, closedUnmerged);
+                } else {
+                    log.info("Sovereign PR review: PR {} not found among open, merged, or closed PRs; leaving task {} untouched.",
+                            prUrl, task.getId());
+                }
+                continue;
+            }
+
+            Integer pullNumber = parsePullNumber(prUrl);
+            Optional<String> diffOpt = pullNumber != null
+                    ? gitHubPullRequestService.fetchDiffText(task.getProject(), pullNumber)
+                    : Optional.empty();
+            if (diffOpt.isEmpty() || diffOpt.get().isBlank()) {
+                log.warn("Sovereign PR review: could not fetch diff for task {} (PR {}); leaving pending_review for retry next cycle.",
+                        task.getId(), prUrl);
+                continue;
+            }
+            String diffText = diffOpt.get();
+            String prompt = buildSovereignPrReviewPrompt(task, prUrl, diffText);
+
+            String rawResponse;
+            try {
+                rawResponse = judgmentAgentClient.judgeAsText(prompt, SOVEREIGN_PR_REVIEW_SYSTEM_INSTRUCTION);
+            } catch (Exception e) {
+                log.warn("Sovereign PR review: JudgmentAgentClient threw {} for task {} (PR {}); leaving pending_review for retry next cycle.",
+                        e.getMessage(), task.getId(), prUrl);
+                continue;
+            }
+            if (rawResponse == null || rawResponse.isBlank()) {
+                log.warn("Sovereign PR review: JudgmentAgentClient returned no answer for task {} (PR {}); leaving pending_review for retry next cycle.",
+                        task.getId(), prUrl);
+                continue;
+            }
+
+            ReviewVerdictEntry verdict = parseSovereignReviewVerdict(rawResponse);
+            if (verdict == null) {
+                log.warn("Sovereign PR review: failed to parse structured JSON verdict for task {} (PR {}); leaving pending_review for retry next cycle. Raw prefix: {}",
+                        task.getId(), prUrl, rawResponse.substring(0, Math.min(200, rawResponse.length())));
+                continue;
+            }
+
+            boolean substantiatedBlock = isSubstantiatedBlockVerdict(verdict);
+            String ciStatus = "success";
+            if (!substantiatedBlock && pullNumber != null) {
+                GitHubPullRequestService.PullRequestChecks checks =
+                        gitHubPullRequestService.pullRequestChecks(task.getProject(), pullNumber);
+                if (checks != null && checks.available()) {
+                    ciStatus = checks.successful() ? "success" : "failure";
+                }
+            }
+            SovereignDiffMetrics metrics = extractSovereignDiffMetrics(diffText);
+            targetProxy.applySovereignReviewVerdictToTask(task, prUrl, verdict, ciStatus, metrics);
+        }
+    }
+
+    static String buildSovereignPrReviewPrompt(TaskEntity task, String prUrl, String diffText) {
+        String roleTag = task.getRole() != null ? task.getRole().getTag() : "UNKNOWN";
+        String title = task.getTitle() != null ? task.getTitle() : "";
+        String description = task.getDescription() != null ? task.getDescription() : "";
+        String criteria = task.getAcceptanceCriteria() != null && !task.getAcceptanceCriteria().isBlank()
+                ? task.getAcceptanceCriteria()
+                : "(see task description)";
+        String boundedDiff = boundDiffForSovereignReview(diffText, SOVEREIGN_PR_REVIEW_DIFF_CHAR_LIMIT);
+        return "TASK ID: " + task.getId() + "\n"
+                + "ROLE: " + roleTag + "\n"
+                + "TITLE: " + title + "\n"
+                + "PR URL: " + prUrl + "\n\n"
+                + "TASK DESCRIPTION\n" + description + "\n\n"
+                + "ACCEPTANCE CRITERIA THIS TASK CARRIED\n" + criteria + "\n\n"
+                + "DIFF\n" + boundedDiff;
+    }
+
+    private static String boundDiffForSovereignReview(String diffText, int maxChars) {
+        if (diffText == null || diffText.length() <= maxChars) {
+            return diffText == null ? "" : diffText;
+        }
+        int cut = diffText.lastIndexOf('\n', maxChars);
+        if (cut < maxChars / 2) {
+            cut = maxChars;
+        }
+        return diffText.substring(0, cut)
+                + "\n\n[DIFF TRUNCATED TO " + cut + " OF " + diffText.length()
+                + " CHARS TO FIT JUDGMENT CHANNEL; DO NOT FABRICATE DEFECTS IN OMITTED LINES]";
+    }
+
+    static ReviewVerdictEntry parseSovereignReviewVerdict(String rawResponse) {
+        if (rawResponse == null || rawResponse.isBlank()) {
+            return null;
+        }
+        String trimmed = rawResponse.trim();
+        if (trimmed.startsWith("```")) {
+            int firstNewline = trimmed.indexOf('\n');
+            int lastFence = trimmed.lastIndexOf("```");
+            if (firstNewline > 0 && lastFence > firstNewline) {
+                trimmed = trimmed.substring(firstNewline + 1, lastFence).trim();
+            }
+        }
+        List<String> candidates = new java.util.ArrayList<>();
+        candidates.add(trimmed);
+        int firstBrace = trimmed.indexOf('{');
+        int lastBrace = trimmed.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            String extracted = trimmed.substring(firstBrace, lastBrace + 1);
+            if (!extracted.equals(trimmed)) {
+                candidates.add(extracted);
+            }
+        }
+
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        for (String candidate : candidates) {
+            JsonNode root = tryParseJsonNode(mapper, candidate);
+            if (root == null || !root.isObject()) {
+                continue;
+            }
+            JsonNode verdictNode = root;
+            if (root.has("verdicts") && root.path("verdicts").isArray() && !root.path("verdicts").isEmpty()) {
+                verdictNode = root.path("verdicts").get(0);
+            }
+            String verdict = parseVerdictFailClosed(verdictNode);
+            if (verdict == null) {
+                continue;
+            }
+            String criticalReason = verdictNode.path("criticalReason").asText("");
+            List<ConcernEntry> concerns = parseConcernEntries(verdictNode.path("concerns"));
+            return new ReviewVerdictEntry(0, verdict, criticalReason, concerns);
+        }
+        return null;
+    }
+
+    private static JsonNode tryParseJsonNode(com.fasterxml.jackson.databind.ObjectMapper mapper, String raw) {
+        try {
+            return mapper.readTree(raw);
+        } catch (Exception first) {
+            try {
+                String sanitized = com.eneik.production.services.worker.deepseek.DeepSeekPatchParser
+                        .sanitizeJsonControlChars(raw);
+                return mapper.readTree(sanitized);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+    }
+
+    private static boolean isSubstantiatedBlockVerdict(ReviewVerdictEntry verdict) {
+        return verdict != null
+                && ("block".equalsIgnoreCase(verdict.verdict()) || "reject".equalsIgnoreCase(verdict.verdict()))
+                && verdict.criticalReason() != null
+                && !verdict.criticalReason().isBlank();
+    }
+
+    static SovereignDiffMetrics extractSovereignDiffMetrics(String diffText) {
+        if (diffText == null || diffText.isBlank()) {
+            return new SovereignDiffMetrics(0, 0, List.of(), false);
+        }
+        int linesChanged = 0;
+        List<String> files = new java.util.ArrayList<>();
+        boolean hasTests = false;
+        for (String line : diffText.split("\n")) {
+            if (line.startsWith("+++ b/")) {
+                String path = line.substring("+++ b/".length()).trim();
+                if (!path.isEmpty()) {
+                    files.add(path);
+                    String lower = path.toLowerCase(java.util.Locale.ROOT);
+                    if (lower.contains("test") || lower.contains("spec")) {
+                        hasTests = true;
+                    }
+                }
+            } else if ((line.startsWith("+") && !line.startsWith("+++"))
+                    || (line.startsWith("-") && !line.startsWith("---"))) {
+                linesChanged++;
+            }
+        }
+        return new SovereignDiffMetrics(
+                linesChanged > 0 ? linesChanged : 1,
+                files.isEmpty() ? 1 : files.size(),
+                files,
+                hasTests
+        );
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void applySovereignReviewVerdictToTask(TaskEntity originalTaskParam,
+                                                  String prUrl,
+                                                  ReviewVerdictEntry verdict,
+                                                  String ciStatus,
+                                                  SovereignDiffMetrics diffMetrics) {
+        if (originalTaskParam == null || originalTaskParam.getId() == null || verdict == null) {
+            return;
+        }
+        UUID originalTaskId = originalTaskParam.getId();
+        TaskEntity originalTask = taskRepository.findById(originalTaskId).orElse(originalTaskParam);
+        if (originalTask == null || originalTask.isTerminal()) {
+            log.info("Sovereign PR review: task {} is missing or already terminal; skipping verdict application.", originalTaskId);
+            return;
+        }
+
+        List<JulesSessionEntity> implementerSessions = julesSessionRepository.findByTaskId(originalTaskId);
+        JulesSessionEntity implementerSession = implementerSessions.stream()
+                .filter(s -> prUrl != null && prUrl.equals(s.getPrUrl()))
+                .findFirst()
+                .orElseGet(() -> implementerSessions.stream()
+                        .filter(s -> "pr_opened".equals(s.getStatus()))
+                        .findFirst()
+                        .orElseGet(() -> implementerSessions.stream()
+                                .filter(s -> s.getPrUrl() != null)
+                                .findFirst()
+                                .orElse(null)));
+        if (implementerSession == null) {
+            log.warn("Sovereign PR review: no implementer session found for task {}, discarding verdict", originalTaskId);
+            return;
+        }
+
+        String effectivePrUrl = (prUrl != null && !prUrl.isBlank()) ? prUrl : implementerSession.getPrUrl();
+        if (effectivePrUrl == null || effectivePrUrl.isBlank()) {
+            effectivePrUrl = "https://github.com/" + originalTask.getProject().getRepositoryName() + "/pull/mock-" + originalTaskId;
+        }
+
+        if (isSubstantiatedBlockVerdict(verdict)) {
+            log.warn("Sovereign PR review: task {} (PR {}) blocked by Sovereign Judgment Reviewer - {}",
+                    originalTaskId, effectivePrUrl, verdict.criticalReason());
+            if (!originalTask.isTerminal()) {
+                originalTask.setStatus(com.eneik.production.models.persistence.TaskStatus.blocked);
+            }
+            originalTask.setJulesDispatchStatus("PR review blocked by Sovereign Judgment Reviewer: " + verdict.criticalReason());
+            projectFlowService.clearReviewFallbackNullVerdictRetries(originalTask);
+            taskRepository.save(originalTask);
+
+            implementerSession.setStatus("closed_no_code");
+            implementerSession.setClosedAt(Instant.now());
+            implementerSession.setClosureReason("PR review blocked by Sovereign Judgment Reviewer: " + verdict.criticalReason());
+            julesSessionRepository.save(implementerSession);
+
+            for (ConcernEntry concern : verdict.concerns()) {
+                if (concern.text() != null && !concern.text().isBlank()) {
+                    persistReviewConcern(originalTask, concern);
+                }
+            }
+            return;
+        }
+
+        // Charter Pattern #12 (independent verification, not self-attestation): do not approve
+        // if the mechanical quality gate has not passed.
+        if (!originalTask.isQualityGatePassed()) {
+            log.error("Sovereign PR review: original task {} has NOT passed the quality gate; a "
+                    + "reviewer verdict alone cannot approve it. Leaving pending_review.", originalTaskId);
+            return;
+        }
+
+        com.eneik.production.dto.monitor.PrDataDto prData = new com.eneik.production.dto.monitor.PrDataDto();
+        prData.setCiStatus(ciStatus != null && !ciStatus.isBlank() ? ciStatus : "success");
+        SovereignDiffMetrics effectiveMetrics = diffMetrics != null
+                ? diffMetrics
+                : new SovereignDiffMetrics(120, 4, java.util.Collections.emptyList(), false);
+        prData.setLinesChanged(effectiveMetrics.linesChanged());
+        prData.setFilesChanged(effectiveMetrics.filesChanged());
+        prData.setChangedFiles(effectiveMetrics.changedFiles());
+        prData.setHasTestChanges(effectiveMetrics.hasTestChanges());
+        String remarks = PrReviewEntity.APPROVAL_TOKEN + " Reviewed by Sovereign Judgment Reviewer. "
+                + (verdict.concerns().isEmpty()
+                        ? "No concerns raised."
+                        : verdict.concerns().size() + " concern(s) recorded as follow-up observations.");
+        prData.setDiffSummary(remarks);
+        prReviewPipelineService.onPrOpened(effectivePrUrl, implementerSession.getId(), prData);
+
+        if (!originalTask.isTerminal()) {
+            originalTask.setStatus(com.eneik.production.models.persistence.TaskStatus.review);
+        }
+        projectFlowService.clearReviewFallbackNullVerdictRetries(originalTask);
+        taskRepository.save(originalTask);
+        log.info("Sovereign PR review: task {} (PR {}) approved by Sovereign Judgment Reviewer with {} concern(s) (ciStatus={})",
+                originalTaskId, effectivePrUrl, verdict.concerns().size(), prData.getCiStatus());
+
+        for (ConcernEntry concern : verdict.concerns()) {
+            if (concern.text() == null || concern.text().isBlank()) {
+                continue;
+            }
+            log.info("Poka-yoke: recorded non-blocking review concern for task {} without creating wishlist work: {}",
+                    originalTaskId, concern.text());
+            persistReviewConcern(originalTask, concern);
+        }
     }
 
     private static final java.util.Set<String> RECOGNIZED_VERDICTS = java.util.Set.of("approve", "block", "reject");

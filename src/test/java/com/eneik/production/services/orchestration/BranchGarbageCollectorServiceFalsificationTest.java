@@ -228,6 +228,82 @@ class BranchGarbageCollectorServiceFalsificationTest {
         verify(gitHubPullRequestService, never()).closeSinglePullRequest(any(), any(), anyString());
     }
 
+    @Test
+    @DisplayName("Gate 20-1 (D002/D013): Sovereign PRs on worker/<taskId> with deepseek-/local-agy- sessions are protected from Branch GC")
+    void gate20_1_sovereignWorkerPrsAreProtectedFromOrphanGc() {
+        ProjectEntity project = createProject();
+        UUID deepSeekTaskId = UUID.randomUUID();
+        UUID localAgyTaskId = UUID.randomUUID();
+        UUID localAgyWorktreeToken = UUID.randomUUID();
+        UUID raceTaskId = UUID.randomUUID();
+
+        TaskEntity deepSeekTask = createTask(project, deepSeekTaskId, TaskStatus.pending_review);
+        TaskEntity localAgyTask = createTask(project, localAgyTaskId, TaskStatus.claimed);
+        TaskEntity raceTask = createTask(project, raceTaskId, TaskStatus.claimed);
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId()))
+                .thenReturn(List.of(deepSeekTask, localAgyTask, raceTask));
+
+        // 1. DeepSeek PR on worker/<taskId> with externalSessionId="deepseek-..." (different UUID from taskId)
+        var deepSeekPr = createPr(4, "feat: implement task " + deepSeekTaskId,
+                "worker/" + deepSeekTaskId, Instant.now().minusSeconds(46));
+        // 2. LocalAgy PR on worker/<worktreeToken> with externalSessionId="local-agy-<worktreeToken>" and prUrl not yet persisted
+        var localAgyPr = createPr(5, "feat: implement task " + localAgyTaskId,
+                "worker/" + localAgyWorktreeToken, Instant.now().minusSeconds(20));
+        // 3. Sovereign PR on worker/<taskId> racing before session row is loaded
+        var racePr = createPr(6, "feat: implement task " + raceTaskId,
+                "worker/" + raceTaskId, Instant.now().minusSeconds(10));
+
+        when(gitHubPullRequestService.fetchOpenPullRequests(project))
+                .thenReturn(List.of(deepSeekPr, localAgyPr, racePr));
+
+        JulesSessionEntity deepSeekSession = new JulesSessionEntity();
+        deepSeekSession.setId(UUID.randomUUID());
+        deepSeekSession.setTaskId(deepSeekTaskId);
+        deepSeekSession.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        deepSeekSession.setPrUrl(deepSeekPr.url());
+        deepSeekSession.setStatus("pr_opened");
+        deepSeekSession.setLastProgressAt(Instant.now().minusSeconds(30));
+
+        JulesSessionEntity localAgySession = new JulesSessionEntity();
+        localAgySession.setId(UUID.randomUUID());
+        localAgySession.setTaskId(localAgyTaskId);
+        localAgySession.setExternalSessionId("local-agy-" + localAgyWorktreeToken);
+        localAgySession.setPrUrl(null); // simulates pre-save race window
+        localAgySession.setStatus("running");
+        localAgySession.setLastProgressAt(Instant.now().minusSeconds(15));
+
+        when(julesSessionRepository.findByTaskIdIn(anyList()))
+                .thenReturn(List.of(deepSeekSession, localAgySession));
+
+        int cleaned = service.cleanOrphanedAndStagnatedPullRequests(project);
+
+        assertThat(cleaned).isZero();
+        verify(gitHubPullRequestService, never()).closeSinglePullRequest(any(), any(), anyString());
+        verify(gitHubPullRequestService, never()).deleteBranch(any(), anyString());
+    }
+
+    @Test
+    @DisplayName("Gate 20-2 (D006/D008): Genuinely orphaned PR with no matching task and no session is still closed and deleted")
+    void gate20_2_trulyOrphanedPrWithoutTaskOrSessionIsStillClosedAndDeleted() {
+        ProjectEntity project = createProject();
+        UUID unknownUuid = UUID.randomUUID();
+        var orphanWorkerPr = createPr(88, "Orphaned PR", "worker/" + unknownUuid, Instant.now().minus(10, ChronoUnit.MINUTES));
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of());
+        when(taskRepository.findById(unknownUuid)).thenReturn(Optional.empty());
+        when(julesSessionRepository.findByExternalSessionIdIsNotNull()).thenReturn(List.of());
+        when(julesSessionRepository.findAll()).thenReturn(List.of());
+        when(gitHubPullRequestService.fetchOpenPullRequests(project)).thenReturn(List.of(orphanWorkerPr));
+
+        int cleaned = service.cleanOrphanedAndStagnatedPullRequests(project);
+
+        assertThat(cleaned).isEqualTo(1);
+        verify(gitHubPullRequestService).closeSinglePullRequest(
+                project, orphanWorkerPr, "Branch GC: Orphaned PR without active task");
+        verify(gitHubPullRequestService).deleteBranch(project, "worker/" + unknownUuid);
+    }
+
     private ProjectEntity createProject() {
         ProjectEntity p = new ProjectEntity();
         p.setId(UUID.randomUUID());

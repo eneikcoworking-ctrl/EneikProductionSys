@@ -63,6 +63,10 @@ class JulesDispatchServiceFalsificationTest {
     private JulesSessionRepository julesSessionRepository;
     private TaskRepository taskRepository;
     private ClaimService claimService;
+    private PrReviewPipelineService prReviewPipelineService;
+    private GitHubPullRequestService gitHubPullRequestService;
+    private ProjectFlowService projectFlowService;
+    private ReviewConcernRepository reviewConcernRepository;
     private JulesDispatchService dispatchService;
 
     @BeforeEach
@@ -71,6 +75,10 @@ class JulesDispatchServiceFalsificationTest {
         julesSessionRepository = mock(JulesSessionRepository.class);
         taskRepository = mock(TaskRepository.class);
         claimService = mock(ClaimService.class);
+        prReviewPipelineService = mock(PrReviewPipelineService.class);
+        gitHubPullRequestService = mock(GitHubPullRequestService.class);
+        projectFlowService = mock(ProjectFlowService.class);
+        reviewConcernRepository = mock(ReviewConcernRepository.class);
         TaskConflictRepository taskConflictRepository = mock(TaskConflictRepository.class);
         AccountRepository accountRepository = mock(AccountRepository.class);
 
@@ -88,13 +96,13 @@ class JulesDispatchServiceFalsificationTest {
                 taskConflictRepository,
                 claimService,
                 mock(RoleCapabilityLoader.class),
-                mock(PrReviewPipelineService.class),
+                prReviewPipelineService,
                 mock(MLPredictionServiceClient.class),
                 mock(RoleRepository.class),
-                mock(GitHubPullRequestService.class),
+                gitHubPullRequestService,
                 mock(PrReviewRepository.class),
                 mock(SystemProgressTracker.class),
-                mock(ProjectFlowService.class),
+                projectFlowService,
                 mock(FalsificationCycleService.class),
                 mock(FeatureThreadRepository.class),
                 mock(ClientDeliverableReadinessService.class),
@@ -103,7 +111,7 @@ class JulesDispatchServiceFalsificationTest {
                 mock(WishlistContentSimilarityMatcher.class),
                 mock(SystemSettingsService.class),
                 mock(GeminiContextService.class),
-                mock(ReviewConcernRepository.class),
+                reviewConcernRepository,
                 mock(AccountHealthService.class),
                 sessionLifecycleService,
                 mock(DesignShopCycleRepository.class),
@@ -385,5 +393,159 @@ class JulesDispatchServiceFalsificationTest {
         assertEquals("closed_no_code", polled.getStatus(),
                 "Genuinely orphaned sovereign session after restart must still be closed");
         verify(claimService).releaseClaimToQueue(eq(taskId), contains("Orphaned local sovereign session"));
+    }
+
+    @Test
+    @DisplayName("Gate 20-3 (D002/D013): With julesFeatureEnabled=false, dispatchReviewerFallbackBatch routes via JudgmentAgentClient, writes APPROVAL_TOKEN with real CI status, and moves task to review")
+    void gate20_3_sovereignPrReviewApprovesViaJudgmentAgentClientWhenJulesDecommissioned() {
+        ReflectionTestUtils.setField(dispatchService, "julesFeatureEnabled", false);
+        com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient =
+                mock(com.eneik.production.services.judgment.JudgmentAgentClient.class);
+        dispatchService.setJudgmentAgentClient(judgmentAgentClient);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("eneik-factory-v2");
+
+        UUID taskId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        String prUrl = "https://github.com/eneikdru/eneik-factory-v2/pull/2";
+
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setProject(project);
+        task.setTitle("Persist retrieval decisions for audit");
+        task.setDescription("Implement audit persistence entity and repository");
+        task.setAcceptanceCriteria("Entity persists retrieval decisions with unit tests");
+        task.setStatus(TaskStatus.pending_review);
+        task.setQualityGatePassed(true);
+
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(sessionId);
+        session.setTaskId(taskId);
+        session.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        session.setPrUrl(prUrl);
+        session.setStatus("pr_opened");
+
+        var openPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 2, "feat: implement task " + taskId, "worker/" + taskId, "eneikdru",
+                false, "main", false, java.time.Instant.now());
+        when(gitHubPullRequestService.pullRequestSnapshot(project))
+                .thenReturn(new GitHubPullRequestService.PullRequestSnapshot(true, "eneikdru", "eneik-factory-v2",
+                        List.of(openPr), List.of(), null));
+        when(gitHubPullRequestService.fetchDiffText(project, 2))
+                .thenReturn(java.util.Optional.of("diff --git a/src/Main.java b/src/Main.java\n+++ b/src/Main.java\n+class Main {}\n"));
+        when(gitHubPullRequestService.pullRequestChecks(project, 2))
+                .thenReturn(new GitHubPullRequestService.PullRequestChecks(true, true, "success", "All checks passed"));
+        when(judgmentAgentClient.judgeAsText(anyString(), anyString()))
+                .thenReturn("```json\n{\"verdict\":\"approve\",\"criticalReason\":\"\",\"concerns\":[{\"text\":\"Add javadoc\",\"severity\":\"low\"}]}\n```");
+        when(taskRepository.findById(taskId)).thenReturn(java.util.Optional.of(task));
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(List.of(session));
+
+        dispatchService.dispatchReviewerFallbackBatch(List.of(
+                new JulesDispatchService.PendingFallbackReview(task, prUrl)));
+
+        verify(judgmentAgentClient).judgeAsText(contains("DIFF\n"), anyString());
+        ArgumentCaptor<com.eneik.production.dto.monitor.PrDataDto> prDataCaptor =
+                ArgumentCaptor.forClass(com.eneik.production.dto.monitor.PrDataDto.class);
+        verify(prReviewPipelineService).onPrOpened(eq(prUrl), eq(sessionId), prDataCaptor.capture());
+        assertTrue(prDataCaptor.getValue().getDiffSummary().contains(com.eneik.production.models.persistence.PrReviewEntity.APPROVAL_TOKEN),
+                "Approved sovereign PR must carry canonical PrReviewEntity.APPROVAL_TOKEN");
+        assertEquals("success", prDataCaptor.getValue().getCiStatus());
+        assertEquals(TaskStatus.review, task.getStatus(), "Approved task must transition from pending_review to review");
+        verify(reviewConcernRepository).save(any());
+        verifyNoInteractions(julesApiClient);
+    }
+
+    @Test
+    @DisplayName("Gate 20-4 (D006/D008): Substantiated block verdict from JudgmentAgentClient withholds APPROVAL_TOKEN, blocks task, and makes zero Jules calls")
+    void gate20_4_sovereignPrReviewBlockWithholdsApprovalTokenAndBlocksTaskWithoutJules() {
+        ReflectionTestUtils.setField(dispatchService, "julesFeatureEnabled", false);
+        com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient =
+                mock(com.eneik.production.services.judgment.JudgmentAgentClient.class);
+        dispatchService.setJudgmentAgentClient(judgmentAgentClient);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("eneik-factory-v2");
+
+        UUID taskId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        String prUrl = "https://github.com/eneikdru/eneik-factory-v2/pull/3";
+
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setProject(project);
+        task.setTitle("Configure auth client");
+        task.setStatus(TaskStatus.pending_review);
+        task.setQualityGatePassed(true);
+
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(sessionId);
+        session.setTaskId(taskId);
+        session.setExternalSessionId("local-agy-" + UUID.randomUUID());
+        session.setPrUrl(prUrl);
+        session.setStatus("pr_opened");
+
+        var openPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 3, "feat: auth", "worker/" + taskId, "eneikdru",
+                false, "main", false, java.time.Instant.now());
+        when(gitHubPullRequestService.pullRequestSnapshot(project))
+                .thenReturn(new GitHubPullRequestService.PullRequestSnapshot(true, "eneikdru", "eneik-factory-v2",
+                        List.of(openPr), List.of(), null));
+        when(gitHubPullRequestService.fetchDiffText(project, 3))
+                .thenReturn(java.util.Optional.of("diff --git a/Config.java b/Config.java\n+++ b/Config.java\n+String key = \"sk-secret\";\n"));
+        when(judgmentAgentClient.judgeAsText(anyString(), anyString()))
+                .thenReturn("{\"verdict\":\"block\",\"criticalReason\":\"Hardcoded secret key sk-secret committed in Config.java\",\"concerns\":[]}");
+        when(taskRepository.findById(taskId)).thenReturn(java.util.Optional.of(task));
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(List.of(session));
+
+        dispatchService.dispatchReviewerFallbackBatch(List.of(
+                new JulesDispatchService.PendingFallbackReview(task, prUrl)));
+
+        verify(prReviewPipelineService, never()).onPrOpened(any(), any(), any());
+        assertEquals(TaskStatus.blocked, task.getStatus(), "Substantiated block must transition task to blocked");
+        assertTrue(task.getJulesDispatchStatus().contains("Hardcoded secret key"),
+                "Blocking reason must be recorded on the task");
+        assertEquals("closed_no_code", session.getStatus());
+        verifyNoInteractions(julesApiClient);
+    }
+
+    @Test
+    @DisplayName("Gate 20-3b (D008/Charter #12): Transient JudgmentAgentClient unavailability leaves task in pending_review without false approval")
+    void gate20_3b_transientJudgmentUnavailableLeavesTaskPendingReview() {
+        ReflectionTestUtils.setField(dispatchService, "julesFeatureEnabled", false);
+        com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient =
+                mock(com.eneik.production.services.judgment.JudgmentAgentClient.class);
+        dispatchService.setJudgmentAgentClient(judgmentAgentClient);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("eneik-factory-v2");
+
+        UUID taskId = UUID.randomUUID();
+        String prUrl = "https://github.com/eneikdru/eneik-factory-v2/pull/9";
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setProject(project);
+        task.setStatus(TaskStatus.pending_review);
+        task.setQualityGatePassed(true);
+
+        var openPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 9, "feat: test", "worker/" + taskId, "eneikdru",
+                false, "main", false, java.time.Instant.now());
+        when(gitHubPullRequestService.pullRequestSnapshot(project))
+                .thenReturn(new GitHubPullRequestService.PullRequestSnapshot(true, "eneikdru", "eneik-factory-v2",
+                        List.of(openPr), List.of(), null));
+        when(gitHubPullRequestService.fetchDiffText(project, 9))
+                .thenReturn(java.util.Optional.of("diff --git a/A.java b/A.java\n+++ b/A.java\n+int x = 1;\n"));
+        when(judgmentAgentClient.judgeAsText(anyString(), anyString())).thenReturn(null);
+
+        dispatchService.dispatchReviewerFallbackBatch(List.of(
+                new JulesDispatchService.PendingFallbackReview(task, prUrl)));
+
+        assertEquals(TaskStatus.pending_review, task.getStatus(), "Must remain pending_review for next cycle retry");
+        verify(prReviewPipelineService, never()).onPrOpened(any(), any(), any());
+        verifyNoInteractions(julesApiClient);
     }
 }

@@ -37,6 +37,12 @@ public class BranchGarbageCollectorService {
     // Same trust-window concept JulesDispatchService's own stall detection uses (DAVIDSON_TRUST_WINDOW_MINUTES)
     // - reused here rather than inventing a second number for "how long is silence before we distrust it".
     private static final int STALENESS_TRUST_WINDOW_MINUTES = 60;
+    private static final java.util.regex.Pattern UUID_PATTERN =
+            java.util.regex.Pattern.compile("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})");
+    private static final java.util.Set<String> ACTIVE_SESSION_STATUSES =
+            java.util.Set.of("running", "queued", "revising", "pr_opened", "stuck");
+    private static final java.util.Set<TaskStatus> PROTECTED_SOVEREIGN_TASK_STATUSES =
+            java.util.Set.of(TaskStatus.claimed, TaskStatus.pending_review, TaskStatus.review, TaskStatus.queued, TaskStatus.in_progress, TaskStatus.done);
 
     private final GitHubPullRequestService gitHubPullRequestService;
     private final TaskRepository taskRepository;
@@ -151,15 +157,10 @@ public class BranchGarbageCollectorService {
                     + "rather than guessing which session to cancel", task.getId());
         } else {
             for (JulesSessionEntity session : julesSessionRepository.findByTaskId(task.getId())) {
-                if (!java.util.Set.of("running", "queued", "revising", "pr_opened", "stuck").contains(session.getStatus())) {
+                if (!ACTIVE_SESSION_STATUSES.contains(session.getStatus())) {
                     continue;
                 }
-                String externalId = session.getExternalSessionId();
-                if (externalId == null || externalId.isBlank()) {
-                    continue;
-                }
-                String token = externalId.startsWith("sessions/") ? externalId.substring("sessions/".length()) : externalId;
-                if (token.isBlank() || !branchName.contains(token)) {
+                if (!sessionMatchesBranchOrPullNumber(session, branchName, pullNumber)) {
                     // A different session on the same task - e.g. another still-legitimate PR - not ours to touch.
                     continue;
                 }
@@ -261,46 +262,62 @@ public class BranchGarbageCollectorService {
                 }
             }
 
-            // Token-based evidence, not a guessed clock (2026-07-31, replacing yesterday's own
-            // MIN_PR_AGE_BEFORE_CLEANUP patch): the previous version matched a PR to its owning session by
-            // exact `session.prUrl` string equality - a field that only gets written back to our DB in a
-            // separate round trip AFTER Jules reports pr_opened, racing this very sweep (confirmed live: a
-            // 13-second-old PR with real committed, mergeable work - PR#3, task ff03b176 - was closed by
-            // this exact race before that field had a chance to populate). A fixed N-minute grace period
-            // only worked around the symptom. The session's externalSessionId, by contrast, is written at
-            // dispatch time - before Jules ever pushes a branch or opens a PR - so matching the PR's branch
-            // name against it via the same session-token scheme every other reconciliation path in this
-            // codebase already uses (GitHubPullRequestService.matchesSessionToken) has no such race at all:
-            // by construction, if a PR exists, the session that will eventually own it already does too.
-            Optional<JulesSessionEntity> sessionOpt = projectSessions.stream()
-                    .filter(s -> s.getExternalSessionId() != null && !s.getExternalSessionId().isBlank())
-                    .filter(s -> GitHubPullRequestService.matchesSessionToken(pr, s.getExternalSessionId()))
-                    .findFirst();
+            // WO #20 (Mechanism #22, D002/D003/D013): Ownership predicate covers both legacy Jules token
+            // branches AND sovereign worker branches (DeepSeek `worker/<taskId>`, LocalAgy `worker/<worktreeToken>`,
+            // or exact `session.prUrl` match). Sovereign workers push `worker/<uuid>` while `externalSessionId`
+            // carries `deepseek-<uuid>` / `local-agy-<uuid>`, so legacy `matchesSessionToken` alone falsely
+            // destroyed live sovereign PRs seconds after opening.
+            Optional<JulesSessionEntity> sessionOpt = findOwningSession(pr, projectSessions);
+            UUID workerTaskId = extractUuidFromHeadRef(headRef);
 
+            TaskEntity task = null;
             if (sessionOpt.isPresent()) {
                 JulesSessionEntity session = sessionOpt.get();
-                TaskEntity task = tasksById.get(session.getTaskId());
-                if (task == null) {
+                task = tasksById.get(session.getTaskId());
+                if (task == null && session.getTaskId() != null) {
                     task = taskRepository.findById(session.getTaskId()).orElse(null);
                 }
-                if (task != null) {
-                    if (task.getStatus() == TaskStatus.done) {
-                        continue;
-                    }
-                    // 2026-08-03 (confirmed live risk during philosophical-audit persistent-worker design):
-                    // a persistent worker (compiler/review-fallback/philosophical-audit) deliberately parks
-                    // at pr_opened for long stretches between follow-ups - by design, not stagnation. This
-                    // sweep had no awareness of that at all and would destructively close the PR, delete the
-                    // branch, and re-queue the carrier task the moment STALENESS_TRUST_WINDOW_MINUTES elapsed,
-                    // silently wiping out an in-progress multi-cycle worker (already a live risk for the two
-                    // pre-existing purposes, not just the new one).
-                    if (projectFlowService.isPersistentWorkerCarrierTask(task)) {
-                        continue;
-                    }
+            } else if (workerTaskId != null) {
+                task = tasksById.get(workerTaskId);
+                if (task == null && headRef != null && headRef.startsWith("worker/")) {
+                    task = taskRepository.findById(workerTaskId)
+                            .filter(t -> t.getProject() == null || project.getId().equals(t.getProject().getId()))
+                            .orElse(null);
+                }
+            }
+
+            if (task != null) {
+                if (task.getStatus() == TaskStatus.done) {
+                    continue;
+                }
+                // 2026-08-03 (confirmed live risk during philosophical-audit persistent-worker design):
+                // a persistent worker (compiler/review-fallback/philosophical-audit) deliberately parks
+                // at pr_opened for long stretches between follow-ups - by design, not stagnation. This
+                // sweep had no awareness of that at all and would destructively close the PR, delete the
+                // branch, and re-queue the carrier task the moment STALENESS_TRUST_WINDOW_MINUTES elapsed,
+                // silently wiping out an in-progress multi-cycle worker (already a live risk for the two
+                // pre-existing purposes, not just the new one).
+                if (projectFlowService.isPersistentWorkerCarrierTask(task)) {
+                    continue;
+                }
+                if (sessionOpt.isPresent()) {
+                    JulesSessionEntity session = sessionOpt.get();
                     // Real staleness evidence - the session's own last observed progress - not a status
                     // snapshot alone. A task that is simply still in progress must never be retired just
                     // because its status isn't literally "done" yet.
-                    Instant lastProgress = session.getLastProgressAt() != null ? session.getLastProgressAt() : session.getCreatedAt();
+                    Instant lastProgress = session.getLastProgressAt() != null
+                            ? session.getLastProgressAt()
+                            : (session.getUpdatedAt() != null ? session.getUpdatedAt() : session.getCreatedAt());
+                    boolean stale = lastProgress != null && lastProgress.isBefore(now.minus(Duration.ofMinutes(STALENESS_TRUST_WINDOW_MINUTES)));
+                    if (stale) {
+                        retireAbandonedBranchAndPR(project, task, headRef, pullNumber, "Branch GC: Cleaning stagnated PR #" + pullNumber);
+                        cleaned++;
+                    }
+                    continue;
+                } else if (PROTECTED_SOVEREIGN_TASK_STATUSES.contains(task.getStatus())) {
+                    // Sovereign worker branch `worker/<taskId>` matched directly to an active project task
+                    // (even if session persistence is still in flight or no matching session row was loaded).
+                    Instant lastProgress = task.getUpdatedAt() != null ? task.getUpdatedAt() : task.getCreatedAt();
                     boolean stale = lastProgress != null && lastProgress.isBefore(now.minus(Duration.ofMinutes(STALENESS_TRUST_WINDOW_MINUTES)));
                     if (stale) {
                         retireAbandonedBranchAndPR(project, task, headRef, pullNumber, "Branch GC: Cleaning stagnated PR #" + pullNumber);
@@ -310,9 +327,8 @@ public class BranchGarbageCollectorService {
                 }
             }
 
-            // No session anywhere - past or present - was ever dispatched with a token matching this PR's
-            // branch name. Since a session's token exists from dispatch time onward, this is not a timing
-            // gap: nothing will ever come along later to claim this PR. Genuinely orphaned.
+            // No session anywhere - past or present - and no active sovereign worker task matched this PR.
+            // Genuinely orphaned.
             gitHubPullRequestService.closeSinglePullRequest(project, pr, "Branch GC: Orphaned PR without active task");
             gitHubPullRequestService.deleteBranch(project, headRef);
             log.info("[BRANCH-GC] Retired orphaned PR #{} ('{}') with branch '{}' on project {}", pullNumber, title, headRef, project.getName());
@@ -383,11 +399,7 @@ public class BranchGarbageCollectorService {
         }
         List<OrphanedPrCandidate> candidates = new java.util.ArrayList<>();
         for (var pr : openPrs) {
-            JulesSessionEntity match = candidateSessions.stream()
-                    .filter(s -> s.getExternalSessionId() != null && !s.getExternalSessionId().isBlank())
-                    .filter(s -> GitHubPullRequestService.matchesSessionToken(pr, s.getExternalSessionId()))
-                    .findFirst()
-                    .orElse(null);
+            JulesSessionEntity match = findOwningSession(pr, candidateSessions).orElse(null);
             if (match == null || !ORPHANED_CANDIDATE_SESSION_STATUSES.contains(match.getStatus())) {
                 continue;
             }
@@ -407,5 +419,123 @@ public class BranchGarbageCollectorService {
             candidates.add(new OrphanedPrCandidate(task.getId(), pr.number(), pr.url(), pr.headRef(), match.getStatus(), task));
         }
         return candidates;
+    }
+
+    private static Optional<JulesSessionEntity> findOwningSession(
+            GitHubPullRequestService.GitHubPullRequest pr,
+            List<JulesSessionEntity> sessions) {
+        if (pr == null || sessions == null || sessions.isEmpty()) {
+            return Optional.empty();
+        }
+        java.util.Comparator<JulesSessionEntity> sessionPreference =
+                java.util.Comparator
+                        .comparing((JulesSessionEntity s) -> ACTIVE_SESSION_STATUSES.contains(s.getStatus()))
+                        .thenComparing(
+                                s -> s.getLastProgressAt() != null
+                                        ? s.getLastProgressAt()
+                                        : (s.getUpdatedAt() != null ? s.getUpdatedAt() : s.getCreatedAt()),
+                                java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder()));
+
+        // 1. Exact PR URL match (most specific when session.prUrl has already been persisted)
+        if (pr.url() != null && !pr.url().isBlank()) {
+            Optional<JulesSessionEntity> byPrUrl = sessions.stream()
+                    .filter(s -> s != null && pr.url().equals(s.getPrUrl()))
+                    .max(sessionPreference);
+            if (byPrUrl.isPresent()) {
+                return byPrUrl;
+            }
+        }
+
+        // 2. Legacy Jules session token match (backward compatible with all existing token-named branches)
+        Optional<JulesSessionEntity> byLegacyToken = sessions.stream()
+                .filter(s -> s != null && s.getExternalSessionId() != null && !s.getExternalSessionId().isBlank())
+                .filter(s -> GitHubPullRequestService.matchesSessionToken(pr, s.getExternalSessionId()))
+                .max(sessionPreference);
+        if (byLegacyToken.isPresent()) {
+            return byLegacyToken;
+        }
+
+        // 3. Sovereign session token match (e.g. externalSessionId = "local-agy-<uuid>" / "deepseek-<uuid>"
+        //    against headRef = "worker/<uuid>")
+        String headRef = pr.headRef();
+        if (headRef != null && !headRef.isBlank()) {
+            Optional<JulesSessionEntity> bySovereignToken = sessions.stream()
+                    .filter(s -> s != null && s.getExternalSessionId() != null && !s.getExternalSessionId().isBlank())
+                    .filter(s -> {
+                        String sovereignToken = extractSovereignSessionToken(s.getExternalSessionId());
+                        return sovereignToken != null && headRef.contains(sovereignToken);
+                    })
+                    .max(sessionPreference);
+            if (bySovereignToken.isPresent()) {
+                return bySovereignToken;
+            }
+        }
+
+        // 4. Sovereign worker branch `worker/<taskId>` (or embedded task UUID) matched against session.taskId
+        UUID workerTaskId = extractUuidFromHeadRef(headRef);
+        if (workerTaskId != null) {
+            return sessions.stream()
+                    .filter(s -> s != null && workerTaskId.equals(s.getTaskId()))
+                    .max(sessionPreference);
+        }
+        return Optional.empty();
+    }
+
+    private static boolean sessionMatchesBranchOrPullNumber(JulesSessionEntity session, String branchName, Integer pullNumber) {
+        if (session == null || branchName == null || branchName.isBlank()) {
+            return false;
+        }
+        if (pullNumber != null && pullNumber > 0 && session.getPrUrl() != null
+                && session.getPrUrl().endsWith("/pull/" + pullNumber)) {
+            return true;
+        }
+        String externalId = session.getExternalSessionId();
+        if (externalId != null && !externalId.isBlank()) {
+            String token = externalId.startsWith("sessions/") ? externalId.substring("sessions/".length()) : externalId;
+            if (!token.isBlank() && branchName.contains(token)) {
+                return true;
+            }
+            String sovereignToken = extractSovereignSessionToken(externalId);
+            if (sovereignToken != null && branchName.contains(sovereignToken)) {
+                return true;
+            }
+        }
+        return session.getTaskId() != null && branchName.equals("worker/" + session.getTaskId());
+    }
+
+    private static String extractSovereignSessionToken(String externalSessionId) {
+        if (externalSessionId == null || externalSessionId.isBlank()) {
+            return null;
+        }
+        String trimmed = externalSessionId.trim();
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        String suffix = null;
+        if (lower.startsWith("local-agy-")) {
+            suffix = trimmed.substring("local-agy-".length()).trim();
+        } else if (lower.startsWith("deepseek-")) {
+            suffix = trimmed.substring("deepseek-".length()).trim();
+        }
+        return (suffix != null && suffix.length() >= 8) ? suffix : null;
+    }
+
+    private static UUID extractUuidFromHeadRef(String headRef) {
+        if (headRef == null || headRef.isBlank()) {
+            return null;
+        }
+        if (headRef.startsWith("worker/")) {
+            String suffix = headRef.substring("worker/".length()).trim();
+            try {
+                return UUID.fromString(suffix);
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        java.util.regex.Matcher matcher = UUID_PATTERN.matcher(headRef);
+        if (matcher.find()) {
+            try {
+                return UUID.fromString(matcher.group(1));
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return null;
     }
 }
