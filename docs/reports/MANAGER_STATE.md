@@ -1,12 +1,12 @@
 # STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER
 
-- **Время выдачи наряда L1:** `2026-11-29 15:39 UTC` (одобрено Оператором Дмитрием Ефремовым — старт Шага 0 Фабрики 2.0).
-- **Ресурсы хоста (гигиена L0 выполнена):** диск `/` = **69%** (`< 70%`, `12G` avail после `docker builder prune -a -f`, `700.5MB` очищено), RAM `1.0Gi` avail; `:8080` `UP`, `eneik-autonomous-factory.service` активен (`pending_stage=l2`).
-- **Активный такт L2 — Work Order #15 (Механизм №17, `D003`/`D002`/`D008`, `docs/reports/PROGRAMMER_DIRECTIVES.md` §17):**
-  - **Цель:** устранить блокер онбординга `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) — `H2 22001` на `projects.github_repository_status VARCHAR(512)` (901 симв.) и double-fault в `ProjectFlowService.createProject` (`catch`).
-  - **Требования:**
-    1. Миграция `V149__widen_project_provisioning_status_columns.sql`: расширить `github_repository_status` (и `linear_project_status`) до `VARCHAR(4096)` + идемпотентно дозаполнить `repository_url`, `repo_url`, `github_repository_id='1476742914'`, `github_repository_status`, `factory_status` для `a5e92846-907c-4f8a-ae55-f7f85403e7ab` (только если `repository_url IS NULL`).
-    2. Обновить `@Column` в `ProjectEntity`, добавить безопасное усечение/нормализацию статусных полей в `ProjectFactoryService`/`ProjectEntity` и защиту от double-fault в `ProjectFlowService.createProject` (`catch`). Логику автономии Деннетта не ослаблять (`DennettAutonomyFalsificationTest` 100% green).
-    3. Попперовские заслон-тесты (`D008`) в Docker Maven (`-m 2g`): 901+ и 4096+ символов статуса, double-fault guard, `FlywayMigrationValidationTest`, `DennettAutonomyFalsificationTest`.
-    4. Пересобрать `backend`, проверить в живом `/api/projects`, что `eneik-factory-v2` получил `repositoryUrl = https://github.com/eneikdru/eneik-factory-v2` и `factoryStatus != null`. Ручных правок репозиториев продуктов нет.
-- **Следующий этап после приёмки L1 по WO #15:** подача первого продуктового вишлиста **`EWO-01`** в `eneik-factory-v2` строго через штатный конвейер `LOCAL_AGY`.
+- **Время обновления L1:** `2026-11-29 16:19 UTC` (директива Оператора: **«Полный автопилот»** — Management by Exception, пакет `EWO-01..EWO-05` утверждён целиком).
+- **Приёмка WO #15 (Механизм №17, коммит `48b84c9c`):** **ПРИНЯТ** (`29/29 green` в Docker Maven `-m 2g`, `DennettAutonomyFalsificationTest` `6/6`, `AESTHETIC_PASS` от `16:11 UTC`, `V149` применена в живом рантайме, `eneik-factory-v2` онбордирован: `repositoryUrl = https://github.com/eneikdru/eneik-factory-v2`, `factoryStatus = ready_with_warnings`, `status = active`). Замечания Эстетика по дублированию нормализации и магическим числам `128/512` приняты к сведению (не блокеры).
+- **Продуктовый конвейер (`eneik-factory-v2`):**
+  - `entity_leak_guard.py` → **`CLEAN (0 leaks)`**.
+  - Первый продуктовый вишлист **`[EWO-01]`** подан в штатный конвейер `POST /api/wishlist` (`id = 7c7ada6f-d12f-4f30-a2f4-db3d09755f5d`, `HTTP 201`, `source=client`), ручных правок продукта нет.
+- **Ресурсы хоста (L0):** диск `/` = **69%** (`12G` avail, `< 70%`), RAM `827Mi` avail, `:8080/actuator/health` → `UP`.
+- **Активный такт L2 — Work Order #16 (Механизм №18, `D013`/`D006`/`D008`, `docs/reports/PROGRAMMER_DIRECTIVES.md` §18):**
+  - **Цель:** реализовать детерминированный автономный фидер и сторож очереди `EWO-01..EWO-05` (`scripts/ewo_autopilot_feeder.py` + `scripts/test_ewo_autopilot_feeder.py`) без правок `LOCKED_AUTONOMY` файлов и без ручного вмешательства в продукты.
+  - **Требования:** стоп-краны Бучак (`entity_leak_guard > 0`, диск `>= 78%`, `:8080` down, 3 подряд stall), идемпотентная авто-подача `EWO-(N+1)` после закрытия `EWO-N`, генерация дайджеста `docs/reports/AUTOPILOT_DIGEST.md`, 5 unit-тестов (`python3 -m unittest`) и живая проверка `--dry-run`.
+- **Автономный курс далее:** после приёмки WO #16 (и активации таймера фидера) вся очередь `EWO-01..EWO-05` идёт полностью автономно; Оператора беспокоить только при срабатывании стоп-крана Класса C (`OPERATOR_DIRECTIVES.md`).
