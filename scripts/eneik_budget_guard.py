@@ -126,7 +126,12 @@ def _load_unlocked(now: float | None = None) -> dict[str, Any]:
                     return fresh
                 merged = _empty_state(day)
                 merged.update(data)
-                merged["limits"] = {**DEFAULT_LIMITS, **(data.get("limits") or {})}
+                limits = {**DEFAULT_LIMITS, **(data.get("limits") or {})}
+                if "ENEIK_RELAY_DAILY_TICKS" in os.environ:
+                    limits["relay_daily_ticks"] = int(os.environ["ENEIK_RELAY_DAILY_TICKS"])
+                if "ENEIK_RELAY_COOLDOWN_SEC" in os.environ:
+                    limits["relay_cooldown_sec"] = int(os.environ["ENEIK_RELAY_COOLDOWN_SEC"])
+                merged["limits"] = limits
                 merged["agy_accounts"] = dict(data.get("agy_accounts") or {})
                 return merged
         except Exception:
@@ -334,6 +339,27 @@ def mark_agy_limit(profile: str, reason: str = "429_resource_exhausted", cooldow
     _with_lock(_op)
 
 
+def clear_agy_limit(profile: str) -> None:
+    def _op(st):
+        accs = st.setdefault("agy_accounts", {})
+        acc_info = accs.get(profile)
+        if not acc_info:
+            return None, False
+        if (
+            acc_info.get("status") == "ok"
+            and float(acc_info.get("exhausted_until", 0.0)) == 0.0
+            and not acc_info.get("last_error")
+            and not acc_info.get("limit_type")
+        ):
+            return None, False
+        acc_info["status"] = "ok"
+        acc_info["exhausted_until"] = 0.0
+        acc_info["last_error"] = ""
+        acc_info["limit_type"] = ""
+        return None, True
+    _with_lock(_op)
+
+
 def get_agy_account_status(profile: str) -> dict[str, Any]:
     st = get_status()
     now = time.time()
@@ -393,9 +419,6 @@ def check_relay_budget(now: float | None = None) -> tuple[str, int, str]:
     max_ticks = int(limits["relay_daily_ticks"])
     if ticks >= max_ticks:
         return "daily_cap", 600, f"relay_daily_cap({ticks}/{max_ticks})"
-    agy_ok, agy_reason = can_use_agy(source="factory_relay")
-    if not agy_ok:
-        return "daily_cap", 600, agy_reason
     last_ts = float(st.get("last_relay_tick_ts", 0.0))
     cd = int(limits["relay_cooldown_sec"])
     if last_ts > 0 and (now - last_ts) < cd:

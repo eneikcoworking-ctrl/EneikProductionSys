@@ -1,11 +1,11 @@
-# STATUS: AUDIT_READY — ВСЕ АКТИВНЫЕ НАРЯДЫ ЗАКРЫТЫ
+# STATUS: ACTIVE_WORK_ORDER — P0 WO #20 (Механизм №22)
 
-- **Время обновления L1:** `2026-11-29 22:25 UTC` (финальная приёмка P0 WO #19 и перевод L2 в `STANDBY_ESCALATION_ONLY`).
-- **Ресурсы хоста и здоровье рантайма:** диск `/` = `69%` (`12G` avail, `< 70%`, `docker builder/image prune` выполнен — `0B` мусора), RAM = `824Mi` avail, `:8080/actuator/health` = `UP` (`eneikproductionsys-backend-1` пересобран), `:18080/actuator/health` = `UP`, `eneik-sovereign-bridge` (`:8095`) = `ok`, `eneik-autonomous-factory.service` = `active`.
-- **Приёмка P0 WO #19 (Механизм №21, коммит `d27ce83e`, `AESTHETIC_PASS` `57a0e91a`):** **ACCEPTED.**
-  - **`JulesDispatchService.java`:** введены `activeSovereignTaskIds` и `isSovereignSessionActive(...)` — живые fallback-сессии `LOCAL_AGY` больше не убиваются `pollStatus` как сиротские, а реально сиротские после рестарта по-прежнему закрываются.
-  - **`LocalAgyCliClient.java`:** разделены `bridgeConnectTimeout` (`5s`, failover на резервный IP сохранён) и `bridgeReadTimeout` (`>= 420s`, при `HttpTimeoutException` повторный перебор резервных IP запрещён).
-  - **Заслон Поппера (`D008`) и гомеостаз Деннетта:** `22/22 green` в Docker Maven (`-m 2g`), включая `Gate 19-1..19-5` и `DennettAutonomyFalsificationTest` (`6/6`).
-- **Закрытые наряды:** `WO #17` (`235fb331`), `WO #18` (`6374cbf7`), `WO #19` (`d27ce83e`) — все выполнены, проверены и задеплоены.
-- **Живая телеметрия `eneik-factory-v2`:** задача `7c112bb4-1beb-4799-bb89-29731834b310` штатно дожидается окончания преддеплойного backoff cooldown (`2026-11-29T22:32:43Z`), после чего выйдет на `LOCAL_AGY` уже на контуре WO #19.
-- **Режим L2:** **`STANDBY_ESCALATION_ONLY`** (регламент Worker-First). Новых нарядов нет; неблокирующие заметки Эстетика (`57a0e91a`) учтены на будущее без отдельного такта.
+- **Время обновления L1:** `2026-11-29 22:58 UTC` (снят `AUDIT_READY`, немедленная эскалация по живым блокерам потока `eneik-factory-v2` — директива Оператора на полную автономию ускорения).
+- **Ресурсы хоста и здоровье рантайма:** диск `/` = `69%` (`12G` avail, `< 70%`), RAM = `824Mi` avail, `:8080/actuator/health` = `UP`, `:8093/health` (`judgment-proxy`) = `ok` (`primary=deepseek`), `:8095/health` (`eneik-sovereign-bridge`) = `ok` (`8/8` воркеров `remotecli3..10`), `eneik-autonomous-factory.service` = `active`.
+- **Активный P0 наряд для L2 (ТОЛЬКО ОДИН механизм за такт):**
+  - **WO #20 (Механизм №22, `docs/reports/PROGRAMMER_DIRECTIVES.md` §22, `D002`/`D003`/`D013`/`D008`):**
+    1. **`BranchGarbageCollectorService.java`:** защитить суверенные PR (`worker/<taskId>`) от ложного уничтожения как «Orphaned PR without active task» (распознавать владение по `pr.url() == session.getPrUrl()` и по `worker/<taskId>` → `tasksById`, а не только по legacy `matchesSessionToken` Jules; в живом логе `22:55:34 UTC` Branch GC убил PR #4 через 46 сек после открытия).
+    2. **`JulesDispatchService.java`:** при `!julesFeatureEnabled` (`GOOGLE_JULES_DECOMMISSIONED`) заменить пустой пропуск `dispatchReviewerFallbackBatch` на суверенное PR-ревью через `JudgmentAgentClient.judgeAsText(...)` (`judgment-proxy :8093`, `deepseek` + `heuristic-fallback`) с реальным GitHub diff и каноническим применением вердикта (`PrReviewEntity.APPROVAL_TOKEN` + реальный GitHub CI check + `TaskStatus.review`, либо честный `block` при критической причине). Сейчас PR #2 и PR #3 зависли в `pending_review` именно из-за пропуска Jules fallback.
+    3. **Заслоны Поппера (`Gate 20-1..20-5`):** тесты в Docker Maven (`-m 2g`) + `DennettAutonomyFalsificationTest` + пересборка `eneikproductionsys-backend-1` и проверка живого выхода PR #2/#3 из `pending_review`.
+- **Следующий в горячей очереди (после приёмки WO #20):** **P0 WO #21** (`§23` — greenfield `SCOPE_INSUFFICIENT`, изоляция `remotecli*` от `DeepSeek 401 -> api_blocked` в `WorkerExecutionRouter`, устойчивость `LocalAgyOutputParser`).
+- **Инфраструктура релея:** контур системной автоэскалации `Medium → High` (`scripts/eneik_model_escalation.py`) закоммичен, тест `test_model_policy_and_budget.py` `8/8 green`, релей перезагружен для немедленного запуска L2.

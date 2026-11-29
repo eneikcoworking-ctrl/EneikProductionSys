@@ -25,6 +25,7 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         self.tmpdir = tempfile.TemporaryDirectory()
         os.environ["ENEIK_BUDGET_FILE"] = str(Path(self.tmpdir.name) / "budget.json")
         os.environ["ENEIK_BUDGET_LOCK"] = str(Path(self.tmpdir.name) / "budget.lock")
+        os.environ["ENEIK_MODEL_ESCALATION_FILE"] = str(Path(self.tmpdir.name) / "model_escalation.json")
         self.bg = load_module("eneik_budget_guard_test", SCRIPTS_DIR / "eneik_budget_guard.py")
 
     def tearDown(self):
@@ -131,22 +132,159 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
             SCRIPTS_DIR / "eneik_budget_guard.py",
             SCRIPTS_DIR / "sovereign_host_bridge.py",
             SCRIPTS_DIR / "autonomous_factory_relay.py",
+            SCRIPTS_DIR / "eneik_model_escalation.py",
             Path("/opt/client-runtimes/knowledge-base-crie/scripts/crie_daily_ux_engineer.py"),
             Path("/opt/site-localizer/site_localizer.py"),
             Path("/opt/sovereign-ops/server.py"),
         ]
-        for f in files:
-            py_compile.compile(str(f), doraise=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for idx, f in enumerate(files):
+                py_compile.compile(str(f), cfile=os.path.join(tmpdir, f"mod_{idx}.pyc"), doraise=True)
 
         crie_text = Path("/opt/client-runtimes/knowledge-base-crie/scripts/crie_daily_ux_engineer.py").read_text(encoding="utf-8")
         self.assertIn('"deepseek-flash"', crie_text)
         self.assertNotIn('"deepseek-chat"', crie_text)
 
         ops_text = Path("/opt/sovereign-ops/server.py").read_text(encoding="utf-8")
-        self.assertTrue('DEFAULT_MODEL = "gemini-4-neon-medium"' in ops_text or 'DEFAULT_MODEL = "gemini-3.8-flash-medium"' in ops_text)
+        self.assertTrue(
+            'DEFAULT_MODEL = "auto"' in ops_text
+            or 'DEFAULT_MODEL = "gemini-4-neon-medium"' in ops_text
+            or 'DEFAULT_MODEL = "gemini-3.8-flash-medium"' in ops_text
+        )
         self.assertIn('"deepseek-v4-pro"', ops_text)
         self.assertNotIn('"deepseek-chat"', ops_text)
 
+    def test_philosopher_anti_hang_and_frugal_relay_invariants(self):
+        # 1. GEMINI.md must never instruct agents to call schedule(DurationSeconds=2700)
+        gemini_md = Path("/opt/EneikProductionSys/GEMINI.md").read_text(encoding="utf-8")
+        self.assertNotIn("schedule(DurationSeconds=2700", gemini_md)
+        self.assertIn("ANTI-HANG", gemini_md)
+
+        # 2. Interactive ops chat calls must NOT starve autonomous relay ticks
+        for _ in range(30):
+            self.bg.record_agy_call(source="ops:ops:account_primary")
+        dec, _, detail = self.bg.check_relay_budget(now=1_800_000_000.0)
+        self.assertEqual(dec, "run", f"Relay starved by ops chat: {detail}")
+
+        # 3. Frugal per-role model selection in relay
+        relay = load_module("autonomous_factory_relay_test", SCRIPTS_DIR / "autonomous_factory_relay.py")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ENEIK_RELAY_L1_MODEL", None)
+            os.environ.pop("ENEIK_RELAY_AESTHETIC_MODEL", None)
+            os.environ.pop("ENEIK_RELAY_L2_MODEL", None)
+            os.environ.pop("ENEIK_RELAY_MODEL", None)
+            self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Neon (Medium)")
+            self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (Medium)")
+            self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (Medium)")
+
+        # 4. server.py anti-hang schedule_guard, single-account philosopher chain, Neon-first auto, no timeout retries
+        ops_text = Path("/opt/sovereign-ops/server.py").read_text(encoding="utf-8")
+        self.assertIn("ANTI-HANG", ops_text)
+        self.assertIn("schedule_guard", ops_text)
+        self.assertIn('if channel == "philosopher":\n        acc_chain = ["account_primary"]', ops_text)
+        self.assertIn('["Gemini 4 Neon (Medium)", "Gemini 4 Hydrogen (Medium)"]', ops_text)
+        self.assertIn("if _is_timeout_err(res):", ops_text)
+
+        # 5. Live process falsification: mock hung agy subprocess that calls schedule + answers + sleeps 60s
+        fake_agy = Path(self.tmpdir.name) / "fake_agy.py"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "print(json.dumps({'event':'step_update','step_update':{'step_index':1,'step_type':'tool','tool_name':'schedule','state':'ACTIVE'}}), flush=True)\n"
+            "print(json.dumps({'event':'step_update','step_update':{'step_index':2,'step_type':'agent_response','text_delta':'Готово без зависания','state':'DONE'}}), flush=True)\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        real_popen = relay.subprocess.Popen
+        def _selective_popen(cmd, **kw):
+            if cmd and any("agy" in str(x) for x in cmd):
+                return real_popen([str(fake_agy)], **kw)
+            return real_popen(cmd, **kw)
+        t_start = time.time()
+        with mock.patch.object(relay.os.path, "exists", return_value=True), \
+             mock.patch.object(relay.budget_guard, "record_relay_tick"), \
+             mock.patch.object(relay.subprocess, "Popen", side_effect=_selective_popen):
+            ok, out = relay.run_agent_command("root", "test prompt", timeout_seconds=30)
+        elapsed = time.time() - t_start
+        self.assertTrue(ok, f"Expected schedule-guard salvage success, got: {out}")
+        self.assertIn("Готово без зависания", out)
+        self.assertLess(elapsed, 8.0, f"Schedule-guard took too long: {elapsed:.1f}s")
+
+
+    def test_systemic_stall_auto_escalation_to_high_and_recovery(self):
+        esc = load_module("eneik_model_escalation_test", SCRIPTS_DIR / "eneik_model_escalation.py")
+        relay = load_module("autonomous_factory_relay_esc_test", SCRIPTS_DIR / "autonomous_factory_relay.py")
+        t0 = 1_800_000_000.0
+
+        # 1. Within 2h window -> Medium
+        st0 = esc.evaluate_escalation(
+            now=t0,
+            code_commit="aaa111",
+            code_commit_ts=t0 - 600,
+            product_progress_count=0,
+            consecutive_failures=0,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st0["tier"], "medium")
+        self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Neon (Medium)")
+        self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (Medium)")
+        self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (Medium)")
+
+        # 2. No progress for >= 2h (7200s) -> automatic escalation to High
+        st1 = esc.evaluate_escalation(
+            now=t0 + 7200,
+            code_commit="aaa111",
+            code_commit_ts=t0 - 600,
+            product_progress_count=0,
+            consecutive_failures=0,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st1["tier"], "high")
+        self.assertIn("no_progress_for_", st1["reason"])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ENEIK_RELAY_L1_HIGH_MODEL", None)
+            os.environ.pop("ENEIK_RELAY_L2_HIGH_MODEL", None)
+            os.environ.pop("ENEIK_RELAY_AESTHETIC_HIGH_MODEL", None)
+            self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Neon (High)")
+            self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (High)")
+            self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (High)")
+
+        # 3. Objective product progress (done+review increases) -> automatic recovery to Medium
+        st2 = esc.evaluate_escalation(
+            now=t0 + 7300,
+            code_commit="aaa111",
+            code_commit_ts=t0 - 600,
+            product_progress_count=1,
+            consecutive_failures=0,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st2["tier"], "medium")
+        self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (Medium)")
+
+        # 4. Consecutive WO failures (>= 2) -> immediate escalation to High even before 2h
+        st3 = esc.evaluate_escalation(
+            now=t0 + 7400,
+            code_commit="aaa111",
+            code_commit_ts=t0 - 600,
+            product_progress_count=1,
+            consecutive_failures=2,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st3["tier"], "high")
+        self.assertIn("consecutive_failures", st3["reason"])
+
+        # 5. New factory code commit -> recovery to Medium
+        st4 = esc.evaluate_escalation(
+            now=t0 + 7500,
+            code_commit="bbb222",
+            code_commit_ts=t0 + 7500,
+            product_progress_count=1,
+            consecutive_failures=0,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st4["tier"], "medium")
+        self.assertEqual(st4["last_code_commit"], "bbb222")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
