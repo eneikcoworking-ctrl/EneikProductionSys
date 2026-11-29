@@ -24,8 +24,11 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -41,6 +44,8 @@ import java.util.UUID;
 public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
 
     private static final Logger log = LoggerFactory.getLogger(DeepSeekWorktreeExecutionEngine.class);
+    private static final int BASE_DRAFT_ATTEMPTS = 2;
+    private static final int MAX_DRAFT_ATTEMPTS = 3;
 
     private final DeepSeekApiClient deepSeekClient;
     private final GitWorktreeExecutionManager worktreeManager;
@@ -170,7 +175,8 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                 repoFiles = List.of();
             }
             String repoTreeBlock = buildRepositoryFileTreeBlock(repoFiles);
-            List<String> declaredScope = fileScopeEnforcer.parseDeclaredScope(task.getFileScope());
+            List<String> parsedDeclaredScope = fileScopeEnforcer.parseDeclaredScope(task.getFileScope());
+            List<String> declaredScope = new ArrayList<>(parsedDeclaredScope != null ? parsedDeclaredScope : List.of());
             String rawScopedContent = worktreeManager.readScopedFiles(worktreePath, declaredScope);
             String scopedFilesContent = repoTreeBlock.isEmpty()
                     ? (rawScopedContent != null ? rawScopedContent : "")
@@ -181,12 +187,14 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                     ? workerContextAssembler.assemble(task, mode)
                     : "";
 
-            // Multiple Drafts loop (up to 2 attempts)
+            // Multiple Drafts loop (base 2 attempts, bounded to <= 3 with at most 1 greenfield retry)
             String reflectionFeedback = null;
             boolean success = false;
             String pullRequestUrl = null;
+            boolean greenfieldRetryUsed = false;
+            int maxAttempts = BASE_DRAFT_ATTEMPTS;
 
-            for (int attempt = 1; attempt <= 2; attempt++) {
+            for (int attempt = 1; attempt <= maxAttempts; attempt++) {
                 log.info("Task {}: Generating draft #{} via DeepSeek API...", taskId, attempt);
 
                 // Epistemic Pulse: DEEPSEEK_GENERATING
@@ -209,6 +217,38 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                 if (response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT) {
                     boolean poisonedCrossStack = isCrossStackPoisonedScope(response.missingFiles(), repoFiles);
                     boolean allMissingNonExistent = areAllMissingFilesAbsent(response.missingFiles(), repoFiles);
+
+                    // Mechanism #24 (WO #22, D002/D008/D013): Bounded 1-step greenfield retry when non-existent
+                    // same-stack files are reported missing. Strictly forbidden when Mechanism #13 (4B) flags cross-stack poisoning.
+                    if (!poisonedCrossStack && allMissingNonExistent && !greenfieldRetryUsed) {
+                        List<String> safeGreenfieldPaths = filterSafeGreenfieldPaths(response.missingFiles());
+                        if (!safeGreenfieldPaths.isEmpty()) {
+                            greenfieldRetryUsed = true;
+                            maxAttempts = Math.min(MAX_DRAFT_ATTEMPTS, maxAttempts + 1);
+                            if (!declaredScope.isEmpty()) {
+                                boolean scopeExpanded = false;
+                                for (String safePath : safeGreenfieldPaths) {
+                                    if (!declaredScope.contains(safePath)) {
+                                        declaredScope.add(safePath);
+                                        scopeExpanded = true;
+                                    }
+                                }
+                                if (scopeExpanded) {
+                                    task.setFileScope(toJsonArrayString(declaredScope));
+                                }
+                            }
+                            reflectionFeedback = "Greenfield creation retry: the requested files " + safeGreenfieldPaths
+                                    + " do not exist yet in the repository because this task creates them from scratch. "
+                                    + "Create them from scratch with full implementation content and return "
+                                    + "scope_status=\"SUFFICIENT\". Do NOT return SCOPE_INSUFFICIENT again.";
+                            session.setLastProgressAt(Instant.now());
+                            log.info("Task {}: Greenfield SCOPE_INSUFFICIENT (NON_EXISTENT_FILES) on draft #{} for {}; "
+                                    + "admitting safe paths and executing bounded 1-step greenfield retry (maxAttempts={})",
+                                    taskId, attempt, safeGreenfieldPaths, maxAttempts);
+                            continue;
+                        }
+                    }
+
                     String reason;
                     if (poisonedCrossStack) {
                         reason = "POISONED_CROSS_STACK_SCOPE_INSUFFICIENT: missing foreign-stack files "
@@ -558,6 +598,63 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             }
         }
         return true;
+    }
+
+    /**
+     * Mechanism #24 (WO #22): Filters safe relative paths for bounded 1-step greenfield retry.
+     * Rejects path traversal (".."), absolute/leading-"/" paths, Windows drive prefixes,
+     * ".git" segments, trailing slashes, wildcards, and control characters.
+     */
+    static List<String> filterSafeGreenfieldPaths(List<String> missingFiles) {
+        if (missingFiles == null || missingFiles.isEmpty()) {
+            return List.of();
+        }
+        Set<String> safe = new LinkedHashSet<>();
+        for (String raw : missingFiles) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String norm = raw.trim().replace('\\', '/');
+            if (norm.startsWith("/")) {
+                continue;
+            }
+            if (norm.length() >= 2 && Character.isLetter(norm.charAt(0)) && norm.charAt(1) == ':') {
+                continue;
+            }
+            if (norm.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7F)) {
+                continue;
+            }
+            while (norm.startsWith("./")) {
+                norm = norm.substring(2);
+            }
+            if (norm.isBlank() || norm.startsWith("/") || norm.endsWith("/")
+                    || norm.contains("..") || norm.contains("*") || norm.contains("?")) {
+                continue;
+            }
+            String[] segments = norm.split("/", -1);
+            boolean unsafeSegment = false;
+            for (String seg : segments) {
+                if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg) || ".git".equalsIgnoreCase(seg)) {
+                    unsafeSegment = true;
+                    break;
+                }
+            }
+            if (!unsafeSegment) {
+                safe.add(norm);
+            }
+        }
+        return new ArrayList<>(safe);
+    }
+
+    private static String toJsonArrayString(List<String> items) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append(",");
+            String escaped = items.get(i).replace("\\", "\\\\").replace("\"", "\\\"");
+            sb.append("\"").append(escaped).append("\"");
+        }
+        sb.append("]");
+        return sb.toString();
     }
 
     private String truncateLogs(String text, int maxLength) {

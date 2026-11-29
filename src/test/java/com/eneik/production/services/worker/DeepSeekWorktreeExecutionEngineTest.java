@@ -257,4 +257,211 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertEquals("DEEPSEEK_WORKTREE", preSaved.getWorkerEngine());
         assertTrue(preSaved.getExternalSessionId().startsWith("deepseek-"));
     }
+
+    @Test
+    @DisplayName("Gate 22-1 (D002/D008): 1-step greenfield retry recovers non-existent same-stack SCOPE_INSUFFICIENT, filters unsafe paths, and passes FileScopeEnforcer")
+    void greenfieldRetryRecoversNonExistentSameStackScopeInsufficientAndPassesScopeEnforcer(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer realScopeEnforcer = spy(new FileScopeEnforcer());
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of(
+                "pom.xml",
+                "src/main/java/com/eneik/v2/App.java"
+        ));
+
+        String newJavaFile = "src/main/java/com/eneik/v2/NewEngineService.java";
+        doReturn(List.of(newJavaFile)).when(realScopeEnforcer).readGitStatusPorcelain(tempDir);
+
+        DeepSeekResponse attempt1ScopeInsufficient = new DeepSeekResponse(
+                "Missing greenfield service", "file does not exist yet", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of(newJavaFile, "../outside.java", "/etc/passwd", ".git/config"),
+                List.of(), 100, 50, 20, "deepseek-chat", "{}"
+        );
+        PatchOperation createdFilePatch = new PatchOperation(
+                newJavaFile, "CREATE", "FULL_CONTENT", "package com.eneik.v2; public class NewEngineService {}", List.of());
+        DeepSeekResponse attempt2Sufficient = new DeepSeekResponse(
+                "Created greenfield service", "created from scratch", ScopeStatus.SUFFICIENT,
+                List.of(),
+                List.of(createdFilePatch), 120, 60, 40, "deepseek-chat", "{}"
+        );
+
+        ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
+        when(mockClient.generateSolution(any(), any(), any(), feedbackCaptor.capture()))
+                .thenReturn(attempt1ScopeInsufficient, attempt2Sufficient);
+        when(mockVerifier.runVerification(any(), any())).thenReturn(VerificationResult.success("BUILD SUCCESS"));
+        when(mockPrService.createPullRequest(any(), any(), any(), any(), any())).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/22", 22, "feat", "worker/t", "bot", false, "main", false, null)));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, realScopeEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Create NewEngineService");
+        task.setFileScope("[\"src/main/java/com/eneik/v2/App.java\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertTrue(result.success(), "Greenfield 1-step retry must recover and open PR; got error: " + result.errorMessage());
+        assertEquals("https://github.com/eneikdru/eneik-factory-v2/pull/22", result.prUrl());
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, times(1)).applyPatches(tempDir, List.of(createdFilePatch));
+        verify(realScopeEnforcer, times(1)).enforce(tempDir, task);
+
+        List<String> feedbacks = feedbackCaptor.getAllValues();
+        assertNull(feedbacks.get(0), "Attempt #1 must have null reflection feedback");
+        assertNotNull(feedbacks.get(1), "Attempt #2 must carry explicit greenfield reflectionFeedback");
+        assertTrue(feedbacks.get(1).contains(newJavaFile));
+        assertTrue(feedbacks.get(1).contains("SUFFICIENT"));
+        assertFalse(feedbacks.get(1).contains("../outside.java"), "Unsafe traversal path must be excluded from feedback");
+        assertFalse(feedbacks.get(1).contains("/etc/passwd"), "Leading slash path must be excluded from feedback");
+        assertFalse(feedbacks.get(1).contains(".git/config"), ".git path must be excluded from feedback");
+
+        List<String> updatedScope = realScopeEnforcer.parseDeclaredScope(task.getFileScope());
+        assertTrue(updatedScope.contains("src/main/java/com/eneik/v2/App.java"));
+        assertTrue(updatedScope.contains(newJavaFile));
+        assertFalse(updatedScope.contains("../outside.java"));
+        assertFalse(updatedScope.contains("/etc/passwd"));
+        assertFalse(updatedScope.contains(".git/config"));
+    }
+
+    @Test
+    @DisplayName("Gate 22-2 (D008): Bounded 1-step greenfield retry terminates deterministically after 1 retry (2 calls total) when attempt #2 still returns SCOPE_INSUFFICIENT")
+    void greenfieldRetryTerminatesDeterministicallyAfterOneRetry(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        List<JulesSessionEntity> savedStates = new ArrayList<>();
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            savedStates.add(s);
+            return s;
+        });
+
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of(
+                "pom.xml",
+                "src/main/java/com/eneik/v2/App.java"
+        ));
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of());
+
+        DeepSeekResponse repeatedScopeInsufficient = new DeepSeekResponse(
+                "Still missing greenfield file", "refusal", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of("src/main/java/com/eneik/v2/NewEngineService.java"),
+                List.of(), 100, 50, 20, "deepseek-chat", "{}"
+        );
+        when(mockClient.generateSolution(any(), any(), any(), any())).thenReturn(repeatedScopeInsufficient);
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Stubborn SCOPE_INSUFFICIENT greenfield task");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertTrue(result.errorMessage().startsWith("SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)"),
+                "Expected SCOPE_INSUFFICIENT (NON_EXISTENT_FILES), got: " + result.errorMessage());
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, never()).applyPatches(any(), any());
+        verify(mockVerifier, never()).runVerification(any(), any());
+
+        JulesSessionEntity lastSaved = savedStates.get(savedStates.size() - 1);
+        assertEquals("scope_insufficient", lastSaved.getStatus());
+        assertEquals(BelnapStatus.NEITHER.name(), lastSaved.getBelnapStatus());
+        assertTrue(lastSaved.getClosureReason().startsWith("SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)"));
+    }
+
+    @Test
+    @DisplayName("Gate 22-3 (4B invariant): Cross-stack poisoned SCOPE_INSUFFICIENT (app/main.py in pom.xml repo) fails fast on attempt #1 with 0 retries and Belnap FALSE")
+    void crossStackPoisonedScopeFailsFastWithZeroRetriesAndBelnapFalse(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer realScopeEnforcer = new FileScopeEnforcer();
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        List<JulesSessionEntity> savedStates = new ArrayList<>();
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            savedStates.add(s);
+            return s;
+        });
+
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of(
+                "pom.xml",
+                "src/main/java/com/eneik/v2/App.java"
+        ));
+
+        DeepSeekResponse poisonedResponse = new DeepSeekResponse(
+                "Missing Python entrypoint", "rat", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of("app/main.py"),
+                List.of(), 80, 40, 15, "deepseek-chat", "{}"
+        );
+        when(mockClient.generateSolution(any(), any(), any(), any())).thenReturn(poisonedResponse);
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, realScopeEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Foreign Python scope task");
+        task.setFileScope("[\"src/main/java/com/eneik/v2/App.java\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(BelnapStatus.FALSE, result.belnapStatus());
+        assertTrue(result.errorMessage().startsWith("POISONED_CROSS_STACK_SCOPE_INSUFFICIENT"),
+                "Expected POISONED_CROSS_STACK_SCOPE_INSUFFICIENT, got: " + result.errorMessage());
+        verify(mockClient, times(1)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, never()).applyPatches(any(), any());
+        assertEquals("[\"src/main/java/com/eneik/v2/App.java\"]", task.getFileScope(),
+                "Poisoned cross-stack path must never be admitted into task fileScope");
+
+        JulesSessionEntity lastSaved = savedStates.get(savedStates.size() - 1);
+        assertEquals("scope_insufficient", lastSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
+        assertTrue(lastSaved.getClosureReason().startsWith("POISONED_CROSS_STACK_SCOPE_INSUFFICIENT"));
+    }
 }
