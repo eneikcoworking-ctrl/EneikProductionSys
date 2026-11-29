@@ -725,46 +725,41 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## §22. Work Order #20 (Механизм №22, P0 — Сквозной суверенный жизненный цикл PR: защита веток `worker/<taskId>` от Branch GC + суверенный PR-ревьювер вместо декомиссионного Jules, `D002`/`D003`/`D013`/`D008`)
-
-- **Каузальный диагноз по живым логам `eneikproductionsys-backend-1` (`2026-11-29 22:36–22:55 UTC`):**
-  1. **Уничтожение живых суверенных PR сборщиком мусора (`BranchGarbageCollectorService.java:275–318`):**
-     - `BranchGarbageCollectorService` связывает открытый PR с сессией **только** по legacy-токену Jules: `GitHubPullRequestService.matchesSessionToken(pr, s.getExternalSessionId())`.
-     - Суверенные воркеры (`DeepSeekWorktreeExecutionEngine`, `LocalAgyWorktreeExecutionEngine`) пушат ветки формата `worker/<taskId>` (например `worker/56786839-57f3-413b-ac62-cfba2758d4c9`), тогда как `externalSessionId` имеет вид `deepseek-...` / `local-agy-...`.
-     - **Подтверждённый сбой в рантайме:** PR #4 (`56786839`, `22:54:48 UTC`) был через 46 секунд (`22:55:34 UTC`) закрыт `BranchGarbageCollectorService` с причиной `Branch GC: Orphaned PR without active task` и удалением ветки `worker/56786839-57f3-413b-ac62-cfba2758d4c9`!
-  2. **Чёрная дыра авторевью после декомиссии Jules (`JulesDispatchService.java:2511–2522, 3611–3614`):**
-     - `executeCodeReview(...)` безусловно отправляет каждый открытый PR в `fallbackCollector` (ранее для Jules-ревьювера), а `dispatchReviewerFallbackBatch(...)` при `!julesFeatureEnabled` безусловно выходит с логом `PR review fallback: skipping Jules reviewer fallback batch (2 item(s)) because GOOGLE_JULES_DECOMMISSIONED.`
-     - **Подтверждённый сбой в рантайме:** PR #2 (`7ddf4306`) и PR #3 (`ecd917a7`) на `eneik-factory-v2` навсегда застряли в `pending_review` без `PrReviewEntity.APPROVAL_TOKEN`, блокируя `AutoMergeService` и зависимую ветку задач (`130a59c7`).
-- **Инженерное задание (строго один целостный контур «Суверенный PR: сохранность + ревью», без правок `LOCKED_AUTONOMY` и без ручных правок продуктов):**
-  1. **`BranchGarbageCollectorService.java` (защита суверенных PR `worker/<taskId>`):**
-     - При сопоставлении открытого PR с `projectSessions` / `tasksById` расширить предикат владения:
-       - совпадение `GitHubPullRequestService.matchesSessionToken(pr, s.getExternalSessionId())` (сохранено для обратной совместимости), **ИЛИ**
-       - совпадение `pr.url()` с `s.getPrUrl()` (если `prUrl` уже записан у сессии), **ИЛИ**
-       - ветка `headRef` вида `worker/<uuid>` (или содержит `<uuid>` существующей задачи из `tasksById`), для которой существует задача в `tasksById` (и/или сессия по `taskId`).
-     - Если суверенная задача найдена и находится в активном не-терминальном статусе (`claimed`, `pending_review`, `review`, `queued`, `in_progress`, `done`) и не превысила реальный порог `STALENESS_TRUST_WINDOW_MINUTES` от `lastProgressAt`/`updatedAt`, **категорически запрещено** закрывать PR и удалять ветку как «Orphaned PR without active task».
-     - Реально сиротские PR (без совпадающей сессии, без `prUrl` и без существующей задачи по `worker/<taskId>`) по-прежнему очищаются штатно.
-  2. **`JulesDispatchService.java` (суверенный PR-ревьювер вместо декомиссионного Jules):**
-     - При `!julesFeatureEnabled` в `dispatchReviewerFallbackBatch(List<PendingFallbackReview> items)` НЕ дропать батч. Вместо вызова Jules прогонять каждый валидный (не-терминальный, открытый на GitHub) PR через суверенный **`JudgmentAgentClient.judgeAsText(prompt, systemInstruction)`** (работающий через локальный `judgment-proxy :8093`, `activeProvider=deepseek` с `heuristic-fallback`).
-     - Для каждого PR получить реальный diff через существующий `gitHubPullRequestService`, ограничить размер diff под канал `JudgmentAgentClient` (без потери контекста задачи), запросить структурированный JSON-вердикт (`verdict`: `approve` | `block`, `criticalReason`, `concerns[]`) с отказоустойчивым парсингом JSON.
-     - Применить вердикт через существующую каноническую логику **`applyReviewVerdictToTask(...)`** (или выделенный package-private метод без зависимости от `Jules` carrier task):
-       - при `approve` (или `block` без реальной критической причины): запросить реальные GitHub CI checks (Charter Pattern #12, без хардкода `success` при красном CI), записать `PrReviewEntity.APPROVAL_TOKEN + " Reviewed by Sovereign Judgment Reviewer..."` через `prReviewPipelineService.onPrOpened(...)`, перевести задачу в `TaskStatus.review` и сохранить non-blocking `concerns` через `persistReviewConcern(...)`;
-       - при обоснованном `block` с реальной `criticalReason`: НЕ выдавать `APPROVAL_TOKEN`, применить стандартный путь отказа/возврата задачи без вызова удалённого Jules;
-       - при временной недоступности GitHub diff или `JudgmentAgentClient`: оставить задачу в `pending_review` для повтора на следующем тике (без ложного апрува и без потери данных).
-  3. **Попперовские тесты-заслоны (`Gate 20-1..20-5`, Docker Maven `-m 2g`):**
-     - `Gate 20-1`: `BranchGarbageCollectorService` сохраняет открытый суверенный PR на ветке `worker/<taskId>` при `externalSessionId = "deepseek-..."` / `"local-agy-..."` и НЕ вызывает `closeSinglePullRequest`/`deleteBranch`.
-     - `Gate 20-2`: `BranchGarbageCollectorService` по-прежнему закрывает действительно сиротский PR без задачи и без сессии.
-     - `Gate 20-3`: При `julesFeatureEnabled = false` `dispatchReviewerFallbackBatch` НЕ пропускает батч, а вызывает суверенный `JudgmentAgentClient`, записывает `PrReviewEntity.APPROVAL_TOKEN` и переводит задачу в `TaskStatus.review`.
-     - `Gate 20-4`: При вердикте `block` с критической причиной от `JudgmentAgentClient` `APPROVAL_TOKEN` НЕ выдаётся, а задача переходит в отказ/блокировку без вызова Jules.
-     - `Gate 20-5`: `DennettAutonomyFalsificationTest` остаётся `6/6 green`.
-  4. **Живой рантайм:** пересобрать `eneikproductionsys-backend-1` (`docker compose up -d --build backend`), проверить `:8080/actuator/health = UP`, диск `/` `< 70%`, и убедиться по логам, что суверенные PR (`PR #2`, `PR #3` и новые `worker/*`) не убиваются Branch GC и проходят суверенное ревью.
-  5. **Фиксация:** семантический коммит `fix(d002,d013): protect sovereign worker PRs in BranchGC and route PR review via JudgmentAgentClient` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+## §22. Work Order #20 (Механизм №22, P0 — ПРИНЯТО L1 `ac808adb` / `AESTHETIC_PASS` `c2fadeb6`, 2026-11-29 23:24 UTC)
+- **Статус приёмки:** **ПРИНЯТО L1** — тесты `Gate 20-1..20-5` (`142/142 green`, `DennettAutonomyFalsificationTest` `6/6 green`) и живая верификация в `eneikproductionsys-backend-1` подтверждены: `BRANCH-GC` сохраняет 6 открытых суверенных PR `worker/*` (`0` ложных `Orphaned PR`), `Sovereign Judgment Reviewer` одобрил PR #2 (`ciStatus=success`) и обоснованно заблокировал PR #3 (`target/classes/*.class`), `doneTasks` выросло `2 -> 4`.
 
 ---
 
-## §23. Work Order #21 (Механизм №23, P0 — Очередь сразу после приёмки WO #20: greenfield `SCOPE_INSUFFICIENT`, изоляция `LOCAL_AGY`-аккаунтов от `DeepSeek 401` и устойчивость `LocalAgyOutputParser`, `D002`/`D003`/`D013`/`D008`)
+## §23. Work Order #21 (Механизм №23, P0 — Провайдерная изоляция аккаунтов в `WorkerExecutionRouter` и `DeepSeekApiClient.resolveApiKey`, `D002`/`D003`/`D013`/`D008`)
 
-- **Каузальный диагноз по живым логам (`2026-11-29 22:39–22:55 UTC`):**
-  1. `WorkerExecutionRouter.java:128–145` в режиме `HYBRID` отправляет `LOCAL_AGY`-аккаунты (`remotecli3..10`, не имеющие валидного `sk-...` ключа DeepSeek) в `api.deepseek.com`, получает `HTTP 401` и помечает их как `AccountStatus.api_blocked` — это напрямую заблокировало компилятор вишлистов `remotecli3` (`status=api_blocked`).
-  2. `DeepSeekWorktreeExecutionEngine.java:209–233` на greenfield-репозитории `eneik-factory-v2` возвращает `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` на новые файлы, которые задача **просит создать** (`V...__entity_tiered_weight.sql`, `RunEntity.java`), без 1-шагового ретрая «создай с нуля» (как уже реализовано в `LocalAgyWorktreeExecutionEngine.java:188–212`), после чего `ClaimService` (`Mechanism #13 4B`) хоронит валидные задачи (`aa64663a`, `130a59c7`) в `blocked (NEEDS_RECOMPILATION)`.
-  3. `LocalAgyOutputParser` / `DeepSeekPatchParser` роняют задачи (`56786839`, `130a59c7`, `aa64663a`) на `Unexpected end-of-input` / `Unexpected character ('\')` в ответе воркера.
-- **Статус:** Запланирован следующим тактом сразу после приёмки и деплоя WO #20 (строгое квантование: 1 механизм за такт).
+- **Квантование (`GEMINI.md §1` + рекомендация Эстетика `c2fadeb6`):** строго **ОДИН механизм за такт** (только провайдерная изоляция аккаунтов/ключей в `WorkerExecutionRouter` + `DeepSeekApiClient.resolveApiKey`; greenfield `SCOPE_INSUFFICIENT` вынесен в `§24` WO #22, JSON-парсер — в `§25` WO #23; `LOCKED_AUTONOMY` и репозитории продуктов не трогать).
+- **Каузальный диагноз по коду и живым логам (`2026-11-29 22:39–23:22 UTC`):**
+  1. В `WorkerExecutionRouter.java:128–145` в режиме `HYBRID` выполняется `AccountEntity targetAccount = account != null ? account : findAvailableDeepSeekAccount().orElse(null);`. Когда оркестратор передаёт не-`DEEPSEEK` аккаунт (`LOCAL_AGY` / legacy `JULES`, профили `remotecli3..10`), он передаётся в `deepSeekEngine.dispatch(task, targetAccount, mode)`.
+  2. `DeepSeekApiClient.java:291–294` (`resolveApiKey(AccountEntity account)`) слепо возвращает `account.getApiKey()` без проверки `provider == "DEEPSEEK"`, отправляя чужой ключ в `api.deepseek.com` и получая `HTTP 401` (`DeepSeekQuotaExhaustedException`).
+  3. `WorkerExecutionRouter.java:137–141` в `catch (DeepSeekQuotaExhaustedException)` безусловно переводит `targetAccount` (то есть `remotecli3..10`!) в `AccountStatus.api_blocked` и сохраняет в БД, отравляя суверенный пул `LOCAL_AGY` и компилятор вишлистов.
+- **Обязательные изменения L2:**
+  1. **`src/main/java/com/eneik/production/services/worker/WorkerExecutionRouter.java`:**
+     - Ввести предикат `isDeepSeekAccount(AccountEntity account)` (`account != null && "DEEPSEEK".equalsIgnoreCase(account.getProvider())`).
+     - В ветках `HYBRID` (строка 129) и `DEEPSEEK_WORKTREE` (строка 123) выбирать DeepSeek-аккаунт строго как `isDeepSeekAccount(account) ? account : findAvailableDeepSeekAccount().orElse(null)` — никогда не передавать не-`DEEPSEEK` аккаунт в `deepSeekEngine.dispatch(...)`.
+     - В `catch (DeepSeekQuotaExhaustedException e)` (строки 137–141) выставлять `AccountStatus.api_blocked` и сохранять аккаунт **ТОЛЬКО** при `isDeepSeekAccount(targetAccount)`. Не-`DEEPSEEK` аккаунты (`LOCAL_AGY`, `remotecli*`) категорически запрещено переводить в `api_blocked` по ошибке DeepSeek; при фоллбэке в `dispatchLocalAgyOnly(task, account, mode, ...)` исходный `account` передаётся нетронутым.
+  2. **`src/main/java/com/eneik/production/services/worker/deepseek/DeepSeekApiClient.java` (`resolveApiKey`, строки 291–302):**
+     - Защита в глубину (`D003`): читать `account.getApiKey()` **ТОЛЬКО** если `"DEEPSEEK".equalsIgnoreCase(account.getProvider())`; для любых других провайдеров (или `null`-провайдера) переходить к глобальному `settingsService.effectiveValue("deepseek_api_key")` / `DEEPSEEK_API_KEY`.
+  3. **Попперовские тесты-заслоны (`Gate 21-1..21-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 21-1`: в режиме `HYBRID` вызов `WorkerExecutionRouter.dispatch(task, localAgyAccount, mode)` (где `provider="LOCAL_AGY"`, `apiKey="non-deepseek-key"`) НЕ передаёт `localAgyAccount` в `deepSeekEngine.dispatch(...)`, а при `DeepSeekQuotaExhaustedException(401)` НЕ переводит `localAgyAccount` в `AccountStatus.api_blocked` (и не вызывает `accountRepository.save(localAgyAccount)`) и корректно уходит в `localAgyEngine.dispatch(task, localAgyAccount, mode)`.
+     - `Gate 21-2`: для подлинного аккаунта с `provider="DEEPSEEK"` при `DeepSeekQuotaExhaustedException(401/429)` гомеостаз Крейна сохранён: аккаунт переводится в `AccountStatus.api_blocked` и сохраняется.
+     - `Gate 21-3`: `DeepSeekApiClient` игнорирует `account.getApiKey()`, если `account.getProvider()` != `"DEEPSEEK"`, и использует `deepseek_api_key` из настроек/env.
+     - `Gate 21-4`: `DennettAutonomyFalsificationTest` остаётся `6/6 green` (плюс 100% green `WorkerExecutionRouterTest` / `DeepSeekApiClientTest`).
+  4. **Живой рантайм:** пересобрать `eneikproductionsys-backend-1` (`docker compose up -d --build backend`), проверить `:8080/actuator/health = UP`, диск `/` `< 70%`, и подтвердить по живым логам отсутствие ложных `DeepSeek quota exhausted (401)` / `api_blocked` для `LOCAL_AGY` аккаунтов.
+  5. **Фиксация:** семантический коммит `fix(d002,d003): isolate non-DeepSeek accounts from DeepSeek dispatch and api_blocked poisoning` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+---
+
+## §24. Work Order #22 (Механизм №24, P0 — Очередь после приёмки WO #21: greenfield 1-шаговый ретрай при `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` в `DeepSeekWorktreeExecutionEngine`, `D002`/`D008`/`D013`)
+- **Каузальный диагноз:** в живом логе `23:21:41 UTC` `DeepSeekWorktreeExecutionEngine.java:209–233` на greenfield-задаче `15e68666` (`eneik-factory-v2`) немедленно завершает сессию со `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` на новые файлы, которые задача **просит создать**, без 1-шагового ретрая «создай с нуля» (в отличие от `LocalAgyWorktreeExecutionEngine.java:188–212`), уводя валидные задачи в backoff / `blocked (NEEDS_RECOMPILATION)`.
+- **Статус:** Запланирован следующим тактом строго после приёмки WO #21 (квантование: 1 механизм за такт).
+
+---
+
+## §25. Work Order #23 (Механизм №25, P0 — Очередь после приёмки WO #22: устойчивость JSON-парсера `LocalAgyOutputParser` / `DeepSeekPatchParser`, `D003`/`D008`)
+- **Каузальный диагноз:** в живом логе `23:19:18 UTC` (`task 130a59c7`) `LocalAgyOutputParser` / `DeepSeekPatchParser` роняют валидные ответы воркера на `Unexpected end-of-input: was expecting closing quote for a string value` / `Unexpected character ('\')`.
+- **Статус:** Запланирован следующим тактом строго после приёмки WO #22 (квантование: 1 механизм за такт).
