@@ -1,11 +1,11 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER
+# STATUS: AUDIT_READY — ВСЕ АКТИВНЫЕ НАРЯДЫ ЗАКРЫТЫ
 
-- **Время обновления L1:** `2026-11-29 20:24 UTC` (приёмка WO #18 + немедленная эскалация P0 WO #19 после реакции Оператора).
-- **Ресурсы хоста и здоровье рантайма:** диск `/` = `69%` (`12G` avail, `< 70%`), RAM = `828Mi` avail, `:8080/actuator/health` = `UP`, `eneik-sovereign-bridge` (`:8095`) = `ok`, `eneik-autonomous-factory.service` = `active`.
-- **Приёмка WO #18 (`6374cbf7`, `AESTHETIC_PASS` `151f7238`):** **ACCEPTED.** Каузальная дифференциация backoff (`ClaimService.java`) задеплоена (`75/75 green`), `eneik-factory-v2` перестал застревать на старых infra-cooldown после рестарта.
-- **Эмпирика провала (`20:20:11 UTC`):** задача `7c112bb4-1beb-4799-bb89-29731834b310` снова вышла на `LOCAL_AGY` и была **ложно убита** через 58 сек (Тупик A) + ушла в backoff до `21:20:11 UTC` (`attempt 9/32`, `WORKER_EXECUTION_FAILURE`). Продуктовые воркеры стоят именно из-за этого бага станка.
-- **ЕДИНСТВЕННЫЙ АКТИВНЫЙ НАРЯД L2 — P0 Work Order #19 (Механизм №21, `D002`/`D013`, `PROGRAMMER_DIRECTIVES.md` §21):**
-  1. **`JulesDispatchService.java` (`pollStatus` / fallback-роутинг `WorkerExecutionRouter`):** гарантировать регистрацию UUID каждой активной fallback-сессии `LOCAL_AGY` в `activeSovereignSessionIds` (или проверку по активной задаче/потоку `pool-2`), полностью исключив ложное убийство живого воркера через 58 сек (`has no active worker thread after restart`).
-  2. **`LocalAgyCliClient.java`:** разделить `connectTimeout` (короткий) и `readTimeout` (достаточный для полного цикла `agy` генерации) и **запретить** повторный перебор резервных IP того же моста при `readTimeout` уже принятого `/execute-agy`.
-  3. **Заслон Поппера (D008):** падающий → зелёный тест в Docker Maven (`-m 2g`) на оба инварианта (fallback UUID не убивается `pollStatus`; `readTimeout` не дублирует запрос на второй IP) → пересборка `eneikproductionsys-backend-1` → коммит + отчёт в `PROGRAMMER_STATE.md`.
-- **Регламент L2 (Worker-First / Escalation-Only Surgeon):** после закрытия **WO #19** и первого успешного прохождения `LOCAL_AGY` до реального PR на `eneik-factory-v2` L2 переходит в `STANDBY_ESCALATION_ONLY`. Никаких новых рефакторингов и переделок работающих механизмов Фабрики 1.0!
+- **Время обновления L1:** `2026-11-29 22:25 UTC` (финальная приёмка P0 WO #19 и перевод L2 в `STANDBY_ESCALATION_ONLY`).
+- **Ресурсы хоста и здоровье рантайма:** диск `/` = `69%` (`12G` avail, `< 70%`, `docker builder/image prune` выполнен — `0B` мусора), RAM = `824Mi` avail, `:8080/actuator/health` = `UP` (`eneikproductionsys-backend-1` пересобран), `:18080/actuator/health` = `UP`, `eneik-sovereign-bridge` (`:8095`) = `ok`, `eneik-autonomous-factory.service` = `active`.
+- **Приёмка P0 WO #19 (Механизм №21, коммит `d27ce83e`, `AESTHETIC_PASS` `57a0e91a`):** **ACCEPTED.**
+  - **`JulesDispatchService.java`:** введены `activeSovereignTaskIds` и `isSovereignSessionActive(...)` — живые fallback-сессии `LOCAL_AGY` больше не убиваются `pollStatus` как сиротские, а реально сиротские после рестарта по-прежнему закрываются.
+  - **`LocalAgyCliClient.java`:** разделены `bridgeConnectTimeout` (`5s`, failover на резервный IP сохранён) и `bridgeReadTimeout` (`>= 420s`, при `HttpTimeoutException` повторный перебор резервных IP запрещён).
+  - **Заслон Поппера (`D008`) и гомеостаз Деннетта:** `22/22 green` в Docker Maven (`-m 2g`), включая `Gate 19-1..19-5` и `DennettAutonomyFalsificationTest` (`6/6`).
+- **Закрытые наряды:** `WO #17` (`235fb331`), `WO #18` (`6374cbf7`), `WO #19` (`d27ce83e`) — все выполнены, проверены и задеплоены.
+- **Живая телеметрия `eneik-factory-v2`:** задача `7c112bb4-1beb-4799-bb89-29731834b310` штатно дожидается окончания преддеплойного backoff cooldown (`2026-11-29T22:32:43Z`), после чего выйдет на `LOCAL_AGY` уже на контуре WO #19.
+- **Режим L2:** **`STANDBY_ESCALATION_ONLY`** (регламент Worker-First). Новых нарядов нет; неблокирующие заметки Эстетика (`57a0e91a`) учтены на будущее без отдельного такта.
