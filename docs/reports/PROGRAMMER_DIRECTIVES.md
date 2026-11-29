@@ -665,24 +665,30 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## §19. Work Order #17 (Механизм №19, P0 — Срочный сбой автономии создания/синхронизации репо: `D013` Runtime Drift + `D002` Invalid State)
-- **Приоритет:** **P0 (ВЫСШИЙ, впереди всех остальных задач)**.
-- **Живой факт сбоя (`2026-11-29 17:06 UTC`):**
-  - Новый продукт `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) стоит в `SYSTEM_STALLED` (`60+` мин, backoff на задаче `7c112bb4-1beb-4799-bb89-29731834b310`).
-  - На GitHub репозиторий `https://github.com/eneikdru/eneik-factory-v2` существует и содержит ветку `main` (`pushed_at=2026-11-29T16:19:46Z`, `pom.xml` присутствует).
-  - Но внутри контейнера `eneikproductionsys-backend-1` в `/var/lib/eneik/mirrors/eneik-factory-v2.git/config` **отсутствует `url = ...` в секции `[remote "origin"]`**, а `git show-ref` возвращает пустоту (`0` веток).
-  - Коренная причина в `src/main/java/com/eneik/production/services/worker/worktree/GitWorktreeExecutionManager.java` (`resolveBaseRepo`, строки 100–116): если папка bare-зеркала уже существует (создалась до появления `repoUrl`), метод не проверяет наличие/актуальность `remote.origin.url`, молча глотает ошибку `git fetch origin` и возвращает пустое зеркало, на котором `git worktree add` падает с `exit 128`.
-- **Задача L2 (ровно один механизм, без правок `LOCKED_AUTONOMY` и без ручных правок продукта):**
+## §19. Work Order #17 (Механизм №19, P0 — Срочный сбой автономии создания/синхронизации репо: `D013` Runtime Drift + `D002` Invalid State + `D008` Popper)
+- **Приоритет:** **P0 (ВЫСШИЙ, впереди всех остальных задач; `STANDBY СНЯТ`)**.
+- **Полная форензика L1 и контракт механизмов:** [INCIDENT_DIAGNOSIS_2026-11-29_WO17_BARE_MIRROR_SELF_HEAL.md](INCIDENT_DIAGNOSIS_2026-11-29_WO17_BARE_MIRROR_SELF_HEAL.md).
+- **Живой факт сбоя (подтверждено `2026-11-29 17:15 UTC`):**
+  - Единственный активный продукт `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`, `status=active`, `repo=https://github.com/eneikdru/eneik-factory-v2`) застрял в цикле `SYSTEM_STALLED` / `DECOMPOSING` (`queuedTasks = 1`, `activeTasks = 0`, задача `7c112bb4-1beb-4799-bb89-29731834b310` в `identical-unattributed-refusal backoff cooldown`).
+  - На GitHub репозиторий `https://github.com/eneikdru/eneik-factory-v2` существует и содержит ветку `main` (`pom.xml` присутствует, `mainCiGreen = true`).
+  - Внутри контейнера `eneikproductionsys-backend-1` в `/var/lib/eneik/mirrors/eneik-factory-v2.git/config` **отсутствует `url = ...` в секции `[remote "origin"]`**, а `git show-ref` возвращает пустоту (`0` веток).
+  - Коренная причина в `src/main/java/com/eneik/production/services/worker/worktree/GitWorktreeExecutionManager.java` — метод **`getOrCreateBareMirror(ProjectEntity project)`** (строки `92–121`, вызываемый из `resolveBaseRepository(ProjectEntity)` на строке `84`): если папка bare-зеркала уже существует (создана через `git init --bare` до появления `repoUrl`), ветка `else` (`lines 106–116`) не проверяет/не устанавливает `remote.origin.url`, **игнорирует возвращаемый `int` exit code от `git fetch origin`** (128) и возвращает пустое зеркало, на котором `createWorktree` падает с `git worktree add exited with code 128`.
+- **Задача L2 (ровно один механизм за такт, 0 правок в `LOCKED_AUTONOMY`, 0 ручных правок продукта и `/var/lib/eneik/mirrors/*`):**
   1. **Самовосстановление зеркала в `GitWorktreeExecutionManager.java`:**
-     - В `resolveBaseRepo(...)` (ветка `else`, когда `mirrorPath` уже существует) перед `git fetch`:
-       - проверить `remote.origin.url` в bare-зеркале; если URL отсутствует/пуст или не соответствует `project.getRepoUrl()` (с учётом токена/нормализации), прописать корректный URL (`git remote set-url origin ...` или `git remote add origin ...`);
-       - проверять код возврата `git fetch` и наличие `refs/remotes/origin/<defaultBranch>` (или `refs/heads/<defaultBranch>`);
-       - если `fetch` упал или целевая ветка отсутствует при непустом `project.getRepoUrl()`, автоматически выполнить восстановление/переинициализацию bare-зеркала (аналогично `resyncMirrorWithOriginMain`), не допуская возврата пустого/битого зеркала в `createWorktree`.
-  2. **Попперовский тест-заслон в `src/test/java/com/eneik/production/services/worker/worktree/GitWorktreeExecutionManagerTest.java`:**
-     - Воспроизвести реальный сбой: создать существующий пустой bare-mirror без `remote.origin.url` (как в `/var/lib/eneik/mirrors/eneik-factory-v2.git/config`), передать `ProjectEntity` с валидным локальным bare-remote `repoUrl` (с веткой `main`), вызвать `resolveBaseRepo` / `createWorktree` и доказать, что зеркало само восстановило `origin` URL, подтянуло `main` и успешно создало worktree.
+     - Выделить единый helper `resolveEffectiveRepoUrl(ProjectEntity project)` (сначала `project.getRepoUrl()`, фолбэк `project.getRepositoryUrl()`) и `resolveAuthenticatedCloneUrl(String repoUrl)` (единообразное применение GitHub token для `github.com`).
+     - Добавить helper `ensureOriginRemoteUrl(Path repoPath, ProjectEntity project)`: если `effectiveRepoUrl` не пуст, проверить `git config --get remote.origin.url` и, если URL отсутствует/пуст или не совпадает с целевым `authenticatedUrl` (с нормализацией), записать `git config remote.origin.url <authenticatedUrl>`.
+     - В `getOrCreateBareMirror(ProjectEntity project)` (ветка `else`, когда `mirrorPath` уже существует) под `mirrorLocks`:
+       - вызвать `ensureOriginRemoteUrl(mirrorPath, project)` и `ensureSafeOriginFetchRefspec(mirrorPath)`;
+       - сохранить и проверить `int fetchExit = runCommand(mirrorPath, 60, "git", "fetch", "origin", SAFE_ORIGIN_FETCH_REFSPEC, "--prune")`;
+       - проверить наличие `refs/remotes/origin/<defaultBranch>` (или `refs/heads/<defaultBranch>`, где `defaultBranch` из `project.getDefaultBranch()` с фолбэком `"main"`);
+       - если `fetchExit != 0` или целевая ветка отсутствует при непустом `effectiveRepoUrl` и `isBareMirrorDirectory(mirrorPath)` — автоматически переинициализировать зеркало (`deleteRecursively(mirrorPath.toFile())` + `initializeBareMirror(mirrorsDir, mirrorPath, project)`), не возвращая пустое/битое зеркало в `createWorktree`.
+     - В `resyncMirrorWithOriginMain(ProjectEntity project)` (строки `140–156`) и `initializeBareMirror(...)` (строка `186`) также использовать `resolveEffectiveRepoUrl` и `ensureOriginRemoteUrl` до `git fetch --force`.
+  2. **Попперовский тест-заслон (`D008`) в `src/test/java/com/eneik/production/services/worker/worktree/GitWorktreeExecutionManagerTest.java`:**
+     - Воспроизвести реальный сбой: создать существующий пустой bare-mirror (`git init --bare` + `remote.origin.fetch` без `remote.origin.url`, как в `/var/lib/eneik/mirrors/eneik-factory-v2.git/config`), передать `ProjectEntity` с валидным локальным bare-remote `repoUrl` (с веткой `main` и коммитом), вызвать `resolveBaseRepository` / `getOrCreateBareMirror` + `createWorktree` и доказать, что зеркало само восстановило `remote.origin.url`, подтянуло `refs/remotes/origin/main` и успешно создало worktree.
+     - Добавить кейс с `repoUrl == null` и заполненным `repositoryUrl` (фолбэк контракта `D003`).
   3. **Прогон тестов в Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
-     - `mvn test -Dtest=GitWorktreeExecutionManagerTest,BareMirrorPoolLifecycleTest,DennettAutonomyFalsificationTest` — 100% green.
+     - `mvn test -Dtest=GitWorktreeExecutionManagerTest,BareMirrorPoolLifecycleTest,DennettAutonomyFalsificationTest` — **100% green**.
   4. **Пересборка бэкенда и живая верификация:**
-     - Пересобрать и перезапустить `eneikproductionsys-backend-1`.
-     - Проверить в живом рантайме (не руками в зеркале, а штатным циклом Фабрики!), что `GitWorktreeExecutionManager` сам восстановил `/var/lib/eneik/mirrors/eneik-factory-v2.git`, `git show-ref` показывает `refs/remotes/origin/main`, и `eneik-factory-v2` вышел из `SYSTEM_STALLED` (задача ушла воркеру).
+     - Пересобрать и перезапустить `eneikproductionsys-backend-1` (`docker compose up -d --build backend`).
+     - Проверить в живом рантайме (строго без ручных правок зеркала!), что `GitWorktreeExecutionManager` сам восстановил `/var/lib/eneik/mirrors/eneik-factory-v2.git`, `git show-ref` показывает `refs/remotes/origin/main`, и `eneik-factory-v2` вышел из `SYSTEM_STALLED` / cooldown (задача ушла в исполнение воркеру).
   5. **Фиксация:** семантический коммит `fix(d013,d002): self-heal empty bare mirror missing origin url in GitWorktreeExecutionManager` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
