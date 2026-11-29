@@ -618,14 +618,23 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## 18. Work Order #16 (Механизм №18, `D013`/`D006`/`D008`): Автономный детерминированный фидер и сторож очереди `EWO-01..EWO-05` (`scripts/ewo_autopilot_feeder.py`)
+## 18. Work Order #16 (Механизм №18, `D013`/`D006`/`D003`/`D008`): Автономный детерминированный фидер и сторож очереди `EWO-01..EWO-05` (`scripts/ewo_autopilot_feeder.py`)
 
-**Основание (директива Оператора «Полный автопилот», `2026-11-29 16:17 UTC`):**
+**Основание (директива Оператора «Полный автопилот», `2026-11-29 16:17 UTC` + живая диагностика L1 `16:43 UTC`):**
 - Оператор утвердил пакет `EWO-01..EWO-05` (`/opt/EneikProductionSys-v2/docs/factory-2.0/EVOLUTION_WORK_ORDERS.md`) целиком и перевёл систему в режим **Management by Exception** (Класс A/B — без подтверждений, Класс C — стоп-кран Бучак).
-- Чтобы система не останавливалась между `EWO-01`, `EWO-02`, ..., `EWO-05` и не тратила LLM-токены на поллинг, нужен лёгкий детерминированный Python-фидер без модификации `LOCKED_AUTONOMY` файлов (включая `scripts/autonomous_factory_relay.py`).
+- Чтобы система не останавливалась между `EWO-01..EWO-05` и не тратила LLM-токены на поллинг, нужен лёгкий детерминированный Python-фидер без модификации `LOCKED_AUTONOMY` файлов (включая `scripts/autonomous_factory_relay.py`).
+- **Живой замер контракта API (`D003` Леонелли, `16:42 UTC`):** вызов `GET /internal/tasks/status-counts` с хоста через Docker-мост (`172.18.0.1`) отклоняется `ApiAuthorizationInterceptor` с `HTTP 403 FORBIDDEN`. Канонический публичный источник истины для хостового фидера — `GET /api/projects/{id}/flow-core` (`HTTP 200`, объект `snapshot.counts` + `snapshot.currentState` + `snapshot.blockingReason`) и `GET /api/wishlist?projectId={id}` (`HTTP 200`).
+
+**Карта ответственных механизмов и контракта:**
+- `scripts/ewo_autopilot_feeder.py` — детерминированный фидер и сторож (Python 3 stdlib, 0 правок в `LOCKED_AUTONOMY` и продуктах).
+- `/opt/EneikProductionSys-v2/scripts/entity_leak_guard.py` — слепой SHA-256 заслон Zero-Leak (Класс C).
+- `FlowSpineService` (`GET /api/projects/{id}/flow-core`) — единый контракт состояния и счётчиков задач (`queuedTasks`, `activeTasks`, `reviewTasks`, `blockedTasks`, `failedTasksTotal`, `doneTasks`, `mainCiGreen`, `decompositionComplete`).
+- `ProjectFlowService` (`GET /api/wishlist?projectId=...`, `POST /api/wishlist`) — идемпотентная подача вишлистов (`source="client"`, `sourceRoleTag=null`).
+- `docs/reports/AUTOPILOT_DIGEST.md` — компактный операционный дайджест (`<= 25` строк).
 
 **Философский базис (RAG-корпус):**
 - `LARA_BUCHAK` (REU / Tail-Risk Veto, `D006`): безусловная пауза при `entity_leak_guard > 0`, диске `/` `>= 78%`, недоступности `:8080` или `>= 3` подряд провалах.
+- `SABINA_LEONELLI` (`D003 Contract drift`): строгое использование подтверждённого контракта `/api/projects/{id}/flow-core` + `/api/wishlist` (запрет зависимости от хостового `/internal/*`).
 - `KARL_POPPER_01_FALSIFICATION_HARNESS` (`D008`): воспроизводимые unit-тесты на каждый стоп-кран и переход очереди.
 - `ANGELA_POTOCHNIK` (`D010`): один компактный скрипт без лишних абстракций (subtraction-first).
 
@@ -636,19 +645,19 @@ rounded-2xl, чистая микро-граница, естественная м
    - **Стоп-краны Класса C (проверяются до любых действий):**
      1. Запуск `python3 /opt/EneikProductionSys-v2/scripts/entity_leak_guard.py --path /opt/EneikProductionSys-v2/docs/factory-2.0/` (ненулевой код возврата -> `STOP_LEAK_DETECTED`).
      2. Диск `/` `>= 78.0%` (`os.statvfs("/")`) -> `STOP_DISK_CRITICAL`.
-     3. `:8080/actuator/health` не `UP` -> `STOP_BACKEND_DOWN`.
+     3. `:8080/actuator/health` не возвращает `springBootStatus == "UP"` -> `STOP_BACKEND_DOWN`.
    - **Проверка очереди `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`):**
-     - Читает существующие вишлисты `GET /api/wishlist?projectId=...` (идемпотентность: если `[EWO-0N]` уже подан, повторно не отправлять).
-     - Читает `GET /api/projects/{id}/flow-core` и `GET /internal/tasks/status-counts?projectId=...`.
-     - Если текущий `EWO-N` завершён (нет `queued/claimed/in_progress/pending_review`, нет `compiling` вишлистов, `failed == 0`, `currentState` не `SYSTEM_STALLED`/`BLOCKED_BY_FAILED_FRONTIER`) — подаёт следующий `EWO-(N+1)` в `POST /api/wishlist` (`source="client"`, `sourceRoleTag=null`).
-     - При обнаружении `SYSTEM_STALLED` или `BLOCKED_BY_FAILED_FRONTIER` — фиксирует инцидент и счётчик провалов; на 3-м провале ставит ветку на паузу (`STOP_STALL_LIMIT`).
-   - Обновляет компактный дайджест `docs/reports/AUTOPILOT_DIGEST.md` (`<= 25` строк: текущий EWO, статусы задач, ресурсы хоста, стоп-краны).
+     - Читает существующие вишлисты `GET /api/wishlist?projectId=...` (идемпотентность: если `[EWO-0N]` уже присутствует в любом статусе, повторно не отправлять).
+     - Читает `GET /api/projects/{id}/flow-core` (`snapshot.currentState`, `snapshot.blockingReason`, `snapshot.counts`) — **НЕ вызывать** `/internal/tasks/status-counts` (даёт `403` с хоста).
+     - Условие подачи следующего `EWO-(N+1)` в `POST /api/wishlist` (`source="client"`, `sourceRoleTag=null`): нет вишлистов в статусах `pending`/`compiling`; в `snapshot.counts` `queuedTasks == 0`, `activeTasks == 0`, `reviewTasks == 0`, `blockedTasks == 0`, `failedTasksTotal == 0`, `mainCiGreen == True`; `snapshot.currentState` не входит в `{"SYSTEM_STALLED", "BLOCKED_BY_FAILED_FRONTIER", "DECOMPOSING"}`.
+     - При обнаружении `SYSTEM_STALLED` или `BLOCKED_BY_FAILED_FRONTIER` — фиксирует инцидент и инкрементирует счётчик провалов; на 3-м подряд провале ставит ветку на паузу (`STOP_STALL_LIMIT`). При нормальном состоянии счётчик провалов сбрасывается в `0`.
+   - Обновляет компактный дайджест `docs/reports/AUTOPILOT_DIGEST.md` (`<= 25` строк: текущий EWO, `currentState`, `snapshot.counts`, ресурсы хоста, стоп-краны).
 2. **Тесты-заслоны (`scripts/test_ewo_autopilot_feeder.py`, запуск `python3 -m unittest`):**
    - Заслон 16-1: стоп-кран при утечке (`entity_leak_guard` rc != 0) блокирует подачу следующего EWO.
    - Заслон 16-2: стоп-кран при диске `>= 78%` блокирует подачу.
    - Заслон 16-3: идемпотентность — уже поданный `[EWO-01]` не дублируется.
-   - Заслон 16-4: чистый переход `EWO-01 -> EWO-02` при пустой активной очереди и зелёных гейтах.
+   - Заслон 16-4: чистый переход `EWO-01 -> EWO-02` при пустой активной очереди (`pending/compiling == 0`, `queued/active/review/blocked/failed == 0`, `mainCiGreen == True`).
    - Заслон 16-5: пауза при `3` подряд `SYSTEM_STALLED` (`STOP_STALL_LIMIT`).
-3. **Живая проверка:** выполнить `python3 scripts/ewo_autopilot_feeder.py --dry-run` на реальном `:8080`, убедиться в распознавании поданного `[EWO-01]` (`7c7ada6f-d12f-4f30-a2f4-db3d09755f5d`) без дубликата и в генерации `docs/reports/AUTOPILOT_DIGEST.md`.
+3. **Живая проверка:** выполнить `python3 scripts/ewo_autopilot_feeder.py --dry-run` на реальном `:8080`, убедиться в `HTTP 200` без `403`, в распознавании поданного `[EWO-01]` (`7c7ada6f-d12f-4f30-a2f4-db3d09755f5d`) без дубликата и в генерации `docs/reports/AUTOPILOT_DIGEST.md`.
 4. **Фиксация:** коммит `feat(autopilot): add deterministic EWO-01..05 autopilot feeder with Buchak stop-gates` + отчёт `<= 20` строк в `docs/reports/PROGRAMMER_STATE.md`.
 
