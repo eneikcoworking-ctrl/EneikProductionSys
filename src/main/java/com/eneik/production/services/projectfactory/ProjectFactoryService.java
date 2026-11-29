@@ -44,12 +44,12 @@ public class ProjectFactoryService {
         String report = report(workspace, github, linear, factoryStatus);
         return new ProjectFactoryResult(
                 repositoryUrl,
-                github.status(),
+                ProjectEntity.normalizeProvisionStatus(github.status()),
                 github.repositoryId(),
-                linear.status(),
+                ProjectEntity.normalizeProvisionStatus(linear.status()),
                 linear.projectId(),
                 workspace.workspacePath(),
-                factoryStatus,
+                ProjectEntity.normalizeBoundedLength(factoryStatus, ProjectEntity.MAX_FACTORY_STATUS_LEN),
                 report
         );
     }

@@ -391,9 +391,9 @@ public class ProjectFlowService {
             ProjectFactoryResult factoryResult = projectFactoryService.provision(saved);
             saved.setRepositoryUrl(factoryResult.repositoryUrl());
             saved.setRepoUrl(factoryResult.repositoryUrl());
-            saved.setGithubRepositoryStatus(factoryResult.githubRepositoryStatus());
+            saved.setGithubRepositoryStatus(ProjectEntity.normalizeProvisionStatus(factoryResult.githubRepositoryStatus()));
             saved.setGithubRepositoryId(factoryResult.githubRepositoryId());
-            saved.setLinearProjectStatus(factoryResult.linearProjectStatus());
+            saved.setLinearProjectStatus(ProjectEntity.normalizeProvisionStatus(factoryResult.linearProjectStatus()));
             saved.setLinearProjectId(factoryResult.linearProjectId());
             saved.setWorkspacePath(factoryResult.workspacePath());
             saved.setFactoryStatus(factoryResult.factoryStatus());
@@ -405,9 +405,7 @@ public class ProjectFlowService {
         } catch (Exception e) {
             log.warn("ProjectFlowService: provisioning encountered error for admitted project {}: {}",
                     saved.getId(), e.getMessage());
-            saved.setFactoryStatus("provision_failed");
-            saved.setFactoryReport(e.getMessage());
-            saved = projectRepository.save(saved);
+            saved = persistProvisionFailureSafely(saved, e);
         }
 
         // Run onboarding audit if brownfield
@@ -420,6 +418,37 @@ public class ProjectFlowService {
         }
 
         return toProjectDto(saved);
+    }
+
+    private ProjectEntity persistProvisionFailureSafely(ProjectEntity saved, Exception cause) {
+        ProjectEntity target = saved.getId() != null
+                ? projectRepository.findById(saved.getId()).orElse(saved)
+                : saved;
+        sanitizeBoundedProvisioningColumns(target);
+        target.setFactoryStatus("provision_failed");
+        target.setFactoryReport(cause != null ? cause.getMessage() : "provisioning failed");
+        try {
+            return projectRepository.save(target);
+        } catch (Exception secondary) {
+            log.error("ProjectFlowService: secondary failure persisting provision_failed for project {}: {}; clearing dirty provisioning fields and retrying",
+                    target.getId(), secondary.getMessage());
+            target.setGithubRepositoryStatus(null);
+            target.setLinearProjectStatus(null);
+            target.setGithubRepositoryId(null);
+            target.setLinearProjectId(null);
+            target.setWorkspacePath(null);
+            target.setFactoryStatus("provision_failed");
+            target.setFactoryReport(cause != null ? cause.getMessage() : secondary.getMessage());
+            return projectRepository.save(target);
+        }
+    }
+
+    private static void sanitizeBoundedProvisioningColumns(ProjectEntity project) {
+        project.setGithubRepositoryStatus(ProjectEntity.normalizeProvisionStatus(project.getGithubRepositoryStatus()));
+        project.setLinearProjectStatus(ProjectEntity.normalizeProvisionStatus(project.getLinearProjectStatus()));
+        project.setGithubRepositoryId(ProjectEntity.normalizeBoundedLength(project.getGithubRepositoryId(), 128));
+        project.setLinearProjectId(ProjectEntity.normalizeBoundedLength(project.getLinearProjectId(), 128));
+        project.setWorkspacePath(ProjectEntity.normalizeBoundedLength(project.getWorkspacePath(), 512));
     }
 
     void retireExternalWorkForPriorProjects() {

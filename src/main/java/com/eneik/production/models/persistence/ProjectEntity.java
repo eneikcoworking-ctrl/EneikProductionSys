@@ -7,6 +7,10 @@ import java.util.UUID;
 @Entity
 @Table(name = "projects")
 public class ProjectEntity {
+    public static final int MAX_PROVISION_STATUS_LEN = 4000;
+    public static final int MAX_FACTORY_STATUS_LEN = 64;
+    private static final String TRUNCATION_SUFFIX = " ...[truncated]";
+
     @Id
     @GeneratedValue(strategy = GenerationType.AUTO)
     private UUID id;
@@ -27,7 +31,7 @@ public class ProjectEntity {
 
     private String linearProjectKey;
 
-    @Column(name = "github_repository_status", length = 512)
+    @Column(name = "github_repository_status", length = 4096)
     private String githubRepositoryStatus;
 
     @Column(name = "github_repository_id", length = 128)
@@ -41,7 +45,7 @@ public class ProjectEntity {
     @Column(name = "next_flyway_version")
     private Integer nextFlywayVersion;
 
-    @Column(name = "linear_project_status", length = 512)
+    @Column(name = "linear_project_status", length = 4096)
     private String linearProjectStatus;
 
     @Column(name = "linear_project_id", length = 128)
@@ -128,19 +132,47 @@ public class ProjectEntity {
     public String getLinearProjectKey() { return linearProjectKey; }
     public void setLinearProjectKey(String linearProjectKey) { this.linearProjectKey = linearProjectKey; }
     public String getGithubRepositoryStatus() { return githubRepositoryStatus; }
-    public void setGithubRepositoryStatus(String githubRepositoryStatus) { this.githubRepositoryStatus = githubRepositoryStatus; }
+    public void setGithubRepositoryStatus(String githubRepositoryStatus) {
+        this.githubRepositoryStatus = normalizeProvisionStatus(githubRepositoryStatus);
+    }
     public String getGithubRepositoryId() { return githubRepositoryId; }
     public void setGithubRepositoryId(String githubRepositoryId) { this.githubRepositoryId = githubRepositoryId; }
     public Integer getNextFlywayVersion() { return nextFlywayVersion; }
     public void setNextFlywayVersion(Integer nextFlywayVersion) { this.nextFlywayVersion = nextFlywayVersion; }
     public String getLinearProjectStatus() { return linearProjectStatus; }
-    public void setLinearProjectStatus(String linearProjectStatus) { this.linearProjectStatus = linearProjectStatus; }
+    public void setLinearProjectStatus(String linearProjectStatus) {
+        this.linearProjectStatus = normalizeProvisionStatus(linearProjectStatus);
+    }
     public String getLinearProjectId() { return linearProjectId; }
     public void setLinearProjectId(String linearProjectId) { this.linearProjectId = linearProjectId; }
     public String getWorkspacePath() { return workspacePath; }
     public void setWorkspacePath(String workspacePath) { this.workspacePath = workspacePath; }
     public String getFactoryStatus() { return factoryStatus; }
-    public void setFactoryStatus(String factoryStatus) { this.factoryStatus = factoryStatus; }
+    public void setFactoryStatus(String factoryStatus) {
+        this.factoryStatus = normalizeBoundedLength(factoryStatus, MAX_FACTORY_STATUS_LEN);
+    }
+
+    @PrePersist
+    @PreUpdate
+    void normalizeProvisioningFieldsBeforePersist() {
+        this.githubRepositoryStatus = normalizeProvisionStatus(this.githubRepositoryStatus);
+        this.linearProjectStatus = normalizeProvisionStatus(this.linearProjectStatus);
+        this.factoryStatus = normalizeBoundedLength(this.factoryStatus, MAX_FACTORY_STATUS_LEN);
+    }
+
+    public static String normalizeProvisionStatus(String value) {
+        return normalizeBoundedLength(value, MAX_PROVISION_STATUS_LEN);
+    }
+
+    public static String normalizeBoundedLength(String value, int maxLen) {
+        if (value == null || maxLen <= 0 || value.length() <= maxLen) {
+            return value;
+        }
+        if (maxLen <= TRUNCATION_SUFFIX.length()) {
+            return value.substring(0, maxLen);
+        }
+        return value.substring(0, maxLen - TRUNCATION_SUFFIX.length()) + TRUNCATION_SUFFIX;
+    }
 
     public java.time.Instant getLaunchabilityCheckedAt() { return launchabilityCheckedAt; }
     public void setLaunchabilityCheckedAt(java.time.Instant launchabilityCheckedAt) { this.launchabilityCheckedAt = launchabilityCheckedAt; }
