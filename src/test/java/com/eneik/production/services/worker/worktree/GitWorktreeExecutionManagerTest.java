@@ -113,6 +113,113 @@ class GitWorktreeExecutionManagerTest {
         }
     }
 
+    @Test
+    @DisplayName("Gate 17-1 (WO #17 / D013+D002+D008): Empty bare mirror missing remote.origin.url self-heals on getOrCreateBareMirror and creates valid worktree")
+    void emptyBareMirrorMissingOriginUrlSelfHealsAndCreatesWorktree(@TempDir Path tempDir) throws Exception {
+        // 1. Create a real bare remote "origin" with main branch and pom.xml
+        Path remoteOrigin = createSeededBareRemote(tempDir, "remote-factory-v2.git");
+
+        // 2. Reproduce exact production failure: pre-existing empty bare mirror with fetch refspec but NO remote.origin.url
+        Path worktreesDir = tempDir.resolve("worktrees");
+        Path mirrorsDir = tempDir.resolve("mirrors");
+        Path brokenMirror = mirrorsDir.resolve("eneik-factory-v2.git");
+        Files.createDirectories(brokenMirror);
+        runGit(brokenMirror, "git", "init", "--bare");
+        runGit(brokenMirror, "git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+
+        GitWorktreeExecutionManager manager = new GitWorktreeExecutionManager(
+                worktreesDir.toString(), mirrorsDir.toString(), tempDir.toString());
+
+        // Sanity: before self-heal, remote.origin.url is missing and refs/remotes/origin/main does not exist
+        assertNull(manager.getGitConfigValue(brokenMirror, "remote.origin.url"),
+                "Precondition: broken mirror must have no remote.origin.url");
+        assertNotEquals(0, manager.runCommand(brokenMirror, 10, "git", "rev-parse", "--verify", "refs/remotes/origin/main"),
+                "Precondition: broken mirror must have no refs/remotes/origin/main");
+
+        // 3. Call resolveBaseRepository / getOrCreateBareMirror with valid repoUrl
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        project.setRepoUrl(remoteOrigin.toString());
+        project.setDefaultBranch("main");
+
+        Path healedMirror = manager.resolveBaseRepository(project);
+        assertEquals(brokenMirror, healedMirror);
+
+        // 4. Verify self-heal: remote.origin.url configured and refs/remotes/origin/main fetched
+        assertEquals(remoteOrigin.toString(), manager.getRemoteOriginUrl(healedMirror),
+                "Self-healed mirror must have remote.origin.url set");
+        assertEquals(0, manager.runCommand(healedMirror, 10, "git", "rev-parse", "--verify", "refs/remotes/origin/main"),
+                "Self-healed mirror must have refs/remotes/origin/main");
+
+        // 5. Verify createWorktree succeeds and checks out pom.xml with common history
+        UUID taskId = UUID.randomUUID();
+        Path worktreePath = manager.createWorktree(taskId, healedMirror, "main");
+        try {
+            assertTrue(Files.exists(worktreePath.resolve("pom.xml")),
+                    "Worktree created from self-healed mirror must contain pom.xml from origin/main");
+            assertTrue(manager.hasCommonHistoryWithBase(worktreePath, "main"),
+                    "Worktree HEAD must share common history with origin/main");
+        } finally {
+            manager.removeWorktree(healedMirror, worktreePath);
+        }
+    }
+
+    @Test
+    @DisplayName("Gate 17-2 (WO #17 / D003): repositoryUrl fallback self-heals empty bare mirror when repoUrl is null")
+    void repositoryUrlFallbackSelfHealsEmptyMirrorWhenRepoUrlIsNull(@TempDir Path tempDir) throws Exception {
+        Path remoteOrigin = createSeededBareRemote(tempDir, "remote-fallback.git");
+
+        Path worktreesDir = tempDir.resolve("worktrees");
+        Path mirrorsDir = tempDir.resolve("mirrors");
+        Path brokenMirror = mirrorsDir.resolve("fallback-project.git");
+        Files.createDirectories(brokenMirror);
+        runGit(brokenMirror, "git", "init", "--bare");
+        runGit(brokenMirror, "git", "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+
+        GitWorktreeExecutionManager manager = new GitWorktreeExecutionManager(
+                worktreesDir.toString(), mirrorsDir.toString(), tempDir.toString());
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("fallback-project");
+        project.setRepoUrl(null);
+        project.setRepositoryUrl(remoteOrigin.toString());
+        project.setDefaultBranch("main");
+
+        assertEquals(remoteOrigin.toString(), manager.resolveEffectiveRepoUrl(project),
+                "resolveEffectiveRepoUrl must fall back to repositoryUrl when repoUrl is null");
+
+        Path healedMirror = manager.getOrCreateBareMirror(project);
+        assertEquals(remoteOrigin.toString(), manager.getRemoteOriginUrl(healedMirror));
+        assertEquals(0, manager.runCommand(healedMirror, 10, "git", "rev-parse", "--verify", "refs/remotes/origin/main"));
+
+        UUID taskId = UUID.randomUUID();
+        Path worktreePath = manager.createWorktree(taskId, healedMirror, "main");
+        try {
+            assertTrue(Files.exists(worktreePath.resolve("pom.xml")));
+            assertTrue(manager.resyncMirrorWithOriginMain(project),
+                    "resyncMirrorWithOriginMain must also succeed using repositoryUrl fallback");
+        } finally {
+            manager.removeWorktree(healedMirror, worktreePath);
+        }
+    }
+
+    private Path createSeededBareRemote(Path tempDir, String remoteName) throws Exception {
+        Path remoteOrigin = tempDir.resolve(remoteName);
+        Path seedDir = tempDir.resolve("seed-" + remoteName);
+        Files.createDirectories(remoteOrigin);
+        Files.createDirectories(seedDir);
+        runGit(remoteOrigin, "git", "init", "--bare", "-b", "main");
+        runGit(seedDir, "git", "init", "-b", "main");
+        runGit(seedDir, "git", "config", "user.name", "Test");
+        runGit(seedDir, "git", "config", "user.email", "test@example.com");
+        Files.writeString(seedDir.resolve("pom.xml"), "<project><artifactId>eneik-factory-v2</artifactId></project>\n", StandardCharsets.UTF_8);
+        runGit(seedDir, "git", "add", ".");
+        runGit(seedDir, "git", "commit", "-m", "initial commit with pom.xml");
+        runGit(seedDir, "git", "remote", "add", "origin", remoteOrigin.toString());
+        runGit(seedDir, "git", "push", "-u", "origin", "main");
+        return remoteOrigin;
+    }
+
     private void runGit(Path dir, String... cmd) throws Exception {
         Process p = new ProcessBuilder(cmd).directory(dir.toFile()).redirectErrorStream(true).start();
         int exit = p.waitFor();

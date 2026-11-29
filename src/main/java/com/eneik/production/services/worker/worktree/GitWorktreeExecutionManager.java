@@ -104,14 +104,39 @@ public class GitWorktreeExecutionManager {
                     log.warn("Failed to create bare mirror at {}: {}", mirrorPath, e.getMessage());
                 }
             } else {
-                // D013/D010 (Mechanism #13, 4A): Never run `--mirror` prune over local refs/heads/worker/*.
-                // Enforce safe remote-tracking refspec (+refs/heads/*:refs/remotes/origin/*) under per-mirror lock.
+                // D013/D010/D002 (Mechanism #13, 4A + Mechanism #19, WO #17):
+                // Never run `--mirror` prune over local refs/heads/worker/*.
+                // Enforce remote.origin.url + safe remote-tracking refspec under per-mirror lock,
+                // verify fetch exit code and default branch presence, and self-heal if broken.
+                String effectiveRepoUrl = resolveEffectiveRepoUrl(project);
+                String defaultBranch = resolveDefaultBranch(project);
                 try {
+                    ensureOriginRemoteUrl(mirrorPath, project);
                     ensureSafeOriginFetchRefspec(mirrorPath);
                     log.info("Fetching origin --prune with safe refspec for bare mirror at {}", mirrorPath);
-                    runCommand(mirrorPath, 60, "git", "fetch", "origin", SAFE_ORIGIN_FETCH_REFSPEC, "--prune");
+                    int fetchExit = runCommand(mirrorPath, 60, "git", "fetch", "origin", SAFE_ORIGIN_FETCH_REFSPEC, "--prune");
+                    boolean hasDefaultBranch = hasBranchOrRef(mirrorPath, "refs/remotes/origin/" + defaultBranch)
+                            || hasBranchOrRef(mirrorPath, "refs/heads/" + defaultBranch);
+                    if ((fetchExit != 0 || !hasDefaultBranch)
+                            && effectiveRepoUrl != null && !effectiveRepoUrl.isBlank()
+                            && isBareMirrorDirectory(mirrorPath)) {
+                        log.warn("Mechanism #19 (WO #17): Bare mirror at {} is unhealthy (fetchExit={}, hasDefaultBranch={}); self-healing from {}",
+                                mirrorPath, fetchExit, hasDefaultBranch, effectiveRepoUrl);
+                        deleteRecursively(mirrorPath.toFile());
+                        initializeBareMirror(mirrorsDir, mirrorPath, project);
+                    }
                 } catch (Exception e) {
                     log.warn("Fetch failed for mirror at {}: {}", mirrorPath, e.getMessage());
+                    if (effectiveRepoUrl != null && !effectiveRepoUrl.isBlank() && isBareMirrorDirectory(mirrorPath)) {
+                        try {
+                            log.warn("Mechanism #19 (WO #17): Reinitializing bare mirror at {} after fetch exception from {}",
+                                    mirrorPath, effectiveRepoUrl);
+                            deleteRecursively(mirrorPath.toFile());
+                            initializeBareMirror(mirrorsDir, mirrorPath, project);
+                        } catch (Exception reinitEx) {
+                            log.warn("Failed to self-heal bare mirror at {}: {}", mirrorPath, reinitEx.getMessage());
+                        }
+                    }
                 }
             }
             return mirrorPath;
@@ -132,12 +157,12 @@ public class GitWorktreeExecutionManager {
         ReentrantLock lock = lockForMirror(baseRepo);
         lock.lock();
         try {
-            String defaultBranch = (project.getDefaultBranch() != null && !project.getDefaultBranch().isBlank())
-                    ? project.getDefaultBranch().trim()
-                    : "main";
+            String defaultBranch = resolveDefaultBranch(project);
+            String effectiveRepoUrl = resolveEffectiveRepoUrl(project);
             log.warn("Mechanism #13 (4A): Resyncing mirror {} with origin/{}", baseRepo, defaultBranch);
 
             if (Files.exists(baseRepo)) {
+                ensureOriginRemoteUrl(baseRepo, project);
                 ensureSafeOriginFetchRefspec(baseRepo);
                 int fetchExit = runCommand(baseRepo, 60, "git", "fetch", "--force", "origin", SAFE_ORIGIN_FETCH_REFSPEC, "--prune");
                 if (fetchExit == 0 && hasBranchOrRef(baseRepo, "refs/remotes/origin/" + defaultBranch)) {
@@ -147,8 +172,8 @@ public class GitWorktreeExecutionManager {
                     return true;
                 }
                 // If bare mirror is damaged and we have a repoUrl, safely reinitialize it
-                if (project.getRepoUrl() != null && !project.getRepoUrl().isBlank() && isBareMirrorDirectory(baseRepo)) {
-                    log.warn("Mirror {} fetch failed (exit={}); reinitializing bare mirror from {}", baseRepo, fetchExit, project.getRepoUrl());
+                if (effectiveRepoUrl != null && !effectiveRepoUrl.isBlank() && isBareMirrorDirectory(baseRepo)) {
+                    log.warn("Mirror {} fetch failed (exit={}); reinitializing bare mirror from {}", baseRepo, fetchExit, effectiveRepoUrl);
                     deleteRecursively(baseRepo.toFile());
                     initializeBareMirror(baseRepo.getParent(), baseRepo, project);
                     return hasBranchOrRef(baseRepo, "refs/remotes/origin/" + defaultBranch)
@@ -179,20 +204,92 @@ public class GitWorktreeExecutionManager {
                 && !Files.exists(path.resolve(".git"));
     }
 
+    String resolveEffectiveRepoUrl(ProjectEntity project) {
+        if (project == null) {
+            return null;
+        }
+        if (project.getRepoUrl() != null && !project.getRepoUrl().isBlank()) {
+            return project.getRepoUrl().trim();
+        }
+        if (project.getRepositoryUrl() != null && !project.getRepositoryUrl().isBlank()) {
+            return project.getRepositoryUrl().trim();
+        }
+        return null;
+    }
+
+    String resolveAuthenticatedCloneUrl(String repoUrl) {
+        if (repoUrl == null || repoUrl.isBlank()) {
+            return repoUrl;
+        }
+        String cleanUrl = repoUrl.trim();
+        String token = resolveGitHubToken();
+        if (token != null && !token.isBlank() && cleanUrl.contains("github.com")) {
+            return formatAuthenticatedGitHubUrl(cleanUrl, token);
+        }
+        return cleanUrl;
+    }
+
+    private String resolveDefaultBranch(ProjectEntity project) {
+        return (project != null && project.getDefaultBranch() != null && !project.getDefaultBranch().isBlank())
+                ? project.getDefaultBranch().trim()
+                : "main";
+    }
+
+    void ensureOriginRemoteUrl(Path repoPath, ProjectEntity project) {
+        if (repoPath == null || !Files.exists(repoPath)) {
+            return;
+        }
+        String effectiveRepoUrl = resolveEffectiveRepoUrl(project);
+        if (effectiveRepoUrl == null || effectiveRepoUrl.isBlank()) {
+            return;
+        }
+        String targetUrl = resolveAuthenticatedCloneUrl(effectiveRepoUrl);
+        String currentUrl = getGitConfigValue(repoPath, "remote.origin.url");
+        if (currentUrl == null || currentUrl.isBlank() || !currentUrl.trim().equals(targetUrl.trim())) {
+            log.info("Mechanism #19 (WO #17): Configuring remote.origin.url for mirror {} -> {}", repoPath, effectiveRepoUrl);
+            runCommand(repoPath, 10, "git", "config", "remote.origin.url", targetUrl);
+        }
+    }
+
+    String getGitConfigValue(Path repoPath, String key) {
+        Process process = null;
+        try {
+            process = new ProcessBuilder("git", "config", "--get", key)
+                    .directory(repoPath.toFile())
+                    .redirectErrorStream(true)
+                    .start();
+            String value = null;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line = reader.readLine();
+                if (line != null && !line.isBlank()) {
+                    value = line.trim();
+                }
+            }
+            boolean finished = process.waitFor(10, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+                return null;
+            }
+            return process.exitValue() == 0 ? value : null;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            reapProcessQuietly(process);
+        }
+    }
+
     private void initializeBareMirror(Path mirrorsDir, Path mirrorPath, ProjectEntity project) throws IOException {
         if (mirrorsDir != null) {
             Files.createDirectories(mirrorsDir);
         }
-        String repoUrl = project != null ? project.getRepoUrl() : null;
+        String repoUrl = resolveEffectiveRepoUrl(project);
         if (repoUrl != null && !repoUrl.isBlank()) {
-            String cloneUrl = repoUrl;
-            String token = resolveGitHubToken();
-            if (token != null && repoUrl.contains("github.com")) {
-                cloneUrl = formatAuthenticatedGitHubUrl(repoUrl, token);
-            }
+            String cloneUrl = resolveAuthenticatedCloneUrl(repoUrl);
             log.info("Cloning bare repo for {} from {} to {}", project.getName(), repoUrl, mirrorPath);
             int cloneExit = runCommand(mirrorsDir, 120, "git", "clone", "--bare", cloneUrl, mirrorPath.toString());
             if (cloneExit == 0 && Files.exists(mirrorPath)) {
+                ensureOriginRemoteUrl(mirrorPath, project);
                 ensureSafeOriginFetchRefspec(mirrorPath);
                 runCommand(mirrorPath, 60, "git", "fetch", "origin", SAFE_ORIGIN_FETCH_REFSPEC, "--prune");
             }
