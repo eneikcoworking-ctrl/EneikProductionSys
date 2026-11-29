@@ -541,6 +541,30 @@ public class JulesDispatchService {
     private final java.util.concurrent.ExecutorService sovereignWorkerExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(8);
     private final java.util.Set<UUID> activeSovereignSessionIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<UUID> activeSovereignTaskIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Map<UUID, java.util.Set<UUID>> activeSovereignFallbackSessionsByTask =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    boolean isSovereignSessionActive(JulesSessionEntity session) {
+        if (session == null) {
+            return false;
+        }
+        UUID sessionId = session.getId();
+        if (sessionId != null && activeSovereignSessionIds.contains(sessionId)) {
+            return true;
+        }
+        UUID taskId = session.getTaskId();
+        if (taskId != null && activeSovereignTaskIds.contains(taskId)) {
+            if (sessionId != null) {
+                activeSovereignSessionIds.add(sessionId);
+                activeSovereignFallbackSessionsByTask
+                        .computeIfAbsent(taskId, ignored -> java.util.concurrent.ConcurrentHashMap.newKeySet())
+                        .add(sessionId);
+            }
+            return true;
+        }
+        return false;
+    }
 
     public void setTocSentinelService(com.eneik.production.toc.service.TocSentinelService tocSentinelService) {
         this.tocSentinelService = tocSentinelService;
@@ -723,10 +747,19 @@ public class JulesDispatchService {
                     JulesSessionEntity preSaved = julesSessionRepository.save(session);
                     if (preSaved != null && preSaved.getId() != null) {
                         UUID preSavedId = preSaved.getId();
+                        UUID activeTaskId = task.getId();
                         activeSovereignSessionIds.add(preSavedId);
+                        if (activeTaskId != null) {
+                            activeSovereignTaskIds.add(activeTaskId);
+                        }
                         sovereignWorkerExecutor.submit(() -> {
+                            UUID engineSessionId = null;
                             try {
                                 var asyncResult = workerExecutionRouter.dispatch(task, account, mode);
+                                if (asyncResult != null && asyncResult.sessionId() != null) {
+                                    engineSessionId = asyncResult.sessionId();
+                                    activeSovereignSessionIds.add(engineSessionId);
+                                }
                                 JulesSessionEntity finished = julesSessionRepository.findById(preSavedId).orElse(null);
                                 // Mechanism #13 (4A): If router/engine created a separate session, close orphaned preSaved session
                                 if (asyncResult != null && asyncResult.sessionId() != null && !asyncResult.sessionId().equals(preSavedId)) {
@@ -772,6 +805,16 @@ public class JulesDispatchService {
                                 claimService.releaseClaimToQueue(task.getId(), err);
                             } finally {
                                 activeSovereignSessionIds.remove(preSavedId);
+                                if (engineSessionId != null) {
+                                    activeSovereignSessionIds.remove(engineSessionId);
+                                }
+                                if (activeTaskId != null) {
+                                    activeSovereignTaskIds.remove(activeTaskId);
+                                    java.util.Set<UUID> fallbackSessionIds = activeSovereignFallbackSessionsByTask.remove(activeTaskId);
+                                    if (fallbackSessionIds != null) {
+                                        activeSovereignSessionIds.removeAll(fallbackSessionIds);
+                                    }
+                                }
                             }
                         });
                         return preSaved;
@@ -1158,7 +1201,7 @@ public class JulesDispatchService {
         if (session.getWorkerEngine() != null && !"JULES".equalsIgnoreCase(session.getWorkerEngine())) {
             if (workerExecutionRouter != null) {
                 boolean isMockRouter = workerExecutionRouter.getClass().getName().contains("Mock");
-                if (!isMockRouter && "running".equals(session.getStatus()) && !activeSovereignSessionIds.contains(session.getId())) {
+                if (!isMockRouter && "running".equals(session.getStatus()) && !isSovereignSessionActive(session)) {
                     log.warn("Sovereign session {} (ext={}) for task {} is marked running in DB but has no active worker thread after restart; closing and releasing claim to queue",
                             session.getId(), session.getExternalSessionId(), session.getTaskId());
                     closeSessionAsNoCode(session, "Orphaned local sovereign session after container restart");
@@ -1210,7 +1253,7 @@ public class JulesDispatchService {
         }
 
         if (julesApiClient.isSovereignSessionId(session.getExternalSessionId())) {
-            if ("running".equals(session.getStatus()) && !activeSovereignSessionIds.contains(session.getId())) {
+            if ("running".equals(session.getStatus()) && !isSovereignSessionActive(session)) {
                 log.warn("Sovereign session {} (ext={}) for task {} is marked running in DB but has no active worker thread after restart; closing and releasing claim to queue",
                         session.getId(), session.getExternalSessionId(), session.getTaskId());
                 closeSessionAsNoCode(session, "Orphaned local sovereign session after container restart");

@@ -42,23 +42,82 @@ public class LocalAgyCliClient {
     private boolean customRunnerSet = false;
     private static final int STREAM_READER_POOL_SIZE = 8;
     private static final AtomicInteger STREAM_READER_SEQ = new AtomicInteger(1);
+    private static final int DEFAULT_BRIDGE_CONNECT_TIMEOUT_SECONDS = 5;
+    private static final int DEFAULT_BRIDGE_EXECUTION_TIMEOUT_SECONDS = 360;
+    private static final int DEFAULT_BRIDGE_READ_TIMEOUT_BUFFER_SECONDS = 60;
     private final ExecutorService streamReaderPool = Executors.newFixedThreadPool(STREAM_READER_POOL_SIZE, r -> {
         Thread thread = new Thread(r, "local-agy-stream-reader-" + STREAM_READER_SEQ.getAndIncrement());
         thread.setDaemon(true);
         return thread;
     });
-    private final java.net.http.HttpClient sharedHttpClient = java.net.http.HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(10)).build();
+    private volatile java.time.Duration bridgeConnectTimeout = java.time.Duration.ofSeconds(
+            parsePositiveIntEnv("SOVEREIGN_HOST_BRIDGE_CONNECT_TIMEOUT_SECONDS", DEFAULT_BRIDGE_CONNECT_TIMEOUT_SECONDS)
+    );
+    private volatile java.time.Duration bridgeReadTimeoutOverride = parseOptionalDurationSecondsEnv("SOVEREIGN_HOST_BRIDGE_READ_TIMEOUT_SECONDS");
+    private volatile java.net.http.HttpClient sharedHttpClient = java.net.http.HttpClient.newBuilder()
+            .connectTimeout(bridgeConnectTimeout)
+            .build();
+    private volatile List<String> bridgeUrls = List.of(
+            System.getenv().getOrDefault("SOVEREIGN_HOST_BRIDGE_URL", "http://host.docker.internal:8095/execute-agy"),
+            "http://172.17.0.1:8095/execute-agy",
+            "http://127.0.0.1:8095/execute-agy"
+    );
 
     @PreDestroy
     public void shutdown() {
         streamReaderPool.shutdownNow();
     }
 
-    private static final String[] BRIDGE_URLS = new String[] {
-            System.getenv().getOrDefault("SOVEREIGN_HOST_BRIDGE_URL", "http://host.docker.internal:8095/execute-agy"),
-            "http://172.17.0.1:8095/execute-agy",
-            "http://127.0.0.1:8095/execute-agy"
-    };
+    private static int parsePositiveIntEnv(String envName, int defaultValue) {
+        String raw = System.getenv(envName);
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return parsed > 0 ? parsed : defaultValue;
+        } catch (NumberFormatException ignored) {
+            return defaultValue;
+        }
+    }
+
+    private static java.time.Duration parseOptionalDurationSecondsEnv(String envName) {
+        String raw = System.getenv(envName);
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.trim());
+            return parsed > 0 ? java.time.Duration.ofSeconds(parsed) : null;
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    void configureBridgeForTesting(List<String> urls, java.time.Duration connectTimeout, java.time.Duration readTimeout) {
+        if (urls != null && !urls.isEmpty()) {
+            this.bridgeUrls = List.copyOf(urls);
+        }
+        if (connectTimeout != null && !connectTimeout.isNegative() && !connectTimeout.isZero()) {
+            this.bridgeConnectTimeout = connectTimeout;
+            this.sharedHttpClient = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(connectTimeout)
+                    .build();
+        }
+        this.bridgeReadTimeoutOverride = readTimeout;
+    }
+
+    java.time.Duration getBridgeConnectTimeout() {
+        return bridgeConnectTimeout;
+    }
+
+    java.time.Duration resolveBridgeReadTimeout(int requestedTimeoutSeconds) {
+        if (bridgeReadTimeoutOverride != null) {
+            return bridgeReadTimeoutOverride;
+        }
+        int effectiveExecTimeout = Math.max(requestedTimeoutSeconds, DEFAULT_BRIDGE_EXECUTION_TIMEOUT_SECONDS);
+        return java.time.Duration.ofSeconds(effectiveExecTimeout + DEFAULT_BRIDGE_READ_TIMEOUT_BUFFER_SECONDS);
+    }
 
     @FunctionalInterface
     public interface ProcessRunner {
@@ -177,7 +236,9 @@ public class LocalAgyCliClient {
         return outputParser.parse(stdout, model);
     }
 
-    private ProcessResult callHostBridge(String executionUser, String model, String prompt, int timeoutSeconds) throws IOException {
+    ProcessResult callHostBridge(String executionUser, String model, String prompt, int timeoutSeconds) throws IOException {
+        int effectivePayloadTimeoutSeconds = Math.max(timeoutSeconds, DEFAULT_BRIDGE_EXECUTION_TIMEOUT_SECONDS);
+        java.time.Duration effectiveReadTimeout = resolveBridgeReadTimeout(timeoutSeconds);
         String jsonPayload;
         try {
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
@@ -185,7 +246,7 @@ public class LocalAgyCliClient {
                     "user", executionUser,
                     "model", model,
                     "prompt", prompt,
-                    "timeoutSeconds", timeoutSeconds
+                    "timeoutSeconds", effectivePayloadTimeoutSeconds
             );
             jsonPayload = mapper.writeValueAsString(req);
         } catch (Exception e) {
@@ -195,11 +256,11 @@ public class LocalAgyCliClient {
         java.net.http.HttpClient httpClient = this.sharedHttpClient;
 
         IOException lastException = null;
-        for (String url : BRIDGE_URLS) {
+        for (String url : this.bridgeUrls) {
             try {
                 java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
                         .uri(java.net.URI.create(url))
-                        .timeout(java.time.Duration.ofSeconds(timeoutSeconds + 15))
+                        .timeout(effectiveReadTimeout)
                         .header("Content-Type", "application/json; charset=utf-8")
                         .POST(java.net.http.HttpRequest.BodyPublishers.ofString(jsonPayload, StandardCharsets.UTF_8))
                         .build();
@@ -222,6 +283,15 @@ public class LocalAgyCliClient {
                 throw new IOException("Host bridge returned HTTP " + response.statusCode() + ": " + response.body());
             } catch (com.eneik.production.services.worker.worktree.ExclusionaryReasonViolationException d006) {
                 throw d006;
+            } catch (java.net.http.HttpConnectTimeoutException e) {
+                log.warn("Connect timeout ({}ms) reaching bridge at {}; trying next backup endpoint: {}",
+                        bridgeConnectTimeout.toMillis(), url, e.getMessage());
+                lastException = e;
+            } catch (java.net.http.HttpTimeoutException e) {
+                log.error("Read timeout ({}s) waiting for accepted /execute-agy at {}; suppressing failover to backup bridge IPs to prevent duplicate execution: {}",
+                        effectiveReadTimeout.toSeconds(), url, e.getMessage());
+                throw new IOException("Sovereign Host Bridge read timeout at " + url
+                        + " (request already accepted; failover to backup IPs suppressed): " + e.getMessage(), e);
             } catch (IOException e) {
                 log.warn("Attempt to connect to bridge at {} failed: {}", url, e.getMessage());
                 lastException = e;

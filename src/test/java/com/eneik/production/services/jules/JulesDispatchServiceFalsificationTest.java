@@ -254,4 +254,136 @@ class JulesDispatchServiceFalsificationTest {
         assertEquals("No project found for task", result.reason());
         verifyNoInteractions(julesApiClient);
     }
+
+    @Test
+    @DisplayName("Gate 19-1 (D002/D013): Active fallback LOCAL_AGY session UUID is tracked and never falsely killed by pollStatus")
+    void gate19_1_activeFallbackLocalAgySessionIsNotFalselyKilledByPollStatus() throws Exception {
+        UUID taskId = UUID.randomUUID();
+        UUID accountId = UUID.randomUUID();
+        UUID preSavedId = UUID.randomUUID();
+        UUID fallbackSessionId = UUID.randomUUID();
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("eneik-factory-v2");
+
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setStatus(TaskStatus.claimed);
+        task.setTargetContext(TargetContext.PRODUCT_CODEBASE);
+        task.setProject(project);
+
+        JulesSessionEntity fallbackSession = new JulesSessionEntity();
+        fallbackSession.setId(fallbackSessionId);
+        fallbackSession.setTaskId(taskId);
+        fallbackSession.setAccountId(accountId);
+        fallbackSession.setWorkerEngine("LOCAL_AGY");
+        fallbackSession.setExternalSessionId("local-agy-" + UUID.randomUUID());
+        fallbackSession.setStatus("running");
+
+        java.util.concurrent.CountDownLatch fallbackStarted = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch allowWorkerFinish = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch workerDone = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicInteger pollInvocations = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        // Non-mock subclass so isMockRouter == false and the real async sovereign executor path is exercised
+        com.eneik.production.services.worker.WorkerExecutionRouter realFallbackRouter =
+                new com.eneik.production.services.worker.WorkerExecutionRouter(
+                        null, null, null, null, null, julesSessionRepository) {
+                    @Override
+                    public com.eneik.production.services.worker.WorkerEngineType resolveEngineMode() {
+                        return com.eneik.production.services.worker.WorkerEngineType.HYBRID;
+                    }
+
+                    @Override
+                    public com.eneik.production.services.worker.WorkerDispatchResult dispatch(
+                            TaskEntity t, AccountEntity a, String m) {
+                        fallbackStarted.countDown();
+                        try {
+                            allowWorkerFinish.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            workerDone.countDown();
+                        }
+                        return com.eneik.production.services.worker.WorkerDispatchResult.ok(
+                                fallbackSessionId, fallbackSession.getExternalSessionId(),
+                                com.eneik.production.services.worker.WorkerEngineType.LOCAL_AGY, null);
+                    }
+
+                    @Override
+                    public com.eneik.production.services.worker.WorkerPollResult poll(UUID sid) {
+                        pollInvocations.incrementAndGet();
+                        return com.eneik.production.services.worker.WorkerPollResult.inProgress(sid, "running");
+                    }
+                };
+        dispatchService.setWorkerExecutionRouter(realFallbackRouter);
+
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(Collections.emptyList());
+        when(julesSessionRepository.save(any(JulesSessionEntity.class))).thenAnswer(invocation -> {
+            JulesSessionEntity s = invocation.getArgument(0);
+            if (s.getId() == null) {
+                s.setId(preSavedId);
+            }
+            return s;
+        });
+        when(julesSessionRepository.findById(fallbackSessionId)).thenReturn(java.util.Optional.of(fallbackSession));
+        when(julesSessionRepository.findById(preSavedId)).thenReturn(java.util.Optional.empty());
+
+        JulesDispatchResult dispatchResult = dispatchService.dispatch(task, accountId, "IMPLEMENTER");
+        assertTrue(dispatchResult.dispatched(), "Sovereign async dispatch must succeed");
+        assertTrue(fallbackStarted.await(5, java.util.concurrent.TimeUnit.SECONDS), "Fallback worker thread must start");
+
+        // Poll the newly created fallback LOCAL_AGY session while the async worker thread is still running
+        JulesSessionEntity polled = dispatchService.pollStatus(fallbackSessionId);
+
+        assertEquals("running", polled.getStatus(),
+                "Live fallback LOCAL_AGY session must NOT be falsely killed by pollStatus");
+        assertEquals(1, pollInvocations.get(), "Router poll() must be invoked for live fallback session");
+        assertTrue(dispatchService.isSovereignSessionActive(fallbackSession),
+                "Fallback session UUID must be registered as active while worker thread runs");
+        verify(claimService, never()).releaseClaimToQueue(any(), any());
+
+        // Let the async worker complete and verify cleanup of active sets
+        allowWorkerFinish.countDown();
+        assertTrue(workerDone.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        long deadline = System.currentTimeMillis() + 3000;
+        while (dispatchService.isSovereignSessionActive(fallbackSession) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertFalse(dispatchService.isSovereignSessionActive(fallbackSession),
+                "Active sovereign tracking must be cleaned up once the worker thread exits");
+    }
+
+    @Test
+    @DisplayName("Gate 19-2 (D002/D013): Post-restart orphaned LOCAL_AGY session with no active worker IS closed by pollStatus")
+    void gate19_2_genuinelyOrphanedSovereignSessionAfterRestartIsClosed() {
+        UUID taskId = UUID.randomUUID();
+        UUID orphanSessionId = UUID.randomUUID();
+
+        JulesSessionEntity orphanSession = new JulesSessionEntity();
+        orphanSession.setId(orphanSessionId);
+        orphanSession.setTaskId(taskId);
+        orphanSession.setWorkerEngine("LOCAL_AGY");
+        orphanSession.setExternalSessionId("local-agy-" + UUID.randomUUID());
+        orphanSession.setStatus("running");
+
+        com.eneik.production.services.worker.WorkerExecutionRouter realRouter =
+                new com.eneik.production.services.worker.WorkerExecutionRouter(
+                        null, null, null, null, null, julesSessionRepository) {
+                    @Override
+                    public com.eneik.production.services.worker.WorkerEngineType resolveEngineMode() {
+                        return com.eneik.production.services.worker.WorkerEngineType.HYBRID;
+                    }
+                };
+        dispatchService.setWorkerExecutionRouter(realRouter);
+
+        when(julesSessionRepository.findById(orphanSessionId)).thenReturn(java.util.Optional.of(orphanSession));
+
+        JulesSessionEntity polled = dispatchService.pollStatus(orphanSessionId);
+
+        assertEquals("closed_no_code", polled.getStatus(),
+                "Genuinely orphaned sovereign session after restart must still be closed");
+        verify(claimService).releaseClaimToQueue(eq(taskId), contains("Orphaned local sovereign session"));
+    }
 }

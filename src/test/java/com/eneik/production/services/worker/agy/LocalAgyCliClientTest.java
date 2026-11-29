@@ -146,4 +146,121 @@ class LocalAgyCliClientTest {
                 client.generateSolution(task, "", account, null)
         );
     }
+
+    @Test
+    @DisplayName("Gate 19-3 (D013): Bridge connectTimeout is short and separated from readTimeout sufficient for agy generation")
+    void gate19_3_bridgeConnectAndReadTimeoutsAreSeparated() {
+        java.time.Duration connectTimeout = client.getBridgeConnectTimeout();
+        java.time.Duration readTimeout = client.resolveBridgeReadTimeout(LocalAgyCommandBuilder.DEFAULT_TIMEOUT_SECONDS);
+
+        assertTrue(connectTimeout.toSeconds() <= 10, "connectTimeout must stay short for fast failover");
+        assertTrue(readTimeout.toSeconds() >= 420,
+                "readTimeout must be sufficient for full agy generation (>= 420s), got " + readTimeout.toSeconds() + "s");
+        assertTrue(readTimeout.compareTo(connectTimeout) > 0, "readTimeout must strictly exceed connectTimeout");
+    }
+
+    @Test
+    @DisplayName("Gate 19-4 (D013/D008): Read timeout on accepted /execute-agy MUST NOT duplicate request to backup bridge IP")
+    void gate19_4_readTimeoutSuppressesFailoverToBackupBridgeIp() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger primaryHits = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger backupHits = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        com.sun.net.httpserver.HttpServer primaryServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        primaryServer.createContext("/execute-agy", exchange -> {
+            primaryHits.incrementAndGet();
+            try {
+                Thread.sleep(700);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            byte[] body = "{\"exitCode\":0,\"stdout\":\"late\",\"stderr\":\"\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try {
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            } catch (java.io.IOException ignored) {
+            } finally {
+                exchange.close();
+            }
+        });
+        primaryServer.start();
+
+        com.sun.net.httpserver.HttpServer backupServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        backupServer.createContext("/execute-agy", exchange -> {
+            backupHits.incrementAndGet();
+            byte[] body = "{\"exitCode\":0,\"stdout\":\"duplicate\",\"stderr\":\"\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        backupServer.start();
+
+        try {
+            String primaryUrl = "http://127.0.0.1:" + primaryServer.getAddress().getPort() + "/execute-agy";
+            String backupUrl = "http://127.0.0.1:" + backupServer.getAddress().getPort() + "/execute-agy";
+            client.configureBridgeForTesting(
+                    java.util.List.of(primaryUrl, backupUrl),
+                    java.time.Duration.ofSeconds(2),
+                    java.time.Duration.ofMillis(200)
+            );
+
+            java.io.IOException thrown = assertThrows(java.io.IOException.class, () ->
+                    client.callHostBridge("remotecli3", "gemini-3.8-flash-medium", "test prompt", 180)
+            );
+
+            assertTrue(thrown.getMessage().toLowerCase().contains("read timeout"),
+                    "Exception must clearly report read timeout: " + thrown.getMessage());
+            assertInstanceOf(java.net.http.HttpTimeoutException.class, thrown.getCause(),
+                    "Underlying cause must be HttpTimeoutException");
+            assertEquals(1, primaryHits.get(), "Primary bridge endpoint must have received the request once");
+            assertEquals(0, backupHits.get(),
+                    "Backup bridge IP must NOT receive a duplicate /execute-agy request after readTimeout");
+        } finally {
+            primaryServer.stop(0);
+            backupServer.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("Gate 19-5 (D013): Genuine connect failure on primary endpoint still fails over to backup bridge IP")
+    void gate19_5_connectFailureStillFailsOverToBackupBridgeIp() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger backupHits = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        // Allocate and immediately close a local port to guarantee an immediate ConnectException
+        int closedPort;
+        try (java.net.ServerSocket ss = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            closedPort = ss.getLocalPort();
+        }
+
+        com.sun.net.httpserver.HttpServer backupServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        backupServer.createContext("/execute-agy", exchange -> {
+            backupHits.incrementAndGet();
+            byte[] body = "{\"exitCode\":0,\"stdout\":\"backup-ok\",\"stderr\":\"\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        backupServer.start();
+
+        try {
+            String unreachablePrimary = "http://127.0.0.1:" + closedPort + "/execute-agy";
+            String backupUrl = "http://127.0.0.1:" + backupServer.getAddress().getPort() + "/execute-agy";
+            client.configureBridgeForTesting(
+                    java.util.List.of(unreachablePrimary, backupUrl),
+                    java.time.Duration.ofSeconds(2),
+                    java.time.Duration.ofSeconds(5)
+            );
+
+            LocalAgyCliClient.ProcessResult res = client.callHostBridge(
+                    "remotecli3", "gemini-3.8-flash-medium", "test prompt", 180);
+
+            assertEquals(0, res.exitCode());
+            assertEquals("backup-ok", res.stdout());
+            assertEquals(1, backupHits.get(), "Backup bridge endpoint must serve request on primary connect failure");
+        } finally {
+            backupServer.stop(0);
+        }
+    }
 }
