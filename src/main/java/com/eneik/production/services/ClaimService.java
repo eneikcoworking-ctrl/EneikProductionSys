@@ -51,8 +51,25 @@ public class ClaimService {
     private final String configuredApiKey;
     private final java.util.concurrent.atomic.AtomicLong pullClaimsCount = new java.util.concurrent.atomic.AtomicLong(0);
     private final java.util.concurrent.ConcurrentHashMap<UUID, Instant> taskBackoffUntil = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile Instant runtimeBootInstant = Instant.now();
 
     public static final String PAYLOAD_DISPATCH_BACKOFF_UNTIL = "dispatch_backoff_until";
+    public static final String PAYLOAD_DISPATCH_BACKOFF_CATEGORY = "dispatch_backoff_category";
+    public static final String PAYLOAD_DISPATCH_BACKOFF_SET_AT = "dispatch_backoff_set_at";
+
+    public enum DispatchFailureCategory {
+        INFRASTRUCTURE_MIRROR_WORKTREE,
+        QUOTA_RATE_LIMIT,
+        WORKER_EXECUTION_FAILURE
+    }
+
+    public Instant getRuntimeBootInstant() {
+        return runtimeBootInstant;
+    }
+
+    void setRuntimeBootInstantForTesting(Instant runtimeBootInstant) {
+        this.runtimeBootInstant = runtimeBootInstant != null ? runtimeBootInstant : Instant.now();
+    }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.context.annotation.Lazy
@@ -696,11 +713,13 @@ public class ClaimService {
         }
 
         Duration backoff = computeExponentialBackoff(Math.max(1L, refusals));
-        Instant backoffUntil = Instant.now().plus(backoff);
+        Instant setAt = Instant.now();
+        Instant backoffUntil = setAt.plus(backoff);
+        DispatchFailureCategory failureCategory = classifyDispatchFailureCategory(reason);
         taskBackoffUntil.put(taskId, backoffUntil);
 
-        log.warn("ClaimService.releaseClaimToQueue: task {} dispatch refused (attempt {}/{} against budget {}, backoff={}m until {}): {}",
-                taskId, refusals, budget, budget, backoff.toMinutes(), backoffUntil, reason);
+        log.warn("ClaimService.releaseClaimToQueue: task {} dispatch refused (attempt {}/{} against budget {}, category={}, backoff={}m until {}): {}",
+                taskId, refusals, budget, budget, failureCategory, backoff.toMinutes(), backoffUntil, reason);
 
         int revived = taskRepository.writeStatusUnlessTerminal(taskId, TaskStatus.queued);
         if (revived == 0) {
@@ -708,7 +727,7 @@ public class ClaimService {
         } else {
             taskRepository.findById(taskId).ifPresent(task -> {
                 task.setJulesDispatchStatus(reason);
-                writeTaskBackoffToPayload(task, backoffUntil);
+                writeTaskBackoffToPayload(task, backoffUntil, failureCategory, setAt);
                 taskRepository.save(task);
             });
         }
@@ -894,6 +913,33 @@ public class ClaimService {
                 || lower.contains("jules_daily_limit");
     }
 
+    /**
+     * D007/D013 (Mechanism #20, WO #18): Causal classification of dispatch failures so stale
+     * factory infrastructure cooldowns (broken bare mirror / git worktree exit 128) recorded
+     * before the current runtime boot can be cleared after a backend fix/restart, while
+     * quota/rate-limit (429) and current-runtime failures preserve 100% of exponential backoff.
+     */
+    public static DispatchFailureCategory classifyDispatchFailureCategory(String reason) {
+        if (isQuotaFailureReason(reason)) {
+            return DispatchFailureCategory.QUOTA_RATE_LIMIT;
+        }
+        if (reason == null || reason.isBlank()) {
+            return DispatchFailureCategory.WORKER_EXECUTION_FAILURE;
+        }
+        String lower = reason.toLowerCase(Locale.ROOT);
+        if (lower.contains("git worktree")
+                || lower.contains("bare mirror")
+                || lower.contains("remote.origin")
+                || lower.contains("exited with code 128")
+                || lower.contains("does not appear to be a git repository")
+                || lower.contains("failed to create worktree")
+                || lower.contains("mirror")
+                || lower.contains("worktree")) {
+            return DispatchFailureCategory.INFRASTRUCTURE_MIRROR_WORKTREE;
+        }
+        return DispatchFailureCategory.WORKER_EXECUTION_FAILURE;
+    }
+
     public java.util.Optional<Instant> getTaskBackoffUntil(UUID taskId) {
         if (taskId == null) {
             return java.util.Optional.empty();
@@ -947,14 +993,59 @@ public class ClaimService {
         if (raw == null || raw.isBlank()) {
             return null;
         }
+        Instant until;
         try {
-            return Instant.parse(raw.trim());
+            until = Instant.parse(raw.trim());
         } catch (Exception ignored) {
             return null;
+        }
+
+        DispatchFailureCategory category = resolveStoredBackoffCategory(task);
+        boolean setBeforeBoot = isBackoffSetBeforeBoot(task);
+        if (category == DispatchFailureCategory.INFRASTRUCTURE_MIRROR_WORKTREE && setBeforeBoot) {
+            return null;
+        }
+        return until;
+    }
+
+    private DispatchFailureCategory resolveStoredBackoffCategory(TaskEntity task) {
+        String rawCategory = task.getPayload().path(PAYLOAD_DISPATCH_BACKOFF_CATEGORY).asText(null);
+        if (rawCategory != null && !rawCategory.isBlank()) {
+            try {
+                return DispatchFailureCategory.valueOf(rawCategory.trim());
+            } catch (IllegalArgumentException ignored) {
+                // Fall back to julesDispatchStatus classification
+            }
+        }
+        return classifyDispatchFailureCategory(task.getJulesDispatchStatus());
+    }
+
+    private boolean isBackoffSetBeforeBoot(TaskEntity task) {
+        Instant boot = this.runtimeBootInstant;
+        if (boot == null) {
+            return false;
+        }
+        String rawSetAt = task.getPayload().path(PAYLOAD_DISPATCH_BACKOFF_SET_AT).asText(null);
+        if (rawSetAt == null || rawSetAt.isBlank()) {
+            // Legacy payload written before WO #18 (predates current runtime boot)
+            return true;
+        }
+        try {
+            return Instant.parse(rawSetAt.trim()).isBefore(boot);
+        } catch (Exception ignored) {
+            return false;
         }
     }
 
     private void writeTaskBackoffToPayload(TaskEntity task, Instant backoffUntil) {
+        writeTaskBackoffToPayload(task, backoffUntil, null, null);
+    }
+
+    private void writeTaskBackoffToPayload(
+            TaskEntity task,
+            Instant backoffUntil,
+            DispatchFailureCategory category,
+            Instant setAt) {
         if (task == null) {
             return;
         }
@@ -963,8 +1054,16 @@ public class ClaimService {
                 : com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
         if (backoffUntil == null) {
             node.remove(PAYLOAD_DISPATCH_BACKOFF_UNTIL);
+            node.remove(PAYLOAD_DISPATCH_BACKOFF_CATEGORY);
+            node.remove(PAYLOAD_DISPATCH_BACKOFF_SET_AT);
         } else {
             node.put(PAYLOAD_DISPATCH_BACKOFF_UNTIL, backoffUntil.toString());
+            if (category != null) {
+                node.put(PAYLOAD_DISPATCH_BACKOFF_CATEGORY, category.name());
+            } else {
+                node.remove(PAYLOAD_DISPATCH_BACKOFF_CATEGORY);
+            }
+            node.put(PAYLOAD_DISPATCH_BACKOFF_SET_AT, (setAt != null ? setAt : Instant.now()).toString());
         }
         task.setPayload(node);
     }
@@ -1272,8 +1371,10 @@ public class ClaimService {
 
     public boolean isIdenticalUnattributedRefusalThrottled(UUID taskId, Instant now) {
         Instant current = now != null ? now : Instant.now();
+        Instant boot = this.runtimeBootInstant;
         List<JulesSessionEntity> failedSessions = julesSessionRepository.findByTaskId(taskId).stream()
                 .filter(ClaimService::isCountedDispatchRefusalSession)
+                .filter(session -> !isStalePreBootInfrastructureRefusal(session, boot))
                 .sorted(Comparator.comparing(JulesSessionEntity::getCreatedAt, Comparator.nullsLast(Comparator.naturalOrder())).reversed())
                 .toList();
         if (failedSessions.isEmpty()) {
@@ -1302,6 +1403,17 @@ public class ClaimService {
         Instant lastAttemptAt = newest.getCreatedAt() != null ? newest.getCreatedAt() : current;
         Instant nextAllowed = lastAttemptAt.plus(DEFAULT_IDENTICAL_UNATTRIBUTED_BACKOFF);
         return current.isBefore(nextAllowed);
+    }
+
+    private static boolean isStalePreBootInfrastructureRefusal(JulesSessionEntity session, Instant boot) {
+        if (session == null || boot == null) {
+            return false;
+        }
+        if (classifyDispatchFailureCategory(session.getClosureReason()) != DispatchFailureCategory.INFRASTRUCTURE_MIRROR_WORKTREE) {
+            return false;
+        }
+        Instant createdAt = session.getCreatedAt();
+        return createdAt != null && createdAt.isBefore(boot);
     }
 
     /**

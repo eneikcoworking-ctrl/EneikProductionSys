@@ -257,4 +257,130 @@ class ClaimServiceTest {
         assertEquals(TaskStatus.blocked, task.getStatus());
         assertTrue(task.getJulesDispatchStatus().startsWith("NEEDS_RECOMPILATION:"));
     }
+
+    @Test
+    @DisplayName("Gate 18-1 (D007/D013): Pre-boot INFRASTRUCTURE_MIRROR_WORKTREE backoff (explicit & legacy) and pre-boot infra refusal throttling are cleared on boot")
+    void preBootInfrastructureBackoffAndThrottlingClearedOnRestart() {
+        Instant bootTime = Instant.parse("2026-11-29T18:00:00Z");
+        Instant now = bootTime.plusSeconds(30);
+        claimService.setRuntimeBootInstantForTesting(bootTime);
+
+        // 1. Explicit WO #18 payload with INFRASTRUCTURE_MIRROR_WORKTREE set before boot
+        UUID explicitTaskId = UUID.randomUUID();
+        TaskEntity explicitTask = newTask(explicitTaskId, TaskStatus.queued);
+        com.fasterxml.jackson.databind.node.ObjectNode explicitPayload =
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        explicitPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_UNTIL, bootTime.plus(Duration.ofMinutes(40)).toString());
+        explicitPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_CATEGORY,
+                ClaimService.DispatchFailureCategory.INFRASTRUCTURE_MIRROR_WORKTREE.name());
+        explicitPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_SET_AT, bootTime.minus(Duration.ofMinutes(10)).toString());
+        explicitTask.setPayload(explicitPayload);
+
+        assertFalse(claimService.isTaskInDispatchBackoff(explicitTask, now));
+        assertTrue(claimService.getTaskBackoffUntil(explicitTask).isEmpty());
+
+        // 2. Legacy payload (written before WO #18: no category, no set_at) with git worktree marker in julesDispatchStatus
+        UUID legacyTaskId = UUID.randomUUID();
+        TaskEntity legacyTask = newTask(legacyTaskId, TaskStatus.queued);
+        legacyTask.setJulesDispatchStatus("Failed to create worktree: git worktree add exited with code 128");
+        com.fasterxml.jackson.databind.node.ObjectNode legacyPayload =
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        legacyPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_UNTIL, bootTime.plus(Duration.ofMinutes(40)).toString());
+        legacyTask.setPayload(legacyPayload);
+
+        assertFalse(claimService.isTaskInDispatchBackoff(legacyTask, now));
+        assertTrue(claimService.getTaskBackoffUntil(legacyTask).isEmpty());
+
+        // 3. Pre-boot identical unattributed infrastructure refusals must not throttle after restart
+        JulesSessionEntity preBootInfra1 = sovereignSession(
+                legacyTaskId, "local-agy-" + UUID.randomUUID(), "failed", null,
+                "Failed to create worktree: git worktree add exited with code 128");
+        preBootInfra1.setCreatedAt(bootTime.minus(Duration.ofMinutes(5)));
+        JulesSessionEntity preBootInfra2 = sovereignSession(
+                legacyTaskId, "local-agy-" + UUID.randomUUID(), "failed", null,
+                "Failed to create worktree: git worktree add exited with code 128");
+        preBootInfra2.setCreatedAt(bootTime.minus(Duration.ofMinutes(2)));
+        when(julesSessionRepository.findByTaskId(legacyTaskId)).thenReturn(List.of(preBootInfra1, preBootInfra2));
+
+        assertFalse(claimService.isIdenticalUnattributedRefusalThrottled(legacyTaskId, now));
+    }
+
+    @Test
+    @DisplayName("Gate 18-2 (D007/D013): Post-boot INFRASTRUCTURE_MIRROR_WORKTREE failure preserves full exponential backoff and refusal throttling")
+    void postBootInfrastructureFailurePreservesBackoffAndThrottling() {
+        Instant bootTime = Instant.now().minus(Duration.ofMinutes(1));
+        claimService.setRuntimeBootInstantForTesting(bootTime);
+
+        UUID taskId = UUID.randomUUID();
+        TaskEntity task = newTask(taskId, TaskStatus.claimed);
+        String infraReason = "Failed to create worktree: git worktree add exited with code 128 (bare mirror missing remote.origin)";
+
+        JulesSessionEntity postBootInfra1 = sovereignSession(
+                taskId, "local-agy-" + UUID.randomUUID(), "failed", null, infraReason);
+        postBootInfra1.setCreatedAt(bootTime.plusSeconds(10));
+        JulesSessionEntity postBootInfra2 = sovereignSession(
+                taskId, "local-agy-" + UUID.randomUUID(), "failed", null, infraReason);
+        postBootInfra2.setCreatedAt(bootTime.plusSeconds(30));
+
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
+        when(accountRepository.countLiveAccounts()).thenReturn(5L);
+        when(julesSessionRepository.countByTaskIdAndExternalSessionIdIsNullAndStatus(taskId, "failed")).thenReturn(0L);
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(List.of(postBootInfra1, postBootInfra2));
+        when(claimRepository.findFirstByTaskIdAndReleasedAtIsNullOrderByClaimedAtDesc(taskId)).thenReturn(Optional.empty());
+        when(taskRepository.writeStatusUnlessTerminal(taskId, TaskStatus.queued)).thenReturn(1);
+
+        claimService.releaseClaimToQueue(taskId, infraReason);
+
+        assertEquals(ClaimService.DispatchFailureCategory.INFRASTRUCTURE_MIRROR_WORKTREE.name(),
+                task.getPayload().path(ClaimService.PAYLOAD_DISPATCH_BACKOFF_CATEGORY).asText());
+        assertTrue(task.getPayload().has(ClaimService.PAYLOAD_DISPATCH_BACKOFF_SET_AT));
+
+        // Even after clearing in-memory map (checking pure payload path), post-boot infra failure stays in backoff
+        claimService.clearTaskBackoff(taskId);
+        assertTrue(claimService.isTaskInDispatchBackoff(task, Instant.now().plusSeconds(30)));
+        assertTrue(claimService.isIdenticalUnattributedRefusalThrottled(taskId, bootTime.plusSeconds(45)));
+    }
+
+    @Test
+    @DisplayName("Gate 18-3 (D005/D013): Pre-boot QUOTA_RATE_LIMIT (429 / quota reached) and WORKER_EXECUTION_FAILURE preserve backoff across restarts")
+    void preBootQuotaAndWorkerFailuresPreserveBackoffAcrossRestarts() {
+        Instant bootTime = Instant.parse("2026-11-29T18:00:00Z");
+        Instant now = bootTime.plusSeconds(30);
+        claimService.setRuntimeBootInstantForTesting(bootTime);
+
+        // 1. Explicit QUOTA_RATE_LIMIT recorded before boot
+        TaskEntity quotaTask = newTask(UUID.randomUUID(), TaskStatus.queued);
+        com.fasterxml.jackson.databind.node.ObjectNode quotaPayload =
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        quotaPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_UNTIL, bootTime.plus(Duration.ofMinutes(30)).toString());
+        quotaPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_CATEGORY,
+                ClaimService.DispatchFailureCategory.QUOTA_RATE_LIMIT.name());
+        quotaPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_SET_AT, bootTime.minus(Duration.ofMinutes(15)).toString());
+        quotaTask.setPayload(quotaPayload);
+
+        assertTrue(claimService.isTaskInDispatchBackoff(quotaTask, now));
+
+        // 2. Legacy payload with HTTP 429 / Individual quota reached in julesDispatchStatus
+        TaskEntity legacyQuotaTask = newTask(UUID.randomUUID(), TaskStatus.queued);
+        legacyQuotaTask.setJulesDispatchStatus("HTTP 429: Individual quota reached");
+        com.fasterxml.jackson.databind.node.ObjectNode legacyQuotaPayload =
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        legacyQuotaPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_UNTIL, bootTime.plus(Duration.ofMinutes(30)).toString());
+        legacyQuotaTask.setPayload(legacyQuotaPayload);
+
+        assertTrue(claimService.isTaskInDispatchBackoff(legacyQuotaTask, now));
+
+        // 3. Pre-boot WORKER_EXECUTION_FAILURE must also keep its backoff
+        TaskEntity workerTask = newTask(UUID.randomUUID(), TaskStatus.queued);
+        workerTask.setJulesDispatchStatus("Worker failed: compilation error in generated patch");
+        com.fasterxml.jackson.databind.node.ObjectNode workerPayload =
+                com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        workerPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_UNTIL, bootTime.plus(Duration.ofMinutes(20)).toString());
+        workerPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_CATEGORY,
+                ClaimService.DispatchFailureCategory.WORKER_EXECUTION_FAILURE.name());
+        workerPayload.put(ClaimService.PAYLOAD_DISPATCH_BACKOFF_SET_AT, bootTime.minus(Duration.ofMinutes(5)).toString());
+        workerTask.setPayload(workerPayload);
+
+        assertTrue(claimService.isTaskInDispatchBackoff(workerTask, now));
+    }
 }
