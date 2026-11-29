@@ -692,3 +692,32 @@ rounded-2xl, чистая микро-граница, естественная м
      - Пересобрать и перезапустить `eneikproductionsys-backend-1` (`docker compose up -d --build backend`).
      - Проверить в живом рантайме (строго без ручных правок зеркала!), что `GitWorktreeExecutionManager` сам восстановил `/var/lib/eneik/mirrors/eneik-factory-v2.git`, `git show-ref` показывает `refs/remotes/origin/main`, и `eneik-factory-v2` вышел из `SYSTEM_STALLED` / cooldown (задача ушла в исполнение воркеру).
   5. **Фиксация:** семантический коммит `fix(d013,d002): self-heal empty bare mirror missing origin url in GitWorktreeExecutionManager` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+---
+
+## §20. Work Order #18 (Механизм №20, P0 — Логика ядра: каузальная дифференциация dispatch backoff после починки станка, `D007` Поточник/Перл + `D013` Runtime Drift + `D008` Popper)
+- **Приоритет:** **P0 (ВЫСШИЙ, выдан суверенным решением L1 на основании директивы Оператора `17:32`/`17:39 UTC` — лечим Логику без синекуры)**.
+- **Эмпирический факт сбоя (подтверждено `2026-11-29 17:39 UTC`):**
+  - WO #17 (`235fb331`) уже починил самовосстановление bare-зеркала и задеплоен в `eneikproductionsys-backend-1` (`UP`).
+  - Несмотря на починку и перезапуск станка, задача `7c112bb4-1beb-4799-bb89-29731834b310` по `eneik-factory-v2` всё равно простаивает ~40 минут в `exponential dispatch backoff cooldown` до `18:06:57Z`.
+  - Коренная причина в `src/main/java/com/eneik/production/services/ClaimService.java` (`getTaskBackoffUntil` / `readTaskBackoffFromPayload` / `isIdenticalUnattributedRefusalThrottled`, строки `897–955`, `1269+`): `PAYLOAD_DISPATCH_BACKOFF_UNTIL` не различает **инфраструктурный отказ станка** (битое зеркало / `git worktree` / `exit 128`, который устраняется перезапуском/фиксом бэкенда), **квотный лимит** (`HTTP 429` / `quota reached`, который при рестарте сбрасывать нельзя) и **содержательный отказ воркера**.
+- **Задача L2 (ровно один механизм за такт; 0 правок в `LOCKED_AUTONOMY`, БД и репозиториях продуктов):**
+  1. **Каузальная классификация и `runtimeBootInstant` в `ClaimService.java`:**
+     - Зафиксировать `Instant runtimeBootInstant` (по умолчанию `Instant.now()` при создании бина; предусмотреть package-private метод/конструктор для детерминированного тестирования).
+     - Ввести enum `DispatchFailureCategory { INFRASTRUCTURE_MIRROR_WORKTREE, QUOTA_RATE_LIMIT, WORKER_EXECUTION_FAILURE }` и метод `classifyDispatchFailureCategory(String reason)`:
+       - `QUOTA_RATE_LIMIT`: совпадение с `isQuotaOrRateLimitReason(reason)`.
+       - `INFRASTRUCTURE_MIRROR_WORKTREE`: маркеры инфраструктурного сбоя станка (`git worktree`, `bare mirror`, `remote.origin`, `exited with code 128`, `does not appear to be a git repository`, `failed to create worktree`, `mirror`, `worktree`).
+       - `WORKER_EXECUTION_FAILURE`: прочие отказы.
+     - При записи `PAYLOAD_DISPATCH_BACKOFF_UNTIL` в `task.payload` дополнительно сохранять `dispatch_backoff_category` и `dispatch_backoff_set_at` (ISO-8601).
+     - В `readTaskBackoffFromPayload(TaskEntity task)`: если backoff был выставлен **до** `runtimeBootInstant` (`setAt.isBefore(runtimeBootInstant)`, либо `setAt` отсутствует в legacy payload до WO #18) **И** категория является `INFRASTRUCTURE_MIRROR_WORKTREE` (или для legacy payload без категории — в `task.getJulesDispatchStatus()` присутствует инфраструктурный маркер `classifyDispatchFailureCategory(...) == INFRASTRUCTURE_MIRROR_WORKTREE`), возвращать `null` (устаревший инфраструктурный cooldown аннулируется после перезапуска/починки станка).
+     - **Критическая защита от регрессии WO #10 (`130% CPU` и шторм 429):** для `QUOTA_RATE_LIMIT` (независимо от рестарта) и для любых отказов, случившихся **после** `runtimeBootInstant`, экспоненциальный backoff сохраняется на 100%.
+     - В `isIdenticalUnattributedRefusalThrottled(UUID taskId, Instant now)`: не блокировать задачу по инфраструктурным отказам (`INFRASTRUCTURE_MIRROR_WORKTREE`), произошедшим до `runtimeBootInstant`.
+  2. **Попперовские тесты-заслоны (`D008`) в `src/test/java/com/eneik/production/services/ClaimServiceTest.java`:**
+     - `Gate 18-1`: задача с `INFRASTRUCTURE_MIRROR_WORKTREE` (и legacy payload без `dispatch_backoff_category`, но с `git worktree` в `julesDispatchStatus`), записанным до `runtimeBootInstant`, разблокируется сразу после рестарта (`isTaskInDispatchBackoff == false`).
+     - `Gate 18-2`: та же инфраструктурная ошибка, возникшая **после** `runtimeBootInstant`, **остаётся в backoff** (`isTaskInDispatchBackoff == true`) — горячий цикл невозможен.
+     - `Gate 18-3`: `QUOTA_RATE_LIMIT` (`HTTP 429` / `quota reached`), записанный даже до `runtimeBootInstant`, **остаётся в backoff** (`isTaskInDispatchBackoff == true`).
+  3. **Прогон тестов в Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `mvn test -Dtest=ClaimServiceTest,ProjectFlowServiceTest,DennettAutonomyFalsificationTest` — **100% green**.
+  4. **Пересборка бэкенда и живая проверка:**
+     - Пересобрать `eneikproductionsys-backend-1` (`docker compose up -d --build backend`), проверить `UP`, диск `/` `< 70%`, и убедиться в логах, что после рестарта `eneik-factory-v2` не застревает на старом инфраструктурном cooldown.
+  5. **Фиксация:** семантический коммит `fix(d007,d013): classify dispatch backoff failures and clear stale infra cooldown on boot` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
