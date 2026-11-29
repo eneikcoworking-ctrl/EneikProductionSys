@@ -1,7 +1,11 @@
-# STATUS: AUDIT_READY — 100% МЕХАНИЗМОВ И ПРЕДПИСАНИЙ ЗАВЕРЕНЫ (2026-11-29 22:59 UTC)
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #20 (Механизм №22)
 
-- Все записи и предписания в `docs/FACTORY_MECHANISMS.md` имеют живое свидетельство `*Живое:*` (остаток: 0).
-- Канонический контур автономии Деннетта защищён и неприкосновенен (376/376 green).
-- Продукт `dmitryefremov-site`: Flow Core `ACCEPTED` (`client_value_delivered`), done=324, review=0, claimed=0, queued=0.
-- План полного аудита готов в `docs/reports/AUTONOMY_AND_FULL_AUDIT_PLAN.md`.
-- Эстафета L1/L2 переведена в режим бережного автономного дозора (ожидание команды Дмитрия Ефремова на запуск полного аудита).
+- **Время обновления L1:** `2026-11-29 23:00 UTC` (немедленная эскалация по живым блокерам потока `eneik-factory-v2` — директива Оператора на полную автономию ускорения).
+- **Ресурсы хоста и здоровье рантайма:** диск `/` = `69%` (`12G` avail, `< 70%`), RAM = `824Mi` avail, `:8080/actuator/health` = `UP`, `:8093/health` (`judgment-proxy`) = `ok` (`primary=deepseek`), `:8095/health` (`eneik-sovereign-bridge`) = `ok` (`8/8` воркеров `remotecli3..10`), `eneik-autonomous-factory.service` = `active`.
+- **Активный P0 наряд для L2 (ТОЛЬКО ОДИН механизм за такт):**
+  - **WO #20 (Механизм №22, `docs/reports/PROGRAMMER_DIRECTIVES.md` §22, `D002`/`D003`/`D013`/`D008`):**
+    1. **`BranchGarbageCollectorService.java`:** защитить суверенные PR (`worker/<taskId>`) от ложного уничтожения как «Orphaned PR without active task» (распознавать владение по `pr.url() == session.getPrUrl()` и по `worker/<taskId>` → `tasksById`, а не только по legacy `matchesSessionToken` Jules; в живом логе `22:55:34 UTC` Branch GC убил PR #4 через 46 сек после открытия).
+    2. **`JulesDispatchService.java`:** при `!julesFeatureEnabled` (`GOOGLE_JULES_DECOMMISSIONED`) заменить пустой пропуск `dispatchReviewerFallbackBatch` на суверенное PR-ревью через `JudgmentAgentClient.judgeAsText(...)` (`judgment-proxy :8093`, `deepseek` + `heuristic-fallback`) с реальным GitHub diff и каноническим применением вердикта (`PrReviewEntity.APPROVAL_TOKEN` + реальный GitHub CI check + `TaskStatus.review`, либо честный `block` при критической причине). Сейчас PR #2 и PR #3 зависли в `pending_review` именно из-за пропуска Jules fallback.
+    3. **Заслоны Поппера (`Gate 20-1..20-5`):** тесты в Docker Maven (`-m 2g`) + `DennettAutonomyFalsificationTest` + пересборка `eneikproductionsys-backend-1` и проверка живого выхода PR #2/#3 из `pending_review`.
+- **Следующий в горячей очереди (после приёмки WO #20):** **P0 WO #21** (`§23` — greenfield `SCOPE_INSUFFICIENT`, изоляция `remotecli*` от `DeepSeek 401 -> api_blocked` в `WorkerExecutionRouter`, устойчивость `LocalAgyOutputParser`).
+- **Инфраструктура релея:** контур системной автоэскалации `Medium → High` (`scripts/eneik_model_escalation.py`) закоммичен, тест `test_model_policy_and_budget.py` `8/8 green`, релей перезагружен для немедленного запуска L2.
