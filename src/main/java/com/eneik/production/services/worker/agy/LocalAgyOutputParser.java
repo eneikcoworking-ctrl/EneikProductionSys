@@ -2,18 +2,14 @@ package com.eneik.production.services.worker.agy;
 
 import com.eneik.production.services.worker.deepseek.DeepSeekPatchParser;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
  * Parses raw stdout output from the local agy CLI process.
- * Extracts the payload and delegates to DeepSeekPatchParser to enforce the Popperian Anti-Truncation Gate (D008).
+ * Delegates single-pass JSON extraction and Anti-Truncation Gate (D008) to DeepSeekPatchParser.
  */
 @Component
 public class LocalAgyOutputParser {
-
-    private static final Logger log = LoggerFactory.getLogger(LocalAgyOutputParser.class);
 
     private final DeepSeekPatchParser patchParser;
 
@@ -26,20 +22,14 @@ public class LocalAgyOutputParser {
     }
 
     /**
-     * Parses raw output from agy CLI and constructs a sovereign DeepSeekResponse.
+     * Parses raw output from agy CLI and constructs a sovereign DeepSeekResponse in a single pass.
      * Enforces Anti-Truncation Gate and validates file operations.
      */
     public DeepSeekResponse parse(String rawOutput, String model) {
         if (rawOutput == null || rawOutput.isBlank()) {
             throw new IllegalArgumentException("agy CLI output is empty or null");
         }
-
-        String jsonCandidate = sanitizeOutput(rawOutput);
-        // Estimate token counts from character lengths for accounting
-        int approxPromptTokens = 0;
-        int approxCompletionTokens = jsonCandidate.length() / 4;
-
-        return patchParser.parse(jsonCandidate, 0, approxPromptTokens, approxCompletionTokens, model);
+        return patchParser.parse(rawOutput, 0, 0, -1, model);
     }
 
     /**

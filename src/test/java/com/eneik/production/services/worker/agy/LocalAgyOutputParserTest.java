@@ -1,12 +1,16 @@
 package com.eneik.production.services.worker.agy;
 
+import com.eneik.production.services.worker.deepseek.DeepSeekPatchParser;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
 import com.eneik.production.services.worker.deepseek.LazyTruncationDetectedException;
 import com.eneik.production.services.worker.deepseek.ScopeStatus;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.*;
 
 class LocalAgyOutputParserTest {
 
@@ -269,5 +273,46 @@ class LocalAgyOutputParserTest {
         assertThrows(IllegalArgumentException.class, () ->
                 parser.parse(truncatedWithNoise, "gemini-3.8-flash-medium")
         );
+    }
+
+    @Test
+    @DisplayName("Gate 24-3 (D003/D010): LocalAgyOutputParser.parse performs single-pass extraction+parse without redundant extractJson or double readTree")
+    void gate24_3_singlePassExtractionAndParseWithoutDoublePass() throws Exception {
+        ObjectMapper spyMapper = spy(new ObjectMapper());
+        DeepSeekPatchParser spyPatchParser = spy(new DeepSeekPatchParser(spyMapper));
+        LocalAgyOutputParser singlePassParser = new LocalAgyOutputParser(spyPatchParser);
+
+        String wrappedOutput = "\u001B[32mLoaded profile remotecli4\u001B[0m\n"
+                + "Thinking...\n"
+                + "```json\n"
+                + "{\n"
+                + "  \"summary\": \"Single pass fix\",\n"
+                + "  \"rationale\": \"Matches \\d+ without double parse\",\n"
+                + "  \"scope_status\": \"SUFFICIENT\",\n"
+                + "  \"files\": [\n"
+                + "    {\n"
+                + "      \"path\": \"src/main/OnePass.java\",\n"
+                + "      \"operation\": \"CREATE\",\n"
+                + "      \"mode\": \"FULL_CONTENT\",\n"
+                + "      \"content\": \"public class OnePass {}\"\n"
+                + "    }\n"
+                + "  ]\n"
+                + "}\n"
+                + "```\n"
+                + "Done.\n";
+
+        DeepSeekResponse response = singlePassParser.parse(wrappedOutput, "gemini-3.8-flash-medium");
+
+        assertEquals("Single pass fix", response.summary());
+        assertEquals("Matches \\d+ without double parse", response.rationale());
+        assertEquals(ScopeStatus.SUFFICIENT, response.scopeStatus());
+        assertTrue(response.completionTokens() > 0, "Estimated completion tokens must remain populated");
+        verify(spyPatchParser, never()).extractJson(anyString());
+        verify(spyMapper, times(1)).readTree(anyString());
+
+        // Public sanitizeOutput(String) contract remains intact
+        String sanitized = singlePassParser.sanitizeOutput(wrappedOutput);
+        assertTrue(sanitized.startsWith("{") && sanitized.endsWith("}"));
+        assertTrue(sanitized.contains("\"Single pass fix\""));
     }
 }

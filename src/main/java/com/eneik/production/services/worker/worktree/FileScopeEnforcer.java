@@ -109,7 +109,15 @@ public class FileScopeEnforcer {
      * If any unauthorized file was modified/created, executes 'git reset --hard' and rolls back.
      */
     public void enforce(Path worktreePath, TaskEntity task) {
-        List<String> declaredScope = new ArrayList<>(parseDeclaredScope(task != null ? task.getFileScope() : null));
+        enforce(worktreePath, task, parseDeclaredScope(task != null ? task.getFileScope() : null));
+    }
+
+    /**
+     * Audits the physical git worktree against an explicit effective declared scope (e.g., expanded
+     * during bounded greenfield retry without mutating {@link TaskEntity#getFileScope()}).
+     */
+    public void enforce(Path worktreePath, TaskEntity task, List<String> effectiveDeclaredScope) {
+        List<String> declaredScope = new ArrayList<>(effectiveDeclaredScope != null ? effectiveDeclaredScope : List.of());
         if (task != null && (task.isWishlistCompiler() || task.isCarrier())) {
             declaredScope.add(".eneik/");
             declaredScope.add(".eneik/*");

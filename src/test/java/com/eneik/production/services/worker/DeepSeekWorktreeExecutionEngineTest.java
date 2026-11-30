@@ -324,7 +324,10 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertEquals("https://github.com/eneikdru/eneik-factory-v2/pull/22", result.prUrl());
         verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
         verify(mockWorktreeManager, times(1)).applyPatches(tempDir, List.of(createdFilePatch));
-        verify(realScopeEnforcer, times(1)).enforce(tempDir, task);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> effectiveScopeCaptor = ArgumentCaptor.forClass(List.class);
+        verify(realScopeEnforcer, times(1)).enforce(eq(tempDir), eq(task), effectiveScopeCaptor.capture());
 
         List<String> feedbacks = feedbackCaptor.getAllValues();
         assertNull(feedbacks.get(0), "Attempt #1 must have null reflection feedback");
@@ -335,12 +338,41 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertFalse(feedbacks.get(1).contains("/etc/passwd"), "Leading slash path must be excluded from feedback");
         assertFalse(feedbacks.get(1).contains(".git/config"), ".git path must be excluded from feedback");
 
-        List<String> updatedScope = realScopeEnforcer.parseDeclaredScope(task.getFileScope());
-        assertTrue(updatedScope.contains("src/main/java/com/eneik/v2/App.java"));
-        assertTrue(updatedScope.contains(newJavaFile));
-        assertFalse(updatedScope.contains("../outside.java"));
-        assertFalse(updatedScope.contains("/etc/passwd"));
-        assertFalse(updatedScope.contains(".git/config"));
+        // Gate 24-2 (D010): TaskEntity.fileScope MUST remain unmutated while effective scope passed to FileScopeEnforcer is expanded
+        assertEquals("[\"src/main/java/com/eneik/v2/App.java\"]", task.getFileScope(),
+                "Greenfield retry must NOT mutate TaskEntity.fileScope in-place");
+        List<String> effectiveScope = effectiveScopeCaptor.getValue();
+        assertTrue(effectiveScope.contains("src/main/java/com/eneik/v2/App.java"));
+        assertTrue(effectiveScope.contains(newJavaFile));
+        assertFalse(effectiveScope.contains("../outside.java"));
+        assertFalse(effectiveScope.contains("/etc/passwd"));
+        assertFalse(effectiveScope.contains(".git/config"));
+    }
+
+    @Test
+    @DisplayName("Gate 24-2 (D003/D010): filterSafeGreenfieldPaths blocks /abs, dir/, ../escape, .git/config, drives, wildcards while admitting safe relative paths")
+    void gate24_2_filterSafeGreenfieldPathsRejectsUnsafeAndAdmitsSafeRelativePaths() {
+        List<String> filtered = DeepSeekWorktreeExecutionEngine.filterSafeGreenfieldPaths(List.of(
+                "/abs/file.java",
+                "dir/",
+                "../escape.java",
+                "src/../escape.java",
+                ".git/config",
+                "nested/.GIT/hooks/pre-commit",
+                "C:\\Windows\\win.ini",
+                "./C:/evil.java",
+                "src//double.java",
+                "src/*.java",
+                "src/file?.java",
+                "./",
+                ".",
+                "src/bad\nname.java",
+                "./src/main/java/NewService.java",
+                "docs/API.md",
+                "src/main/java/NewService.java"
+        ));
+
+        assertEquals(List.of("src/main/java/NewService.java", "docs/API.md"), filtered);
     }
 
     @Test

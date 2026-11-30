@@ -56,11 +56,17 @@ public class DeepSeekPatchParser {
         }
 
         try {
-            // Unquote or extract JSON if LLM wrapped in markdown fences ```json ... ``` or CLI prose
-            String extractedJson = extractJson(jsonContent);
-            // Sanitize unescaped control chars (LF/CR/TAB/<0x20) and invalid RFC 8259 escapes inside JSON string literals (D003)
-            String cleanJson = sanitizeJsonControlChars(extractedJson);
-            JsonNode root = objectMapper.readTree(cleanJson);
+            // Single-pass extraction + sanitization + Jackson tree parse (D003/D008)
+            ParsedCandidate candidate = extractCandidate(jsonContent);
+            String cleanJson;
+            JsonNode root;
+            if (candidate.node() != null) {
+                cleanJson = candidate.cleanJson();
+                root = candidate.node();
+            } else {
+                cleanJson = sanitizeJsonControlChars(candidate.rawJson());
+                root = objectMapper.readTree(cleanJson);
+            }
             if (root == null || !root.isObject()) {
                 throw new IllegalArgumentException("DeepSeek JSON response root must be a JSON object");
             }
@@ -109,6 +115,7 @@ public class DeepSeekPatchParser {
                 }
             }
 
+            int resolvedCompletionTokens = completionTokens >= 0 ? completionTokens : cleanJson.length() / 4;
             return new DeepSeekResponse(
                     summary,
                     rationale,
@@ -117,7 +124,7 @@ public class DeepSeekPatchParser {
                     files,
                     cachedTokens,
                     promptTokens,
-                    completionTokens,
+                    resolvedCompletionTokens,
                     modelName,
                     cleanJson
             );
@@ -259,33 +266,35 @@ public class DeepSeekPatchParser {
      * Never fabricates closing braces for genuinely truncated JSON (Anti-Simulacrum D008/D010).
      */
     public String extractJson(String text) {
+        return extractCandidate(text).rawJson();
+    }
+
+    private ParsedCandidate extractCandidate(String text) {
         if (text == null) {
-            return "";
+            return new ParsedCandidate("", "", null, 0);
         }
         String cleaned = stripAnsiCsi(text).trim();
         if (cleaned.isEmpty()) {
-            return "";
+            return new ParsedCandidate("", "", null, 0);
         }
 
         // Fast path: already a single balanced patch-schema JSON object
         if (cleaned.charAt(0) == '{' && cleaned.charAt(cleaned.length() - 1) == '}') {
             if (findBalancedObjectEnd(cleaned, 0) == cleaned.length() - 1) {
-                JsonNode parsed = tryParseJsonObject(cleaned);
-                if (parsed != null && scorePatchSchema(parsed) > 0) {
-                    return cleaned;
+                ParsedCandidate parsed = tryParseJsonObject(cleaned);
+                if (parsed != null && parsed.score() > 0) {
+                    return parsed;
                 }
             }
         }
 
         // Pass 1: line-anchored markdown fenced blocks (```json or unlabeled ```), ignoring ```java etc.
         List<String> fencedBlocks = extractLineAnchoredJsonFences(cleaned);
-        String bestFromFences = null;
-        int bestFenceScore = -1;
+        ParsedCandidate bestFromFences = null;
         for (String block : fencedBlocks) {
-            ScoredCandidate candidate = findBestPatchCandidate(block);
-            if (candidate != null && candidate.score() >= bestFenceScore) {
-                bestFenceScore = candidate.score();
-                bestFromFences = candidate.json();
+            ParsedCandidate candidate = findBestPatchCandidate(block);
+            if (candidate != null && (bestFromFences == null || candidate.score() >= bestFromFences.score())) {
+                bestFromFences = candidate;
             }
         }
         if (bestFromFences != null) {
@@ -294,20 +303,20 @@ public class DeepSeekPatchParser {
 
         // Pass 2: full-text string-aware balanced {...} scan (handles unfenced JSON,
         // embedded ```json/``` fences inside multiline "content" strings, or missing outer fence)
-        ScoredCandidate bestFromText = findBestPatchCandidate(cleaned);
+        ParsedCandidate bestFromText = findBestPatchCandidate(cleaned);
         if (bestFromText != null) {
-            return bestFromText.json();
+            return bestFromText;
         }
 
         // No valid balanced patch JSON found (e.g., genuinely truncated JSON): return cleaned as-is
         // so Jackson deterministically rejects it with IllegalArgumentException.
-        return cleaned;
+        return new ParsedCandidate(cleaned, null, null, 0);
     }
 
-    private record ScoredCandidate(String json, int score) {}
+    private record ParsedCandidate(String rawJson, String cleanJson, JsonNode node, int score) {}
 
-    private ScoredCandidate findBestPatchCandidate(String text) {
-        ScoredCandidate best = null;
+    private ParsedCandidate findBestPatchCandidate(String text) {
+        ParsedCandidate best = null;
         int len = text.length();
         int i = 0;
         while (i < len) {
@@ -326,11 +335,10 @@ public class DeepSeekPatchParser {
             }
 
             String candidate = text.substring(braceIdx, endIdx + 1);
-            JsonNode parsed = tryParseJsonObject(candidate);
+            ParsedCandidate parsed = tryParseJsonObject(candidate);
             if (parsed != null) {
-                int score = scorePatchSchema(parsed);
-                if (score > 0 && (best == null || score >= best.score())) {
-                    best = new ScoredCandidate(candidate, score);
+                if (parsed.score() > 0 && (best == null || parsed.score() >= best.score())) {
+                    best = parsed;
                 }
                 // Valid JSON object: skip past it so nested objects inside it are not re-scanned
                 i = endIdx + 1;
@@ -342,11 +350,14 @@ public class DeepSeekPatchParser {
         return best;
     }
 
-    private JsonNode tryParseJsonObject(String candidate) {
+    private ParsedCandidate tryParseJsonObject(String candidate) {
         try {
             String sanitized = sanitizeJsonControlChars(candidate);
             JsonNode node = objectMapper.readTree(sanitized);
-            return (node != null && node.isObject()) ? node : null;
+            if (node == null || !node.isObject()) {
+                return null;
+            }
+            return new ParsedCandidate(candidate, sanitized, node, scorePatchSchema(node));
         } catch (Exception ignored) {
             return null;
         }

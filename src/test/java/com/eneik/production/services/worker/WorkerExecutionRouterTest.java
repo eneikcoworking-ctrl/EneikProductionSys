@@ -184,7 +184,7 @@ class WorkerExecutionRouterTest {
             when(mockAccountRepo.findAll()).thenReturn(List.of(deepSeekAccount));
             when(mockDeepSeek.dispatch(task, deepSeekAccount, "IMPLEMENTER"))
                     .thenThrow(new DeepSeekQuotaExhaustedException("HTTP " + statusCode, statusCode));
-            when(mockLocalAgy.dispatch(task, deepSeekAccount, "IMPLEMENTER"))
+            when(mockLocalAgy.dispatch(task, null, "IMPLEMENTER"))
                     .thenReturn(WorkerDispatchResult.ok(UUID.randomUUID(), "agy-" + statusCode, WorkerEngineType.LOCAL_AGY, null));
 
             WorkerDispatchResult result = router.dispatch(task, deepSeekAccount, "IMPLEMENTER");
@@ -194,7 +194,121 @@ class WorkerExecutionRouterTest {
                     "Genuine DEEPSEEK account must be marked api_blocked on HTTP " + statusCode);
             assertNotNull(deepSeekAccount.getStatusChangedAt());
             verify(mockAccountRepo).save(deepSeekAccount);
+            verify(mockLocalAgy).dispatch(task, null, "IMPLEMENTER");
+            verify(mockLocalAgy, never()).dispatch(task, deepSeekAccount, "IMPLEMENTER");
         }
+    }
+
+    @Test
+    @DisplayName("Gate 24-1 (D003/D010): HYBRID failover from DEEPSEEK (quota or error) routes to idle LOCAL_AGY account or null, never api_blocked DEEPSEEK")
+    void gate24_1_hybridFailoverFromDeepSeekRoutesToIdleLocalAgyOrNull() {
+        when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("HYBRID");
+
+        AccountEntity deepSeekAccount = new AccountEntity();
+        deepSeekAccount.setId(UUID.randomUUID());
+        deepSeekAccount.setName("deepseek-primary");
+        deepSeekAccount.setProvider("DEEPSEEK");
+        deepSeekAccount.setStatus(AccountStatus.idle);
+        deepSeekAccount.setEnabled(true);
+        deepSeekAccount.setApiKey("sk-deepseek-key");
+
+        AccountEntity busyLocalAgy = new AccountEntity();
+        busyLocalAgy.setId(UUID.randomUUID());
+        busyLocalAgy.setName("remotecli3");
+        busyLocalAgy.setProvider("LOCAL_AGY");
+        busyLocalAgy.setStatus(AccountStatus.busy);
+        busyLocalAgy.setEnabled(true);
+
+        AccountEntity idleLocalAgy = new AccountEntity();
+        idleLocalAgy.setId(UUID.randomUUID());
+        idleLocalAgy.setName("remotecli4");
+        idleLocalAgy.setProvider("LOCAL_AGY");
+        idleLocalAgy.setStatus(AccountStatus.idle);
+        idleLocalAgy.setEnabled(true);
+
+        // Case A: DeepSeekQuotaExhaustedException with idle LOCAL_AGY in pool -> passes idleLocalAgy
+        when(mockAccountRepo.findAll()).thenReturn(List.of(deepSeekAccount, busyLocalAgy, idleLocalAgy));
+        when(mockDeepSeek.dispatch(task, deepSeekAccount, "IMPLEMENTER"))
+                .thenThrow(new DeepSeekQuotaExhaustedException("HTTP 429", 429));
+        when(mockLocalAgy.dispatch(task, idleLocalAgy, "IMPLEMENTER"))
+                .thenReturn(WorkerDispatchResult.ok(UUID.randomUUID(), "agy-fallback-1", WorkerEngineType.LOCAL_AGY, null));
+
+        WorkerDispatchResult quotaResult = router.dispatch(task, deepSeekAccount, "IMPLEMENTER");
+        assertTrue(quotaResult.success());
+        assertEquals(AccountStatus.api_blocked, deepSeekAccount.getStatus());
+        verify(mockLocalAgy).dispatch(task, idleLocalAgy, "IMPLEMENTER");
+        verify(mockLocalAgy, never()).dispatch(task, deepSeekAccount, "IMPLEMENTER");
+        verify(mockLocalAgy, never()).dispatch(task, busyLocalAgy, "IMPLEMENTER");
+
+        // Case B: Generic DeepSeek runtime exception with no idle LOCAL_AGY -> passes null (never DEEPSEEK)
+        reset(mockDeepSeek, mockLocalAgy, mockAccountRepo);
+        deepSeekAccount.setStatus(AccountStatus.idle);
+        when(mockAccountRepo.findAll()).thenReturn(List.of(deepSeekAccount, busyLocalAgy));
+        when(mockDeepSeek.dispatch(task, deepSeekAccount, "IMPLEMENTER"))
+                .thenThrow(new RuntimeException("DeepSeek timeout"));
+        when(mockLocalAgy.dispatch(task, null, "IMPLEMENTER"))
+                .thenReturn(WorkerDispatchResult.ok(UUID.randomUUID(), "agy-fallback-2", WorkerEngineType.LOCAL_AGY, null));
+
+        WorkerDispatchResult errResult = router.dispatch(task, deepSeekAccount, "IMPLEMENTER");
+        assertTrue(errResult.success());
+        verify(mockLocalAgy).dispatch(task, null, "IMPLEMENTER");
+        verify(mockLocalAgy, never()).dispatch(task, deepSeekAccount, "IMPLEMENTER");
+    }
+
+    @Test
+    @DisplayName("Gate 24-1b (D003): LOCAL_AGY and LOCAL_AGY_CLI modes never forward DEEPSEEK account to localAgyEngine")
+    void gate24_1b_explicitLocalAgyModesIsolateDeepSeekAccount() {
+        AccountEntity deepSeekAccount = new AccountEntity();
+        deepSeekAccount.setId(UUID.randomUUID());
+        deepSeekAccount.setName("deepseek-primary");
+        deepSeekAccount.setProvider("DEEPSEEK");
+        deepSeekAccount.setStatus(AccountStatus.api_blocked);
+        deepSeekAccount.setEnabled(true);
+
+        AccountEntity idleLocalAgy = new AccountEntity();
+        idleLocalAgy.setId(UUID.randomUUID());
+        idleLocalAgy.setName("remotecli6");
+        idleLocalAgy.setProvider("LOCAL_AGY");
+        idleLocalAgy.setStatus(AccountStatus.idle);
+        idleLocalAgy.setEnabled(true);
+
+        for (String modeName : new String[]{"LOCAL_AGY", "LOCAL_AGY_CLI"}) {
+            reset(mockLocalAgy, mockAccountRepo);
+            when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn(modeName);
+            when(mockAccountRepo.findAll()).thenReturn(List.of(deepSeekAccount, idleLocalAgy));
+            when(mockLocalAgy.dispatch(task, idleLocalAgy, "IMPLEMENTER"))
+                    .thenReturn(WorkerDispatchResult.ok(UUID.randomUUID(), "agy-" + modeName, WorkerEngineType.LOCAL_AGY, null));
+
+            WorkerDispatchResult res = router.dispatch(task, deepSeekAccount, "IMPLEMENTER");
+            assertTrue(res.success());
+            verify(mockLocalAgy).dispatch(task, idleLocalAgy, "IMPLEMENTER");
+            verify(mockLocalAgy, never()).dispatch(task, deepSeekAccount, "IMPLEMENTER");
+        }
+    }
+
+    @Test
+    @DisplayName("isLocalAgyAccount predicate strictly accepts LOCAL_AGY / LOCAL_AGY_CLI (case-insensitive) and rejects DEEPSEEK/JULES")
+    void isLocalAgyAccountPredicateStrictness() {
+        assertFalse(WorkerExecutionRouter.isLocalAgyAccount(null));
+
+        AccountEntity defaultAccount = new AccountEntity();
+        assertFalse(WorkerExecutionRouter.isLocalAgyAccount(defaultAccount));
+
+        AccountEntity deepSeek = new AccountEntity();
+        deepSeek.setProvider("DEEPSEEK");
+        assertFalse(WorkerExecutionRouter.isLocalAgyAccount(deepSeek));
+
+        AccountEntity localAgyUpper = new AccountEntity();
+        localAgyUpper.setProvider("LOCAL_AGY");
+        assertTrue(WorkerExecutionRouter.isLocalAgyAccount(localAgyUpper));
+
+        AccountEntity localAgyLower = new AccountEntity();
+        localAgyLower.setProvider("local_agy");
+        assertTrue(WorkerExecutionRouter.isLocalAgyAccount(localAgyLower));
+
+        AccountEntity localAgyCli = new AccountEntity();
+        localAgyCli.setProvider("LOCAL_AGY_CLI");
+        assertTrue(WorkerExecutionRouter.isLocalAgyAccount(localAgyCli));
     }
 
     @Test

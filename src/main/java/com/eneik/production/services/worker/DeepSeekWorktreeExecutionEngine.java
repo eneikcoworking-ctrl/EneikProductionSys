@@ -192,6 +192,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             boolean success = false;
             String pullRequestUrl = null;
             boolean greenfieldRetryUsed = false;
+            boolean scopeExpanded = false;
             int maxAttempts = BASE_DRAFT_ATTEMPTS;
 
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -226,15 +227,11 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                             greenfieldRetryUsed = true;
                             maxAttempts = Math.min(MAX_DRAFT_ATTEMPTS, maxAttempts + 1);
                             if (!declaredScope.isEmpty()) {
-                                boolean scopeExpanded = false;
                                 for (String safePath : safeGreenfieldPaths) {
                                     if (!declaredScope.contains(safePath)) {
                                         declaredScope.add(safePath);
                                         scopeExpanded = true;
                                     }
-                                }
-                                if (scopeExpanded) {
-                                    task.setFileScope(toJsonArrayString(declaredScope));
                                 }
                             }
                             reflectionFeedback = "Greenfield creation retry: the requested files " + safeGreenfieldPaths
@@ -277,7 +274,11 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
 
                 // Epistemic Pulse: RAZ_SCOPE_VERIFIED (Deontic Gate D006)
                 try {
-                    fileScopeEnforcer.enforce(worktreePath, task);
+                    if (scopeExpanded) {
+                        fileScopeEnforcer.enforce(worktreePath, task, declaredScope);
+                    } else {
+                        fileScopeEnforcer.enforce(worktreePath, task);
+                    }
                 } catch (ExclusionaryReasonViolationException e) {
                     log.warn("Draft #{} violated Raz deontic scope: {}", attempt, e.getMessage());
                     reflectionFeedback = "Raz Deontic Gate breach: you modified files outside declared scope: " + e.getViolatingFiles()
@@ -615,20 +616,16 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                 continue;
             }
             String norm = raw.trim().replace('\\', '/');
-            if (norm.startsWith("/")) {
-                continue;
-            }
-            if (norm.length() >= 2 && Character.isLetter(norm.charAt(0)) && norm.charAt(1) == ':') {
-                continue;
-            }
             if (norm.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7F)) {
                 continue;
             }
             while (norm.startsWith("./")) {
                 norm = norm.substring(2);
             }
-            if (norm.isBlank() || norm.startsWith("/") || norm.endsWith("/")
-                    || norm.contains("..") || norm.contains("*") || norm.contains("?")) {
+            if (norm.length() >= 2 && Character.isLetter(norm.charAt(0)) && norm.charAt(1) == ':') {
+                continue;
+            }
+            if (norm.isBlank() || norm.contains("*") || norm.contains("?")) {
                 continue;
             }
             String[] segments = norm.split("/", -1);
@@ -644,17 +641,6 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             }
         }
         return new ArrayList<>(safe);
-    }
-
-    private static String toJsonArrayString(List<String> items) {
-        StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < items.size(); i++) {
-            if (i > 0) sb.append(",");
-            String escaped = items.get(i).replace("\\", "\\\\").replace("\"", "\\\"");
-            sb.append("\"").append(escaped).append("\"");
-        }
-        sb.append("]");
-        return sb.toString();
     }
 
     private String truncateLogs(String text, int maxLength) {

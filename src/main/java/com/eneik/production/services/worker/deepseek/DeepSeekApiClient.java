@@ -3,6 +3,7 @@ package com.eneik.production.services.worker.deepseek;
 import com.eneik.production.models.persistence.AccountEntity;
 import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.services.settings.SystemSettingsService;
+import com.eneik.production.services.worker.WorkerExecutionRouter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -289,8 +290,7 @@ public class DeepSeekApiClient {
     }
 
     private String resolveApiKey(AccountEntity account) {
-        if (account != null
-                && "DEEPSEEK".equalsIgnoreCase(account.getProvider())
+        if (WorkerExecutionRouter.isDeepSeekAccount(account)
                 && account.getApiKey() != null
                 && !account.getApiKey().isBlank()) {
             return account.getApiKey();

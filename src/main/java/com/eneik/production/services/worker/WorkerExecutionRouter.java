@@ -112,7 +112,8 @@ public class WorkerExecutionRouter {
 
         if (engineMode == WorkerEngineType.LOCAL_AGY || engineMode == WorkerEngineType.LOCAL_AGY_CLI) {
             if (localAgyEngine != null) {
-                return localAgyEngine.dispatch(task, account, mode);
+                AccountEntity targetAccount = resolveLocalAgyTargetAccount(account);
+                return localAgyEngine.dispatch(task, targetAccount, mode);
             }
             log.warn("LOCAL_AGY requested but engine bean is null (Google Jules decommissioned)");
             return WorkerDispatchResult.failed(
@@ -156,8 +157,10 @@ public class WorkerExecutionRouter {
     private WorkerDispatchResult dispatchLocalAgyOnly(TaskEntity task, AccountEntity account, String mode, String priorReason) {
         if (localAgyEngine != null) {
             try {
-                log.info("WorkerExecutionRouter: Dispatching via Zero-Cost LOCAL_AGY sovereign engine...");
-                WorkerDispatchResult agyResult = localAgyEngine.dispatch(task, account, mode);
+                AccountEntity targetAccount = resolveLocalAgyTargetAccount(account);
+                log.info("WorkerExecutionRouter: Dispatching via Zero-Cost LOCAL_AGY sovereign engine (account={})...",
+                        targetAccount != null ? targetAccount.getName() : "default");
+                WorkerDispatchResult agyResult = localAgyEngine.dispatch(task, targetAccount, mode);
                 if (agyResult != null && agyResult.success()) {
                     return agyResult;
                 }
@@ -232,8 +235,18 @@ public class WorkerExecutionRouter {
         return account != null && "DEEPSEEK".equalsIgnoreCase(account.getProvider());
     }
 
+    public static boolean isLocalAgyAccount(AccountEntity account) {
+        return account != null
+                && ("LOCAL_AGY".equalsIgnoreCase(account.getProvider())
+                || "LOCAL_AGY_CLI".equalsIgnoreCase(account.getProvider()));
+    }
+
     private AccountEntity resolveDeepSeekTargetAccount(AccountEntity account) {
         return isDeepSeekAccount(account) ? account : findAvailableDeepSeekAccount().orElse(null);
+    }
+
+    private AccountEntity resolveLocalAgyTargetAccount(AccountEntity account) {
+        return isLocalAgyAccount(account) ? account : findAvailableLocalAgyAccount().orElse(null);
     }
 
     public Optional<AccountEntity> findAvailableDeepSeekAccount() {
@@ -242,6 +255,17 @@ public class WorkerExecutionRouter {
         }
         return accountRepository.findAll().stream()
                 .filter(WorkerExecutionRouter::isDeepSeekAccount)
+                .filter(AccountEntity::isEnabled)
+                .filter(a -> a.getStatus() == AccountStatus.idle)
+                .findFirst();
+    }
+
+    public Optional<AccountEntity> findAvailableLocalAgyAccount() {
+        if (accountRepository == null) {
+            return Optional.empty();
+        }
+        return accountRepository.findAll().stream()
+                .filter(WorkerExecutionRouter::isLocalAgyAccount)
                 .filter(AccountEntity::isEnabled)
                 .filter(a -> a.getStatus() == AccountStatus.idle)
                 .findFirst();
