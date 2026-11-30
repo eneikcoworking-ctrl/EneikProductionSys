@@ -797,4 +797,29 @@ rounded-2xl, чистая микро-граница, естественная м
      - Выполнить `docker compose up -d --build backend` (проверить диск `/` `< 70%`, при необходимости `docker builder prune -f && docker image prune -f`).
      - Подтвердить `:8080/actuator/health = UP`, `0` ошибок `does not contain Jules session token` в живом логе, и реальное продвижение одобренных суверенных PR (`#18`, `#19` или следующих) к мержу на `eneik-factory-v2`.
   4. **Фиксация:** семантический коммит `fix(d003,d013): recognize sovereign worker/<taskId> branches in AutoMergeService ownership gate` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
-- **Следующий кандидат в очередь (НЕ делать в WO #25, оставить на WO #26):** усечённый JSON-ответ в `OpsAuditorService` (`Unexpected end-of-input: expected close marker for Array`, зафиксировано `03:00:04Z`), мешающий очистке осиротевших `converted_to_task` вишлистов.
+- **Статус приёмки WO #25 (§27):** **ПРИНЯТО L1 (`db618a62`, `AESTHETIC_PASS` `c6faac7b`, 2026-11-30 03:47 UTC)** — заслоны `Gate 25-1..25-4` (`80/80 green`, `DennettAutonomyFalsificationTest` `6/6 green`) и живой рантайм (`eneikproductionsys-backend-1` `UP`, `0` ошибок `does not contain Jules session token`, PR #19 смержен на GitHub, PR #20/#21 корректно реконсилированы) подтверждены.
+
+---
+
+## §28. P1 Work Order #26 (Механизм №28, `D003`/`D013`/`D008` — Батчинг evidence и устойчивый парсинг усечённого JSON в `OpsAuditorService`, 2026-11-30 03:47 UTC)
+- **Эмпирический дефект (живой лог `03:00:04Z`, `03:30:09Z`):**
+  - `OpsAuditorService.buildAuditPrompt(project, evidence)` отправляет **весь** накопленный список `evidence` в одном запросе `mlPredictionServiceClient.chatCritical(prompt, systemInstruction)` без ограничения размера батча и длины `reasoning`.
+  - При большом числе осиротевших вишлистов/цепочек ответ LLM обрезается по лимиту токенов (`Unexpected end-of-input: expected close marker for Array`, `truncated 1836 chars`), после чего `parseDecisions(response)` отбрасывает **весь** ответ целиком (`treating as no action`), вводя очистку `dismissOrphanedWishlist` (`15c60406` и др.) в вечный цикл с нулевым прогрессом.
+- **Философское основание (RAG):** `D003` (`RIGID_API_REFERENT` — граница контракта сериализации), `D013` (`RUNTIME_DRIFT` — гарантированный монотонный прогресс очереди без дедлока по лимиту вывода), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `OpsAuditorService.java`, без ручных правок продуктов):**
+  1. **Ограниченный батчинг `evidence` и сжатие `reasoning` (`OpsAuditorService.java`):**
+     - Разбивать список `evidence` на ограниченные батчи (`MAX_EVIDENCE_PER_BATCH`, например `5` элементов на один вызов `chatCritical(...)`), чтобы каждый JSON-ответ гарантированно укладывался в token budget.
+     - В `buildAuditPrompt` явно требовать лаконичный `"reasoning"` (`<= 120` символов, без пересказа входного evidence).
+  2. **Устойчивый структурный разбор завершённых решений при усечённом JSON (`parseDecisions`):**
+     - Если `objectMapper.readTree(...)` падает на усечённом массиве `"decisions": [ ...`, извлекать **только полностью сформированные и синтаксически валидные** JSON-объекты решений из массива `"decisions"`, строго отбрасывая обрезанный хвостовой объект (без додумывания полей), с `WARN`-логом о частичном разборе (`parsed N complete decision(s) from truncated response`).
+     - Если ответ пустой/не-JSON или не содержит ни одного полного валидного решения — возвращать `List.of()` (существующий whitelist инструментов и повторная проверка предусловий в БД сохраняются на 100%).
+  3. **Попперовские тесты-заслоны (`Gate 26-1..26-4`, `OpsAuditorServiceTest` + `DennettAutonomyFalsificationTest`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 26-1 (Bounded Batching)`: при `> MAX_EVIDENCE_PER_BATCH` (например, `12`) элементах `evidence` `OpsAuditorService` вызывает `chatCritical` батчами (не более `MAX_EVIDENCE_PER_BATCH` элементов в одном промпте) и исполняет решения всех батчей.
+     - `Gate 26-2 (Truncated JSON Recovery)`: при усечённом ответе `{"decisions": [ {valid1}, {valid2}, {"tool": "dismissOrphanedWishlist", "args": {"wishlistId": "trunc...` (без закрывающих `]}`) `parseDecisions` возвращает ровно `2` валидных решения, отбрасывая незавершённый 3-й элемент.
+     - `Gate 26-3 (Malformed / Empty Safety)`: полностью некорректный/пустой ответ безопасно возвращает `List.of()` без исключений.
+     - `Gate 26-4 (Regression + Autonomy)`: `OpsAuditorServiceTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  4. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` (проверить диск `/` `< 70%`, при необходимости `docker builder prune -f && docker image prune -f`).
+     - Подтвердить `:8080/actuator/health = UP` и в живых логах `OpsAuditorService` — `0` сбоев `failed to parse Gemini response as structured decisions` на цикле аудита.
+  5. **Фиксация:** семантический коммит `fix(d003,d013): batch OpsAuditorService evidence and salvage complete decisions from truncated JSON` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Кандидат в очередь после WO #26 (НЕ трогать в этом такте):** `DeepSeekPatchParser` `JsonEOFException` (`Unexpected end-of-input: was expecting closing quote for a string value`, зафиксировано `03:43:39Z` на `task 7d6c1e38`, попытка `6/32`).
