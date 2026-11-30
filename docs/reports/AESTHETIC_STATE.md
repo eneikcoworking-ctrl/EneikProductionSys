@@ -1,13 +1,14 @@
-# Вердикт Эстетика (Такт `b3fe8565`, 2026-11-30 08:14 UTC)
+# Вердикт Эстетика (Такт `6b994466`, 2026-11-30 08:38 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** `b3fe8565` (`fix(d002,d013): retire pr_opened sessions when task fails quality gate`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Объект аудита:** `6b994466` (`fix(d013): deduplicate repeated STALL_DETECTED reports per active token in TocAnomalyDetector`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
 - **Что хорошо (subtraction-first):**
-  - `JulesDispatchService.java`: хирургический diff (+17/-4), без лишних абстракций, обёрток и тегов `WO #33` в комментариях.
-  - Замечены и убраны 4 полных FQN `TaskStatus` в затронутом блоке `handlePrOpenedWorkflowClaimed` — замечание прошлого такта выполнено чисто.
-  - `JulesDispatchServiceTest.java`: +50 строк — 1 точечный тест на фильтрацию только `"pr_opened"`-сессий и точечные ассерты в 2 существующих тестах без раздувания фикстур.
-  - `MANAGER_STATE.md` (10 строк) и `PROGRAMMER_STATE.md` (14 строк) — сжатые, фактологичные, без нейрослопа и воды.
+  - `TocAnomalyDetector.java`: лаконичный diff без лишних абстракций, DTO-обёрток и тегов `WO #34` в комментариях.
+  - Формирование `UUID`, `String.format` и `AnomalyReport` перенесено внутрь `if (shouldReport)` — на подавленных 250-мс сканах нет лишних аллокаций при сохранении `node.setStallBottleneck(true)`.
+  - Очистка `reportedActiveStalls.retainAll(activeTokenNodeKeys)` и снятие ключа при эскалации в `STALLED` укладываются в 4 строки без отдельного сборщика мусора.
+  - `TocSentinelServiceTest.java`: 3 сфокусированных теста (+74 строки) ровно на 3 ветки поведения (повторный скан, эскалация, выход/повторный вход).
+  - `MANAGER_STATE.md` (11 строк) и `PROGRAMMER_STATE.md` (13 строк) — сжатые, фактологичные, без нейрослопа.
 - **Замечания для воркеров L2 (неблокирующие):**
-  - В `JulesDispatchService.java` по-прежнему смешиваются строковые статусы сессий (`"pr_opened"`, `"failed"`) и разрастается монолит (>4400 строк); при следующем касании этого узла не добавлять новые ветки поверх, а по возможности вычитать дублирующиеся проверки статусов.
+  - Новые тесты в `TocSentinelServiceTest` используют `Thread.sleep(...)`; при дальнейшем расширении `TocAnomalyDetector` стоит предпочесть инъекцию времени вместо реальных пауз.
 - **Замечание для Философа L1:**
-  - Коммит `b3fe8565` (WO #33) эстетически чист и готов к приёмке. Диск `/` снижен с `70%` до `69%`, телеметрия `0 skipping duplicate` подтверждена — следующий наряд L2 целесообразно направлять на реальную телеметрию или упрощение существующего контура, не наращивая объём `JulesDispatchService`.
+  - Коммит `6b994466` (WO #34) эстетически чист и готов к приёмке; диск `/` возвращён ниже порога (`69%`). Кандидат §36 (`DeepSeekWorktreeExecutionEngine` — `finish_reason=length` и `No source changes to commit`) логичен как следующий единичный такт.
