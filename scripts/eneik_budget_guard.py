@@ -424,8 +424,10 @@ def check_relay_budget(now: float | None = None) -> tuple[str, int, str]:
     ticks = int(st.get("relay_ticks", 0))
     max_ticks = int(limits["relay_daily_ticks"])
     credits = int(st.get("relay_emergency_credits", 0))
-    if ticks >= max_ticks + credits:
-        return "daily_cap", 600, f"relay_daily_cap({ticks}/{max_ticks})"
+    # record_relay_tick() одновременно делает ticks += 1 и credits -= 1, поэтому
+    # корректный заслон — «исчерпаны и базовые тики, и кредиты», а не ticks >= base + credits.
+    if ticks >= max_ticks and credits <= 0:
+        return "daily_cap", 600, f"relay_daily_cap({ticks}/{max_ticks}, credits=0)"
     if ticks >= max_ticks:
         return "run", 0, f"emergency_credits(ticks={ticks}, base={max_ticks}, credits_left={credits})"
     last_ts = float(st.get("last_relay_tick_ts", 0.0))
