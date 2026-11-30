@@ -300,6 +300,8 @@ class GeneralPoolAdmissionCoherenceIntegrationTest {
                                          int dispatchedToday, Integer dailyCapacity, Integer concurrentCapacity) {
         AccountEntity account = new AccountEntity();
         account.setName(name);
+        // WO #13 (V147): only non-Jules providers are selectable; a null provider reads as GOOGLE_JULES.
+        account.setProvider("LOCAL_AGY");
         account.setEnabled(enabled);
         account.setStatus(status);
         account.setApiKey("test-api-key");

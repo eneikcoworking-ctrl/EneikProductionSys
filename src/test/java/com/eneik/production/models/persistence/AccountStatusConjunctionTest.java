@@ -132,6 +132,8 @@ class AccountStatusConjunctionTest {
         AccountEntity disabledBlocked = new AccountEntity();
         disabledBlocked.setId(UUID.randomUUID());
         disabledBlocked.setName("disabled-blocked-account");
+        // WO #13 (V147): AccountHealthService ignores decommissioned-Jules providers (null provider included).
+        disabledBlocked.setProvider("LOCAL_AGY");
         disabledBlocked.setStatus(AccountStatus.api_blocked);
         disabledBlocked.setEnabled(false);
         Instant past = Instant.now().minus(Duration.ofHours(5));

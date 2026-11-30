@@ -84,8 +84,10 @@ class SovereignRouterHomeostasisTest {
         assertEquals(AccountStatus.api_blocked, deepSeekAccount.getStatus());
         verify(mockAccountRepo).save(deepSeekAccount);
 
-        // Verify LOCAL_AGY dispatch called
-        verify(mockLocalAgy).dispatch(task, deepSeekAccount, "IMPLEMENTER");
+        // Verify LOCAL_AGY dispatch called. The failing account is a DeepSeek one, so the router must not
+        // hand it to the LOCAL_AGY engine: resolveLocalAgyTargetAccount() returns null when no LOCAL_AGY
+        // account is available (same contract as the other homeostatic tests in this class).
+        verify(mockLocalAgy).dispatch(task, null, "IMPLEMENTER");
         // Verify Jules was NOT invoked since LOCAL_AGY succeeded
         verifyNoInteractions(mockJules);
     }

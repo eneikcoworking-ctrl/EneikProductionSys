@@ -37,6 +37,18 @@ class JulesApiClientFalsificationTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
+    /**
+     * WO #13 (Mechanism #15): JulesApiClient is gated by {@code eneik.jules.enabled} (default false) on top of
+     * the {@code jules_enabled} setting. These falsification probes span both branches (disabled = zero network
+     * calls, enabled = real HTTP evidence), so the flag is lifted here and the probes control it via settings.
+     */
+    private static JulesApiClient enabledJulesClient(ObjectMapper objectMapper, String apiBaseUrl,
+                                                     SystemSettingsService settings) {
+        JulesApiClient client = new JulesApiClient(objectMapper, apiBaseUrl, settings);
+        org.springframework.test.util.ReflectionTestUtils.setField(client, "julesFeatureEnabled", true);
+        return client;
+    }
+
     // =========================================================================
     // 1. NUEL_BELNAP_03_TRUTH_STATUS_TABLE [D012, Belnap]
     // =========================================================================
@@ -101,7 +113,7 @@ class JulesApiClientFalsificationTest {
             SystemSettingsService settings = mock(SystemSettingsService.class);
             // Case A: jules_enabled = false
             when(settings.effectiveBoolean("jules_enabled")).thenReturn(false);
-            JulesApiClient client = new JulesApiClient(objectMapper, "http://localhost:" + server.getAddress().getPort(), settings);
+            JulesApiClient client = enabledJulesClient(objectMapper, "http://localhost:" + server.getAddress().getPort(), settings);
 
             var resultDisabled = client.createSessionDetailed("https://github.com/org/repo", "task", "ctx", "key");
             assertThat(resultDisabled.sessionName()).isEqualTo("skipped");
@@ -160,7 +172,7 @@ class JulesApiClientFalsificationTest {
         try {
             SystemSettingsService settings = mock(SystemSettingsService.class);
             when(settings.effectiveBoolean("jules_enabled")).thenReturn(true);
-            JulesApiClient client = new JulesApiClient(objectMapper, "http://localhost:" + server.getAddress().getPort(), settings);
+            JulesApiClient client = enabledJulesClient(objectMapper, "http://localhost:" + server.getAddress().getPort(), settings);
 
             String task = "Implement feature X";
             String ctx = "Deontic Rule 1";
@@ -203,7 +215,10 @@ class JulesApiClientFalsificationTest {
 
         try {
             SystemSettingsService settings = mock(SystemSettingsService.class);
-            JulesApiClient client = new JulesApiClient(objectMapper, "http://localhost:" + server.getAddress().getPort(), settings);
+            // checkSessionRaw now short-circuits to 410 when the integration reads as disabled, so the probe
+            // must state that the integration is on before it can observe a real 404 from the server.
+            when(settings.effectiveBoolean("jules_enabled")).thenReturn(true);
+            JulesApiClient client = enabledJulesClient(objectMapper, "http://localhost:" + server.getAddress().getPort(), settings);
 
             JulesApiClient.RawSessionCheckResult result = client.checkSessionRaw("sessions/123", "test-key");
 

@@ -271,7 +271,7 @@ class VariantFunctionLaw8Test {
         acc1.setStatus(AccountStatus.daily_limited);
         AccountEntity acc2 = new AccountEntity();
         acc2.setStatus(AccountStatus.api_blocked);
-        when(accountRepository.findAll()).thenReturn(List.of(acc1, acc2));
+        when(accountRepository.findAllByOrderByNameAsc()).thenReturn(List.of(acc1, acc2));
 
         List<BottleneckDto> bottlenecks = service.detect();
 

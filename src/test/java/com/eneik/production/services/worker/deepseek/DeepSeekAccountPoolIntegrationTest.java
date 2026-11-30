@@ -16,7 +16,9 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest
+// Verifies the V145 migration seed itself, so it needs a pristine schema of its own: any test that commits
+// deletions of the accounts table would otherwise turn "the pool exists" into a statement about test order.
+@SpringBootTest(properties = "spring.datasource.url=jdbc:h2:mem:deepseekpool;DB_CLOSE_DELAY=-1")
 @ActiveProfiles("test")
 @Transactional
 class DeepSeekAccountPoolIntegrationTest {

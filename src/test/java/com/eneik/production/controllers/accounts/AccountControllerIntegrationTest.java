@@ -26,7 +26,12 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// Real HTTP calls cannot be rolled back, so this class must not share the suite-wide in-memory database:
+// cleanDatabase() deletes every account/project/task row, and without an isolated schema it also erased the
+// migration-seeded sovereign pool (V145 deepseek-worker-1..8) for whichever test ran next.
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = "spring.datasource.url=jdbc:h2:mem:accountcontroller;DB_CLOSE_DELAY=-1")
 @ActiveProfiles("test")
 class AccountControllerIntegrationTest {
 

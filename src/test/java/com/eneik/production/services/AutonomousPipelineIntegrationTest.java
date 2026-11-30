@@ -176,6 +176,9 @@ class AutonomousPipelineIntegrationTest {
         audit.setTitle("Falsification Audit");
         audit.setDescription("Housekeeping must not outrank client scope.");
         audit.setStatus(TaskStatus.queued);
+        // A queued task whose target context is UNDETERMINED is quarantined to BLOCKED by
+        // ContinuousOrchestrationService before any priority rule is consulted, so the carrier must state one.
+        audit.setTargetContext(com.eneik.production.models.persistence.TargetContext.PRODUCT_CODEBASE);
         com.fasterxml.jackson.databind.node.ObjectNode payload =
                 new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode();
         payload.put(ProjectFlowService.WISHLIST_COMPILER_PAYLOAD_KEY, ProjectFlowService.FALSIFICATION_AUDIT_TASK_TYPE);
@@ -186,7 +189,13 @@ class AutonomousPipelineIntegrationTest {
 
         TaskEntity refreshedAudit = taskRepository.findById(audit.getId()).orElseThrow();
         assertThat(refreshedAudit.getStatus()).isEqualTo(TaskStatus.queued);
-        assertThat(refreshedAudit.getJulesDispatchStatus()).isEqualTo("Waiting for client-scope decomposition to finish");
+        // The old assertion here was "Waiting for client-scope decomposition to finish", written when a
+        // boolean hold skipped every housekeeping carrier while any brief was still open. That hold was
+        // removed twice by design (2026-08-28 and 2026-08-29, see queuedDispatchClass): open briefs never
+        // empty, so the hold could only ever say "never". What survives is that a housekeeping carrier is
+        // pinned to the reserved compiler account and never falls back to the general pool the pending
+        // client brief needs - here that account is not provisioned, so the carrier stays queued and says why.
+        assertThat(refreshedAudit.getJulesDispatchStatus()).contains("Compiler account");
         assertThat(claimRepository.findFirstByTaskIdAndReleasedAtIsNullOrderByClaimedAtDesc(audit.getId())).isEmpty();
         assertThat(julesSessionRepository.findByTaskId(audit.getId())).isEmpty();
     }
@@ -592,7 +601,10 @@ class AutonomousPipelineIntegrationTest {
         item3.setDod("Acceptance check BARCAN-TAG-02");
         item3.setAcceptanceCriteria("Real comparison");
         item3.setTocConstraintRef("some-ref");
-        item3.setJtbd("some jtbd");
+        // A compiled slice is identified by jtbd + acceptance criteria (ProjectFlowService.identityText), so an
+        // independent requirement must not share a boilerplate jtbd with the hex-colour findings above - that
+        // shared string alone pushed the pair over the 0.25 identity threshold and got real work merged away.
+        item3.setJtbd("Trust the real diff rather than a mocked one");
         item3.setSixSigmaMetric("some metric");
         item3.setCompiledByRole("BARCAN-TAG-09");
         item3 = wishlistRepository.saveAndFlush(item3);

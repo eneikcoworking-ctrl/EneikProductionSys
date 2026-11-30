@@ -28,6 +28,18 @@ class AccountRepositoryIntegrationTest {
     @Autowired
     private AccountRepository accountRepository;
 
+    // The shared schema carries migration-seeded accounts (V145 deepseek-worker-1..8 and the remotecli*
+    // LOCAL_AGY profiles retagged by V147). They are legitimate pool members and are therefore returned by
+    // every selector, which makes "which account did the selector pick" a statement about the seed rather
+    // than about the account this test created. Clear the pool inside the test transaction so each test sees
+    // exactly the accounts it builds; @DataJpaTest rolls the deletion back afterwards.
+    @org.junit.jupiter.api.BeforeEach
+    void purgeSeededAccountPool() {
+        entityManager.getEntityManager().createQuery("DELETE FROM JulesSessionEntity").executeUpdate();
+        entityManager.getEntityManager().createQuery("DELETE FROM AccountEntity").executeUpdate();
+        entityManager.flush();
+    }
+
     // 2026-08-01: the fixed-cooldown bulk UPDATE (recoverStaleBlockedAccounts) was replaced by per-account
     // exponential backoff (ContinuousOrchestrationService.recoverStaleBlockedAccounts computes the cooldown
     // in Java from AccountEntity.consecutiveApiBlockCount) - this repository now only exposes the two
@@ -258,6 +270,8 @@ class AccountRepositoryIntegrationTest {
     private AccountEntity persistAccountWithCapacity(String name, int maxConcurrentSessions) {
         AccountEntity account = new AccountEntity();
         account.setName(name);
+        // WO #13 (V147): a null provider reads as GOOGLE_JULES and is excluded by the selectors.
+        account.setProvider("LOCAL_AGY");
         account.setCapabilities("*");
         account.setStatus(AccountStatus.idle);
         account.setApiKey("test-key");
@@ -286,6 +300,8 @@ class AccountRepositoryIntegrationTest {
     private AccountEntity persistAccount(String name, AccountStatus status, Instant statusChangedAt) {
         AccountEntity account = new AccountEntity();
         account.setName(name);
+        // WO #13 (V147): a null provider reads as GOOGLE_JULES and is excluded by the selectors.
+        account.setProvider("LOCAL_AGY");
         account.setCapabilities("*");
         account.setStatus(status);
         entityManager.persist(account);

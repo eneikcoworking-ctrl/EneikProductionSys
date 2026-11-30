@@ -28,7 +28,11 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// Commits real data (random-port HTTP) and wipes accounts/tasks/wishlists/projects in @AfterEach, so it runs
+// against its own in-memory schema instead of erasing the suite-wide migration baseline.
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = "spring.datasource.url=jdbc:h2:mem:projectflow;DB_CLOSE_DELAY=-1")
 @ActiveProfiles("test")
 class ProjectFlowIntegrationTest {
 
@@ -124,6 +128,8 @@ class ProjectFlowIntegrationTest {
         // Create a global account for the test to use
         com.eneik.production.models.persistence.AccountEntity globalAccount = new com.eneik.production.models.persistence.AccountEntity();
         globalAccount.setName("test-agent");
+        // WO #13 (V147): selectors and agent dashboards exclude Google Jules; a null provider reads as GOOGLE_JULES.
+        globalAccount.setProvider("LOCAL_AGY");
         globalAccount.setCapabilities("*");
         globalAccount.setStatus(com.eneik.production.models.persistence.AccountStatus.idle);
         accountRepository.save(globalAccount);

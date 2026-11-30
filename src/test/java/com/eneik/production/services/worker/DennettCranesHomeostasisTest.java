@@ -70,8 +70,9 @@ class DennettCranesHomeostasisTest {
         // Verify account marked api_blocked
         assertEquals(AccountStatus.api_blocked, deepSeekAccount.getStatus());
         verify(mockAccountRepo).save(deepSeekAccount);
-        // Verify LOCAL_AGY called and Google Jules NEVER called
-        verify(mockLocalAgy).dispatch(task, deepSeekAccount, "IMPLEMENTER");
+        // Verify LOCAL_AGY called and Google Jules NEVER called. The exhausted account is a DeepSeek one,
+        // so resolveLocalAgyTargetAccount() yields null here (no LOCAL_AGY account in the pool).
+        verify(mockLocalAgy).dispatch(task, null, "IMPLEMENTER");
         verifyNoInteractions(mockJules);
     }
 

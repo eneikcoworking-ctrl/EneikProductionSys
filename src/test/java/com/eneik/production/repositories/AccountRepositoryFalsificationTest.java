@@ -81,6 +81,10 @@ class AccountRepositoryFalsificationTest {
                                        int dispatchedToday, Integer estimatedDaily) {
         AccountEntity a = new AccountEntity();
         a.setName(name);
+        // WO #13 (V147): only non-Jules providers are candidates for the execution pool. An account with a
+        // null provider reads as GOOGLE_JULES and is excluded by every selector, so the fixture must name
+        // the sovereign provider it means instead of relying on a default.
+        a.setProvider("LOCAL_AGY");
         a.setCapabilities(capabilities);
         a.setStatus(AccountStatus.idle);
         a.setApiKey("key-" + name);

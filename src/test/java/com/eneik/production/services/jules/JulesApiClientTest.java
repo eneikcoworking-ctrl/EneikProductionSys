@@ -17,6 +17,18 @@ import static org.mockito.Mockito.when;
 
 class JulesApiClientTest {
 
+    /**
+     * WO #13 (Mechanism #15): JulesApiClient is gated by {@code eneik.jules.enabled} (default false) on top of
+     * the {@code jules_enabled} setting. This class exercises the wire protocol of an enabled client, so it
+     * must say so explicitly rather than inheriting the production default.
+     */
+    private static JulesApiClient enabledJulesClient(ObjectMapper objectMapper, String apiBaseUrl,
+                                                     SystemSettingsService settings) {
+        JulesApiClient client = new JulesApiClient(objectMapper, apiBaseUrl, settings);
+        org.springframework.test.util.ReflectionTestUtils.setField(client, "julesFeatureEnabled", true);
+        return client;
+    }
+
     @Test
     void createSessionNormalizesGithubUrlToJulesSourceName() throws Exception {
         ObjectMapper objectMapper = new ObjectMapper();
@@ -41,7 +53,7 @@ class JulesApiClientTest {
         try {
             SystemSettingsService settings = mock(SystemSettingsService.class);
             when(settings.effectiveBoolean("jules_enabled")).thenReturn(true);
-            JulesApiClient client = new JulesApiClient(objectMapper,
+            JulesApiClient client = enabledJulesClient(objectMapper,
                     "http://localhost:" + server.getAddress().getPort(),
                     settings);
 
@@ -84,7 +96,7 @@ class JulesApiClientTest {
         try {
             SystemSettingsService settings = mock(SystemSettingsService.class);
             when(settings.effectiveBoolean("jules_enabled")).thenReturn(true);
-            JulesApiClient client = new JulesApiClient(objectMapper,
+            JulesApiClient client = enabledJulesClient(objectMapper,
                     "http://localhost:" + server.getAddress().getPort(),
                     settings);
 
@@ -128,7 +140,7 @@ class JulesApiClientTest {
         try {
             SystemSettingsService settings = mock(SystemSettingsService.class);
             when(settings.effectiveBoolean("jules_enabled")).thenReturn(true);
-            JulesApiClient client = new JulesApiClient(objectMapper,
+            JulesApiClient client = enabledJulesClient(objectMapper,
                     "http://localhost:" + server.getAddress().getPort(),
                     settings);
 
@@ -177,7 +189,7 @@ class JulesApiClientTest {
         try {
             SystemSettingsService settings = mock(SystemSettingsService.class);
             when(settings.effectiveBoolean("jules_enabled")).thenReturn(true);
-            JulesApiClient client = new JulesApiClient(objectMapper,
+            JulesApiClient client = enabledJulesClient(objectMapper,
                     "http://localhost:" + server.getAddress().getPort(),
                     settings);
 

@@ -103,6 +103,9 @@ class JulesDispatchServiceTocDbrAdmissionTest {
                 null
         );
         ReflectionTestUtils.setField(julesDispatchService, "self", julesDispatchService);
+        // WO #13 (Mechanism #15): the Jules execution chain is gated by eneik.jules.enabled (default false).
+        // This class exercises the admission/throttling logic of the chain, so it declares the chain enabled.
+        ReflectionTestUtils.setField(julesDispatchService, "julesFeatureEnabled", true);
         julesDispatchService.setTocSentinelService(tocSentinelService);
         when(julesSessionRepository.save(any(JulesSessionEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
     }
