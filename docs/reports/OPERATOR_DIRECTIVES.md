@@ -202,3 +202,14 @@
 2. **Объективный прогресс (сбрасывает таймер и возвращает `Medium`):** рост `(done + pending_review)` по активному продукту `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) или новый коммит кода (`src/` / `scripts/`). Отчётные коммиты в `docs/` таймер не сбрасывают.
 3. **Маппинг эскалации (`tier=high`):** L1 Философ и L2 Инженер → `Gemini 4 Neon (High)`, Эстетик → `Gemini 4 Hydrogen (High)`, чат `sovereign-ops` в режиме `auto` → `Gemini 4 Neon (High)`.
 4. **Заслон-тест:** `scripts/test_model_policy_and_budget.py::test_systemic_stall_auto_escalation_to_high_and_recovery` (`8/8 green`).
+
+
+## [2026-11-30 03:11:00 UTC] ДИРЕКТИВА ОПЕРАТОРА (Дмитрий Ефремов) -> L1 Философ (Надфабричный уровень)
+**Тема:** Автономный 2-часовой патруль верхнего уровня (`eneik-l1-patrol.timer`) против скрытых регрессий детерминизации воркеров
+**Текст:** «Проверяйте каждые 2 часа чтобы работа шла автономно. Поправляй подобные моменты. Это произошло когда излишне летерменировали воркеров. Возможно в будущем ещё что-то всплывёт. Верхний уровень над фабрикой и нужно чтобы разобраться с этим»
+**Внедрённый системный механизм (`scripts/l1_autonomous_patrol.py` + `eneik-l1-patrol.timer` / `.service`):**
+1. **Независимое 2-часовое расписание (`OnCalendar=00/2:05:00`, `Persistent=true`):** запускается каждые 2 часа (`00:05, 02:05, 04:05, ... UTC`), в том числе когда релей `eneik-autonomous-factory.service` спит в `STATUS: AUDIT_READY`.
+2. **Объективная диагностика без траты LLM на здоровом потоке:** проверяет здоровье `:8080`, `:8093`, `:8095`, ресурс диска (с авточисткой Docker при `>= 68%`), дельту реально смерженных задач (`delta_done`) по активному продукту `eneik-factory-v2`, и сканирует `docker logs --since 2h eneikproductionsys-backend-1` на регрессии детерминизации/legacy-гейтов (`owner_mismatch`, `pr_gc_kill`, `scope_rejection`, `json_parse_error`, `auth_or_git_error`, `db_or_pool_error`, `runtime_stall`).
+3. **Автоматическое обновление эскалации моделей:** на каждом тике обновляет `/var/lib/eneik_model_escalation.json` (`Medium <-> High`).
+4. **Автопробуждение L1 и запуск L2:** при застое (`delta_done <= 0` за 2ч при открытых задачах), повторяющихся блокерах или тупике WO (`attempts >= 3`) автоматически будит L1 Философа (`remotecli2`), а после постановки `ACTIVE_AUTONOMOUS_WORK_ORDER` сбрасывает `/var/lib/eneik_work_order_relay.state.json` в `pending_stage=l2` для немедленного подхвата Инженером L2. При активном такте релея (`relay_agent_running`) гонок не создаёт.
+5. **Заслон-тесты:** `scripts/test_l1_autonomous_patrol.py` (`8/8 green`).
