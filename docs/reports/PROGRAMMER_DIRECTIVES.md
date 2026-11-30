@@ -1065,3 +1065,33 @@ rounded-2xl, чистая микро-граница, естественная м
      - Выполнить `docker compose up -d --build backend` и `docker builder prune -f && docker image prune -f` (удерживать диск `/` строго `< 70%`).
      - Подтвердить `:8080/actuator/health = UP` и отсутствие `[BRANCH-GC] No branch name available while retiring task` при `pullNumber != null` и затухание `Replaying stranded pr_opened workflow` для вновь закрываемых конфликтных PR.
   4. **Фиксация:** семантический коммит `fix(d002,d013): retire pr_opened session by pullNumber when branchName is null in BranchGarbageCollectorService` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Статус приёмки WO #35 (§37):** **ПРИНЯТО L1 (`1233f899`, `AESTHETIC_PASS` `3e43f91a`, 2026-11-30 09:07 UTC)** — отзыв `"pr_opened"`-сессии по `pullNumber` при `branchName == null` внедрён (`29/29 green`, `DennettAutonomyFalsificationTest` `6/6 green`), `eneikproductionsys-backend-1` пересобран и `UP`. **Живое подтверждение в рантайме:** `0` реальных `ERROR`, `0` `[BRANCH-GC] No branch name available while retiring task`, `BranchGarbageCollectorService` штатно закрывает стагнировавшие PR (`#301`, `#303`, `#305`) и отменяет их `"pr_opened"`-сессии.
+
+---
+
+## §38. P1 Work Order #36 (Механизм №38, `D002`/`D008`/`D013` — Ограниченное 1-шаговое read-only расширение контекста для существующих файлов при `SCOPE_INSUFFICIENT` в `DeepSeekWorktreeExecutionEngine`, 2026-11-30 09:08 UTC)
+- **Эмпирический дефект (живые логи `eneikproductionsys-backend-1` за 7 мин после WO #35 — ТОП-1 причина отказов воркеров: `14x` `SCOPE_INSUFFICIENT` и `7x` `FALSIFIED after reflection` с `COMPILATION ERROR: cannot find symbol`):**
+  - Когда `task.getFileScope()` пуст или не включает read-only зависимости (`EffectiveWeightCalculator.java`, `Tier.java`, `CodedEntityRegistry.java`, `pom.xml`), `worktreeManager.readScopedFiles(...)` передаёт модели только дерево файлов без их содержимого.
+  - Модель корректно отвечает `SCOPE_INSUFFICIENT` с перечнем существующих файлов репозитория (иногда добавляя пояснения в скобках, например `"src/main/java/.../EffectiveWeightCalculator.java (readable in tree, but its exact public API...)"`).
+  - В `DeepSeekWorktreeExecutionEngine.java:234-276, 682-708`:
+    1. Для существующих файлов (`!allMissingNonExistent`) отсутствует read-only догрузка контекста — задача сразу срывается в `ClaimService` (`backoff=2m`) и зацикливается на `SCOPE_INSUFFICIENT`.
+    2. `areAllMissingFilesAbsent` не очищает пояснения в скобках (`" (...)"`), из-за чего существующие файлы ошибочно классифицируются как `NON_EXISTENT_FILES` greenfield без чтения их содержимого, и модель галлюцинирует сигнатуры конструкторов/методов → `COMPILATION ERROR` → `FALSIFIED after reflection`.
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — запрет на ложную классификацию существующего файла как `NON_EXISTENT_FILES` и слепое повторение задачи с пустым контекстом), `D013` (`RUNTIME_DRIFT` — устранение холостого цикла `SCOPE_INSUFFICIENT` / `COMPILATION ERROR`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `DeepSeekWorktreeExecutionEngine`, минимально без новых сервисов/обёрток и без тегов `WO #36` в javadoc, НЕ ослаблять `FileScopeEnforcer`, `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT` и `LOCKED_AUTONOMY`):**
+  1. **Нормализация путей из `missingFiles` и разрешение существующих файлов (`DeepSeekWorktreeExecutionEngine.java`):**
+     - Добавить компактный helper `extractRequestedRepoPath(String raw)`: обрезает пояснение после `" ("` (если есть), нормализует `\` → `/` и снимает ведущий `./`.
+     - Использовать его в `areAllMissingFilesAbsent(...)` и при сопоставлении с `repoFiles` (строго точное совпадение с путями из `repoFiles`, отбрасывая `..`, ведущий `/`, `.git`, ограничение не более 12 файлов за шаг).
+  2. **Ограниченный 1-шаговый read-only context expansion retry (`DeepSeekWorktreeExecutionEngine.java:234-276`):**
+     - При `response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT` и `!poisonedCrossStack`: собрать список реально существующих в `repoFiles` запрошенных файлов (`existingMissingPaths`).
+     - Если `!existingMissingPaths.isEmpty()` и `!contextExpansionUsed`:
+       - Прочитать их содержимое через `worktreeManager.readScopedFiles(worktreePath, existingMissingPaths)` (**строго read-only** — НЕ добавлять в `declaredScope`, чтобы `FileScopeEnforcer` не расширял права записи!).
+       - Дописать прочитанный блок в `scopedFilesContent` (если не пустой), выставить `contextExpansionUsed = true`, расширить `maxAttempts = Math.min(MAX_DRAFT_ATTEMPTS, maxAttempts + 1)`, передать лаконичный `reflectionFeedback` о том, что запрошенные существующие файлы добавлены read-only в контекст и требуется вернуть `scope_status="SUFFICIENT"`, обновить `session.setLastProgressAt(Instant.now())`, залогировать `INFO` и выполнить `continue;`.
+     - Существующие ветки `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT` (0 ретраев) и `greenfieldRetryUsed` (когда все отсутствуют) сохранить полностью нетронутыми.
+  3. **Попперовские тесты-заслоны (`DeepSeekWorktreeExecutionEngineTest.java` + `DennettAutonomyFalsificationTest`, поведенческие имена без `Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1: когда draft #1 возвращает `SCOPE_INSUFFICIENT` с существующими файлами из `repoFiles` (включая путь с пояснением в скобках `"src/main/java/.../Foo.java (declared scope is null...)"`), движок читает их через `readScopedFiles`, передаёт содержимое во 2-й попытке и доводит задачу до `SUFFICIENT` без изменения write-scope (`declaredScope`).
+     - Тест 2: если draft #2 после read-only догрузки снова возвращает `SCOPE_INSUFFICIENT`, движок детерминированно завершает попытку после 1 ретрая (ровно 2 вызова LLM, без бесконечного цикла).
+     - Тест 3: `DeepSeekWorktreeExecutionEngineTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  4. **Пересборка бэкенда, гигиена диска и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` и `docker builder prune -f && docker image prune -f` (удерживать диск `/` `< 70%`).
+     - Подтвердить `:8080/actuator/health = UP`, появление read-only context expansion в логах для задач с `SCOPE_INSUFFICIENT` и отсутствие ложной классификации существующих файлов с `" (...)"` как `NON_EXISTENT_FILES`.
+  5. **Фиксация:** семантический коммит `fix(d002,d013): expand read-only context once for existing missing files on SCOPE_INSUFFICIENT` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
