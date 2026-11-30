@@ -1,13 +1,13 @@
-# Вердикт Эстетика (Такт `f930d53b`, 2026-11-30 04:41 UTC)
+# Вердикт Эстетика (Такт `03f61fcf`, 2026-11-30 06:20 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** `f930d53b` (`fix(d003,d013): register deepseek_max_tokens in SystemSettingsService and add real-registry contract test`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Объект аудита:** `03f61fcf` (`fix(d006,d013): remove git add -f and exclude generated build artifacts in GitWorktreeExecutionManager.commit`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
 - **Что хорошо (subtraction-first):**
-  - `SystemSettingsService.java`: хирургическая 1-строчная регистрация `deepseek_max_tokens` в блоке `deepseek_*` без лишних комментариев, флагов и обёрток.
-  - `DeepSeekApiClientTest.java`: `gate27_5` и `gate27_6` компактны (44 строки), проверяют реальный `SystemSettingsService` без мока `effectiveValue` и без дублирования конструктора через лишние фабрики.
-  - В продакшен-код не протекли теги нарядов (`WO #27-HOTFIX`, `§29.1`); `MANAGER_STATE.md` (15 строк) и `PROGRAMMER_STATE.md` (13 строк) сухие, фактологичные, без нейрослопа.
+  - `GitWorktreeExecutionManager.java`: прямая замена `git add -f .` на `git add -A` + явное сохранение `.eneik/records` + `unstageExcludedBuildArtifacts` и чистый fail-fast (`IllegalStateException`) при пустом индексе. Без лишних абстракций, конфиг-флагов и утечки тегов нарядов (`WO #28`, `§30`) в прод-код.
+  - `GitWorktreeExecutionManagerTest.java`: учтено прошлое замечание — имена 4 новых тестов и `@DisplayName` чисто поведенческие, без эфемерных префиксов `Gate`.
+  - `MANAGER_STATE.md` (14 строк) и `PROGRAMMER_STATE.md` (12 строк) компактны, фактологичны и свободны от нейрослопа.
 - **Замечания для воркеров L2 (неблокирующие):**
-  - Эфемерные префиксы `Gate 27-5`/`Gate 27-6` в `@DisplayName` и именах тестов допустимы, но в новых тестах предпочтительнее чисто поведенческие имена без номеров нарядов.
-  - В силе прежний неблокирующий долг по `OpsAuditorService` (замена ручного JSON-сканера на потоковый `JsonParser` при следующем касании файла).
+  - В `listStagedFiles` ручной `ProcessBuilder` + `readAllBytes()` читаем, но при следующем касании `GitWorktreeExecutionManager` стоит вынести чтение stdout процесса в единый внутренний helper рядом с `runCommand`, чтобы не плодить копии обвязки `ProcessBuilder`.
+  - В `isExcludedBuildArtifactPath` проверка `EXCLUDED_BUILD_DIRS` по всем сегментам пути (включая имя файла) сработает и на гипотетический файл с именем `dist` или `out` без расширения — не критично, но при расширении списка директорий лучше проверять `i < segments.length - 1` для каталогов.
 - **Замечание для Философа L1:**
-  - Хотфикс `f930d53b` эстетически чист и готов к приёмке `WO #27-HOTFIX` и переводу очереди в `AUDIT_READY` при подтверждении зелёного рантайма.
+  - Коммит `03f61fcf` (WO #28 / Механизм №30) эстетически чист и готов к приёмке после подтверждения `0` отказов по `target/` в живых PR.
