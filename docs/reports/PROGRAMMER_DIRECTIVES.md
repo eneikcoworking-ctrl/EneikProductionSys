@@ -1095,3 +1095,29 @@ rounded-2xl, чистая микро-граница, естественная м
      - Выполнить `docker compose up -d --build backend` и `docker builder prune -f && docker image prune -f` (удерживать диск `/` `< 70%`).
      - Подтвердить `:8080/actuator/health = UP`, появление read-only context expansion в логах для задач с `SCOPE_INSUFFICIENT` и отсутствие ложной классификации существующих файлов с `" (...)"` как `NON_EXISTENT_FILES`.
   5. **Фиксация:** семантический коммит `fix(d002,d013): expand read-only context once for existing missing files on SCOPE_INSUFFICIENT` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+## §39. P0 Work Order #37 (Механизм №39, `D008`/`D013`/`D002` — `MainHealthCircuitBreaker`: красный `main` останавливает генерацию дублей и разрешает мёрж ремонтного PR, 2026-11-30 16:45 UTC)
+
+- **Инцидент (живые данные `16:05–16:41 UTC`):** `main` продукта `eneikdru/eneik-factory-v2` красный с `08:52 UTC` (коммит `55e6043`, `CI=failure`, `MeasurementStorageMigrationTest`: «exactly one migration must use the reserved version V20261129223435304 ==> expected: <1> but was: <8>»). Из-за этого:
+  - `AutoMergeService` не мёржит ни один PR (`ciStatus=failure` наследуется от базы), то есть **исходный ремонтный PR тоже смержить нельзя — станок заперт в самоблокировке**;
+  - `OpsAuditorService.createTargetedRecoveryTask` каждые ~7–20 c создавал новую задачу `Recovery: Test Coverage` для `role=BARCAN-TAG-06` / `feature=d5609c8c-4483-4d97-a114-6f00185b0c7f` (петля: задача → PR → красный CI → poka-yoke retire → новая задача). Итог: `PK #341 → #1018`, `~680` пустых PR, очередь `queued` раздулась до `376`, `failed` = `731`;
+  - простой продукта (`done` не растёт) — **7 ч 49 мин**, зафиксирован `scripts/idle_downtime_audit.py` (`/var/lib/eneik_downtime_ledger.json`, эпизод `dt-1796028741`).
+- **Что уже сделано L1 как аварийный тормоз (не механизм, временно):** `ops_auditor_enabled=false` через `PUT /api/settings` (флуд прекращён: `0` новых `Recovery:`-задач за 60 c) и выведено из очереди `357` дублей `Recovery: Test Coverage` (`PATCH /internal/tasks/{id}` → `failed`: `queued 376 → 24`).
+- **Философское основание (RAG):** `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS` — станок обязан различать «мой код сломан» и «база уже сломана»), `D013` (`RUNTIME_DRIFT` — холостой цикл вместо прогресса), `D002` (`INVALID_STATE` — нельзя считать неуспех, унаследованный от базы, доказательством вины PR).
+- **Обязательные изменения L2 (строго 1 механизм — `MainHealthCircuitBreaker`, без новых сервисов-обёрток и без тегов `WO #37` в javadoc):**
+  1. **Новый компактный сервис `MainHealthCircuitBreaker` (`src/main/java/com/eneik/production/services/quality/MainHealthCircuitBreaker.java`):**
+     - `isMainBroken()` — читает статус последнего `workflow_run` ветки `main` через существующий GitHub-клиент станка, результат кэширует в памяти ≤ 120 c, при ошибке сети возвращает `false` (fail-open, чтобы не блокировать работу из-за сети).
+     - `baseFailureSignatures()` — множество сигнатур падений базового коммита `main` (имя workflow + имя упавшего теста), чтобы отличить «унаследованный» красный от «своего».
+     - `isInheritedFailure(prChecks)` — `true`, если все падения PR присутствуют в базовом `main` и PR не добавляет новых падений.
+  2. **Стоп-кран генерации дублей (`OpsAuditorService.createTargetedRecoveryTask` + путь `executeDecision`):**
+     - Если `breaker.isMainBroken()`: **не создавать** recovery-задачу, а писать `WARN` с указанием причины `main_ci_red` и возвращать `false`. Ровно одна (идемпотентно по заголовку `Recovery: main CI green`) ремонтная задача создаётся/переиспользуется вместо лавины.
+     - Тот же заслон применить к автогенерации `ContinuousOrchestrationService`/`ProjectFlowService` для расширения объёма работ, пока `main` красный.
+  3. **Разрешение мёржа ремонтного PR (`AutoMergeService`):**
+     - Если `ciStatus=failure`, но `breaker.isInheritedFailure(...)` **и** PR помечен как ремонтный (`title` начинается с `fix(main-ci)`/метка `main-repair`), мёржить, логируя `MAIN_REPAIR_MERGE` с перечнем унаследованных падений. Никаких других послаблений `ciStatus` не вводить.
+  4. **Попперовские тесты-заслоны (поведенческие имена, `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1: при `main` красном `createTargetedRecoveryTask` не создаёт задачу (ровно `0` вызовов `taskRepository.save`), а при зелёном — создаёт (поведение сохраняется).
+     - Тест 2: `AutoMergeService` **не** мёржит PR с собственным падением, даже если база красная; и мёржит ремонтный PR, чьи падения целиком унаследованы от базы.
+     - Тест 3: при недоступности GitHub API брейкер возвращает `isMainBroken()=false` (fail-open), генерация не блокируется.
+  5. **Пересборка и живая верификация:** `docker compose up -d --build backend`, `docker builder prune -f && docker image prune -f` (диск `< 70%`), `:8080/actuator/health = UP`; в логах — `MAIN_HEALTH_BREAKER state=broken source=failure` и **ноль** новых `Recovery: Test Coverage` задач за 10 минут.
+  6. **Восстановление штатного режима:** после деплоя включить `ops_auditor_enabled=true` (L1-аварийный тормоз снимается только вместе с брейкером) и убедиться, что аудитор работает, но не плодит дубли.
+  7. **Фиксация:** семантический коммит `fix(d008,d013): brake recovery flood and allow repair merge while main CI is red` + отчёт `<= 20` строк в `docs/reports/PROGRAMMER_STATE.md`.

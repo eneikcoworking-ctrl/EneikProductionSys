@@ -33,6 +33,9 @@ DEFAULT_LIMITS = {
     "agy_worker_fallback_daily_calls": int(os.environ.get("ENEIK_AGY_WORKER_FALLBACK_LIMIT", "10")),
     "relay_daily_ticks": int(os.environ.get("ENEIK_RELAY_DAILY_TICKS", "6")),
     "relay_cooldown_sec": int(os.environ.get("ENEIK_RELAY_COOLDOWN_SEC", "1800")),
+    # Emergency-кредиты: суточный лимит тиков релея не должен «молча» блокировать
+    # прорыв подтверждённого простоя >= 5ч (директива Оператора 2026-11-30).
+    "relay_emergency_credits_daily": int(os.environ.get("ENEIK_RELAY_EMERGENCY_CREDITS_DAILY", "8")),
     "deepseek_daily_usd": float(os.environ.get("ENEIK_DEEPSEEK_DAILY_USD", "1.50")),
     "deepseek_balance_floor_usd": float(os.environ.get("ENEIK_DEEPSEEK_BALANCE_FLOOR_USD", "0.20")),
     "deepseek_balance_cache_sec": 300,
@@ -84,6 +87,9 @@ def _empty_state(day: str) -> dict[str, Any]:
         "agy_worker_fallback_calls": 0,
         "relay_ticks": 0,
         "last_relay_tick_ts": 0.0,
+        "relay_emergency_credits": 0,
+        "relay_emergency_granted_today": 0,
+        "relay_emergency_grants": [],
         "deepseek_calls": 0,
         "deepseek_calls_by_model": {},
         "deepseek_usd_est": 0.0,
@@ -417,8 +423,11 @@ def check_relay_budget(now: float | None = None) -> tuple[str, int, str]:
     limits = st["limits"]
     ticks = int(st.get("relay_ticks", 0))
     max_ticks = int(limits["relay_daily_ticks"])
-    if ticks >= max_ticks:
+    credits = int(st.get("relay_emergency_credits", 0))
+    if ticks >= max_ticks + credits:
         return "daily_cap", 600, f"relay_daily_cap({ticks}/{max_ticks})"
+    if ticks >= max_ticks:
+        return "run", 0, f"emergency_credits(ticks={ticks}, base={max_ticks}, credits_left={credits})"
     last_ts = float(st.get("last_relay_tick_ts", 0.0))
     cd = int(limits["relay_cooldown_sec"])
     if last_ts > 0 and (now - last_ts) < cd:
@@ -427,10 +436,69 @@ def check_relay_budget(now: float | None = None) -> tuple[str, int, str]:
     return "run", 0, "ok"
 
 
+def grant_emergency_relay_credits(
+    count: int = 6,
+    reason: str = "",
+    episode_id: str | None = None,
+    granted_by: str = "l1-patrol",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Выдаёт emergency-кредиты тиков релея на подтверждённый простой >= 5ч.
+
+    Суточный лимит `relay_emergency_credits_daily` защищает от лавины: станок не может
+    «прожечь» аккаунты, но и не может молча ждать полуночи при подтверждённом простое.
+    Возвращает: {granted, credits_left, granted_today, limit, reason}.
+    """
+    now = now if now is not None else time.time()
+    result: dict[str, Any] = {}
+
+    def _op(st):
+        limits = st["limits"]
+        limit = int(limits.get("relay_emergency_credits_daily", 8))
+        granted_today = int(st.get("relay_emergency_granted_today", 0))
+        headroom = max(0, limit - granted_today)
+        grant = max(0, min(int(count), headroom))
+        if grant:
+            st["relay_emergency_credits"] = int(st.get("relay_emergency_credits", 0)) + grant
+            st["relay_emergency_granted_today"] = granted_today + grant
+            grants = st.setdefault("relay_emergency_grants", [])
+            grants.append(
+                {
+                    "ts": now,
+                    "utc": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "granted": grant,
+                    "episode_id": episode_id or "",
+                    "reason": reason[:300],
+                    "by": granted_by,
+                }
+            )
+            st["relay_emergency_grants"] = grants[-20:]
+        result.update(
+            {
+                "granted": grant,
+                "credits_left": int(st.get("relay_emergency_credits", 0)),
+                "granted_today": int(st.get("relay_emergency_granted_today", 0)),
+                "limit": limit,
+                "reason": reason,
+            }
+        )
+        return None, True
+
+    _with_lock(_op)
+    return result
+
+
 def record_relay_tick(source: str = "factory_relay", now: float | None = None) -> None:
     now = now if now is not None else time.time()
     def _op(st):
         st["relay_ticks"] = int(st.get("relay_ticks", 0)) + 1
+        max_ticks = int(st["limits"].get("relay_daily_ticks", 0))
+        if max_ticks and int(st["relay_ticks"]) > max_ticks:
+            left = int(st.get("relay_emergency_credits", 0))
+            if left > 0:
+                st["relay_emergency_credits"] = left - 1
+                srcs = st.setdefault("relay_emergency_ticks_by_source", {})
+                srcs[source] = int(srcs.get(source, 0)) + 1
         st["last_relay_tick_ts"] = now
         st["agy_calls"] = int(st.get("agy_calls", 0)) + 1
         by_s = st.setdefault("agy_calls_by_source", {})

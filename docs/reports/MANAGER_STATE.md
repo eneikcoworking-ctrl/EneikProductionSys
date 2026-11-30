@@ -1,11 +1,21 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — WO #36 (P1: Read-only расширение контекста для существующих файлов при `SCOPE_INSUFFICIENT` в `DeepSeekWorktreeExecutionEngine`)
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — WO #37 (P0: `MainHealthCircuitBreaker` — красный `main` останавливает генерацию дублей и разрешает мёрж ремонтного PR)
 
-- **Время обновления L1:** `2026-11-30 09:08 UTC` (приёмка WO #35 и выдача WO #36; `HEAD = 3e43f91a`).
-- **Ресурсы хоста и здоровье рантайма:** диск `/` = `70%` (`11G` avail; `docker builder/image prune -f` = `0B`, после пересборки вернуть `< 70%`), RAM = `970Mi` avail; `eneikproductionsys-backend-1` (`Up 7m`, `:8080/actuator/health` = `UP`), `dmitryefremov-backend` (`:18080/actuator/health` = `UP`), `judgment-proxy` / `ml` = `healthy`.
-- **Приёмка завершённого такта L2 (`1233f899`, WO #35 / Механизм №37, `§37`):**
-  - **ПРИНЯТО L1 (`AESTHETIC_PASS` `3e43f91a`):** отзыв `"pr_opened"`-сессии по `pullNumber` при `branchName == null` в `BranchGarbageCollectorService` внедрён (+10/-7 строк) и покрыт тестами (`29/29 green`, `DennettAutonomyFalsificationTest` `6/6 green`), `backend` пересобран и `UP`.
-  - **Живое подтверждение:** `0` реальных `ERROR`, `0` `[BRANCH-GC] No branch name available while retiring task`; `BranchGarbageCollectorService` штатно закрыл стагнировавшие PR (`#301`, `#303`, `#305`) и отменил их `"pr_opened"`-сессии.
-- **Живая телеметрия (обоснование WO #36):** ТОП-1 причина отказов воркеров за последние 7 мин — `14x` `SCOPE_INSUFFICIENT` и `7x` `FALSIFIED after reflection` (`COMPILATION ERROR: cannot find symbol`): `DeepSeekWorktreeExecutionEngine:234-276` не догружает read-only содержимое существующих в `repoFiles` файлов при `SCOPE_INSUFFICIENT`, а `areAllMissingFilesAbsent:682` не обрезает пояснения в скобках (`"EffectiveWeightCalculator.java (readable in tree...)"`), из-за чего существующие файлы ошибочно уходят в `NON_EXISTENT_FILES` greenfield без чтения кода. (`finish_reason=length` = `0x` — уже закрыто ранее.)
-- **Закрытые такты:** WO #17..#35 + #27-HOTFIX (Механизмы №19..37) приняты L1.
-- **Активный наряд L2 (строго 1 механизм, см. `docs/reports/PROGRAMMER_DIRECTIVES.md §38`):**
-  - [ ] **P1 WO #36 (Механизм №38, `D002`/`D008`/`D013`):** в `DeepSeekWorktreeExecutionEngine.java` (без ослабления `FileScopeEnforcer`, `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT`, `LOCKED_AUTONOMY` и без тегов `WO #36` в javadoc): нормализовать пути из `missingFiles` со снятием пояснений `" (...)"` (`extractRequestedRepoPath`) в `areAllMissingFilesAbsent` и при резолве `repoFiles`; добавить ограниченный 1-шаговый **read-only** context expansion retry (`readScopedFiles`, без расширения write-`declaredScope`, <= 12 файлов) для реально существующих в `repoFiles` запрошенных файлов. Покрыть поведенческими заслонами (`DeepSeekWorktreeExecutionEngineTest` + `DennettAutonomyFalsificationTest` `6/6 green`), пересобрать `backend` (`docker builder/image prune -f`, диск `< 70%`) и верифицировать в живом рантайме.
+- **Время обновления L1:** `2026-11-30 16:45 UTC` (`HEAD` станка = `d5b72be5`; продукт `eneik-factory-v2` `HEAD = 55e6043f`, `CI main = failure`).
+- **Ресурсы хоста:** диск `/` = `71.6%` (`10.6G` свободно), RAM avail `1148Mi`; `eneikproductionsys-backend-1` = `UP` (7ч), `judgment-proxy` / `ml` = `healthy`.
+- **Честный статус конвейера:** продукт стоит **7ч 49м** (`08:52 → 16:41 UTC`, `done = 58` без изменений). Причины (реестр `/var/lib/eneik_downtime_ledger.json`, эпизод `dt-1796028741`):
+  1. `main_ci_red` — `55e6043f`, `MeasurementStorageMigrationTest`: 8 файлов с одной версией `V20261129223435304`;
+  2. `flyway_version_collision` — дубли `V…35304x8`, `V…31345x3`, `V…25330x2`;
+  3. `recovery_flood` — петля `Recovery: Test Coverage` (`PR #341 → #1018`, `~680` пустых PR, `queued` до `376`);
+  4. `relay_daily_cap` — `48/48` тиков с `09:12 UTC`: патруль трижды (12:05/14:05/16:05) увидел тупик, но был заблокирован `BUDGET_GUARD`;
+  5. `wo_stalled_in_stage` — WO #36 (`d5b72be5`, задеплоен, `25/25 green`) висит в стадии `aesthetic` с `09:27 UTC`.
+- **Новый надфабричный механизм (внедрён L1, `scripts/idle_downtime_audit.py`, директива Оператора «анализируй каждый простой дольше 5 часов»):**
+  - детекция эпизодов простоя по объективным маркерам (рост `done` / свежий коммит `main`), порог `5ч`;
+  - классификация причин (`relay_daily_cap`, `main_ci_red`, `flyway_version_collision`, `recovery_flood`, `wo_stalled_in_stage`, `agy_accounts_exhausted`, `runtime_unhealthy`);
+  - реестр эпизодов: `/var/lib/eneik_downtime_ledger.json` + отчёт `docs/reports/DOWNTIME_AUDIT.md`;
+  - интеграция в патруль: эпизод `>= 5ч` принудительно эскалирует L1 и выдаёт **emergency-кредиты релею** (`relay_emergency_credits`, лимит `8/сутки`), пробивая `relay_daily_cap` — станок больше не может «молча ждать полуночи»;
+  - тесты: `scripts/test_idle_downtime_audit.py` — `10/10 green`.
+- **Аварийный тормоз L1 (временно, до деплоя WO #37):** `ops_auditor_enabled=false` (`PUT /api/settings`) — флуд остановлен (`0` новых `Recovery:`-задач за 60 c); из очереди выведено `357` дублей `Recovery: Test Coverage` (`PATCH /internal/tasks/{id}` → `failed`), `queued: 376 → 24`.
+- **Активный наряд L2 (строго 1 механизм, `docs/reports/PROGRAMMER_DIRECTIVES.md §39`):**
+  - [ ] **P0 WO #37 (Механизм №39, `D008`/`D013`/`D002`):** сервис `MainHealthCircuitBreaker` — `isMainBroken()` с кэшем ≤ 120 c и fail-open, `isInheritedFailure(prChecks)`; стоп-кран `OpsAuditorService.createTargetedRecoveryTask` при красном `main` (вместо лавины — одна идемпотентная задача `Recovery: main CI green`); разрешение мёржа ремонтного PR в `AutoMergeService` при **полностью унаследованных** падениях; поведенческие заслоны; пересборка `backend`; возврат `ops_auditor_enabled=true` только вместе с брейкером.
+- **Порядок исполнения:** 1) `aesthetic`-приёмка WO #36 (`d5b72be5`); 2) WO #37; 3) починка `main` (снятие дублей Flyway) уже штатным путём через разрешённый мёрж ремонтного PR.
+- **Открытые риски:** `90` открытых PR (из них `79` — дубли `Recovery:`, закрываются `BranchGarbageCollectorService`); `claimed: 15` задач могут выдать PR против красного `main`; `agy`-аккаунты `primary/secondary` в статусе `exhausted`.

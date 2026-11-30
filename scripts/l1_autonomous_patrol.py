@@ -34,6 +34,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import autonomous_factory_relay as relay
 import eneik_budget_guard as budget_guard
 import eneik_model_escalation as model_escalation
+import idle_downtime_audit as downtime_audit
 
 REPO_DIR = Path(os.environ.get("ENEIK_REPO_DIR", "/opt/EneikProductionSys"))
 MANAGER_STATE_FILE = REPO_DIR / "docs" / "reports" / "MANAGER_STATE.md"
@@ -541,6 +542,53 @@ def run_patrol(dry_run: bool = False) -> dict[str, Any]:
             "blockers": {k: v["count"] for k, v in (snapshot.get("blockers") or {}).items()},
             "dry_run": dry_run,
         }
+
+        # --- Систематический аудит простоев > 5ч (директива Оператора 2026-11-30) -------------
+        # Каждый эпизод без объективного прогресса продукта >= 5ч обязан быть объяснён
+        # (реестр /var/lib/eneik_downtime_ledger.json + docs/reports/DOWNTIME_AUDIT.md) и
+        # пробить суточный лимит тиков релея через emergency-кредиты, чтобы станок не
+        # «молча ждал полуночи» (инцидент 08:52 → 16:32 UTC 2026-11-30).
+        downtime_res: dict[str, Any] = {}
+        try:
+            downtime_res = downtime_audit.run_audit(
+                now_ts=now_ts,
+                use_network=not dry_run,
+                persist=not dry_run,
+                services=snapshot.get("services") or {},
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"DOWNTIME_AUDIT failed: {type(exc).__name__}: {str(exc)[:200]}")
+        active_dt = (downtime_res or {}).get("active_episode")
+        if active_dt:
+            dt_dur = int(active_dt.get("duration_sec") or 0)
+            dt_codes = list(active_dt.get("cause_codes") or [])
+            log(
+                f"DOWNTIME_EPISODE id={active_dt.get('id')} duration={dt_dur}s "
+                f"({dt_dur // 3600}ч{dt_dur % 3600 // 60:02d}м) causes={','.join(dt_codes)}"
+            )
+            result["downtime_episode"] = {
+                "id": active_dt.get("id"),
+                "started_utc": active_dt.get("started_utc"),
+                "duration_sec": dt_dur,
+                "causes": dt_codes,
+            }
+            if (downtime_res or {}).get("requires_escalation"):
+                if action in ("healthy_noop", "skip_wo_active"):
+                    action = "wake_l1_deadlock"
+                reasons = list(reasons) + [f"downtime_episode_{dt_dur}s"]
+                result["action"] = action
+                result["reasons"] = reasons
+                if not dry_run:
+                    grant = budget_guard.grant_emergency_relay_credits(
+                        6,
+                        reason=f"confirmed_idle_stall {dt_dur}s causes={','.join(dt_codes)}",
+                        episode_id=str(active_dt.get("id")),
+                    )
+                    log(
+                        f"EMERGENCY_CREDITS granted={grant.get('granted')} "
+                        f"credits_left={grant.get('credits_left')} "
+                        f"today={grant.get('granted_today')}/{grant.get('limit')}"
+                    )
 
         log(
             f"Решение={action} | tier={escalation_state.get('tier')} | "
