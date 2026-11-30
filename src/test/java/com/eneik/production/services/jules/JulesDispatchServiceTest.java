@@ -3950,7 +3950,50 @@ class JulesDispatchServiceTest {
 
         assertEquals(TaskStatus.queued, task.getStatus());
         assertEquals(1, task.getRetryCount());
+        assertEquals("failed", session.getStatus());
+        verify(julesSessionRepository).save(session);
         verify(taskRepository, never()).save(any(TaskEntity.class));
+    }
+
+    @Test
+    void requeueOrBlockUnverifiedTaskMarksOnlyPrOpenedSessionsFailed() {
+        UUID taskId = UUID.randomUUID();
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setStatus(TaskStatus.pending_review);
+        task.setQualityGatePassed(false);
+        task.setRetryCount(0);
+
+        JulesSessionEntity openPrSession = new JulesSessionEntity();
+        openPrSession.setId(UUID.randomUUID());
+        openPrSession.setTaskId(taskId);
+        openPrSession.setStatus("pr_opened");
+
+        JulesSessionEntity completedSession = new JulesSessionEntity();
+        completedSession.setId(UUID.randomUUID());
+        completedSession.setTaskId(taskId);
+        completedSession.setStatus("completed");
+
+        JulesSessionEntity alreadyFailedSession = new JulesSessionEntity();
+        alreadyFailedSession.setId(UUID.randomUUID());
+        alreadyFailedSession.setTaskId(taskId);
+        alreadyFailedSession.setStatus("failed");
+
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(julesSessionRepository.findByTaskId(taskId))
+                .thenReturn(List.of(openPrSession, completedSession, alreadyFailedSession));
+
+        julesDispatchService.requeueOrBlockUnverifiedTask(taskId);
+
+        assertEquals(TaskStatus.queued, task.getStatus());
+        assertEquals(1, task.getRetryCount());
+        assertEquals("failed", openPrSession.getStatus());
+        assertEquals("completed", completedSession.getStatus());
+        assertEquals("failed", alreadyFailedSession.getStatus());
+        verify(julesSessionRepository).save(openPrSession);
+        verify(julesSessionRepository, never()).save(completedSession);
+        verify(julesSessionRepository, never()).save(alreadyFailedSession);
     }
 
     @Test
@@ -3980,6 +4023,11 @@ class JulesDispatchServiceTest {
         when(taskRepository.findById(retryableTask.getId())).thenReturn(Optional.of(retryableTask));
         when(taskRepository.findById(exhaustedTask.getId())).thenReturn(Optional.of(exhaustedTask));
         when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        JulesSessionEntity exhaustedPrSession = new JulesSessionEntity();
+        exhaustedPrSession.setId(UUID.randomUUID());
+        exhaustedPrSession.setTaskId(exhaustedTask.getId());
+        exhaustedPrSession.setStatus("pr_opened");
+        when(julesSessionRepository.findByTaskId(exhaustedTask.getId())).thenReturn(List.of(exhaustedPrSession));
 
         julesDispatchService.dispatchSovereignPrReviewBatch(List.of(
                 new JulesDispatchService.PendingFallbackReview(retryableTask, "https://github.com/org/repo/pull/101"),
@@ -3990,6 +4038,8 @@ class JulesDispatchServiceTest {
         assertEquals(2, retryableTask.getRetryCount());
         assertEquals(TaskStatus.blocked, exhaustedTask.getStatus());
         assertEquals(3, exhaustedTask.getRetryCount());
+        assertEquals("failed", exhaustedPrSession.getStatus());
+        verify(julesSessionRepository).save(exhaustedPrSession);
         verify(gitHubPullRequestService, never()).fetchDiffText(any(), anyInt());
         verifyNoInteractions(judgmentClient);
     }

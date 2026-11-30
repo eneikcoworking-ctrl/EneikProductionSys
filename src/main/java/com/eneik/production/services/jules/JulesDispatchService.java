@@ -2446,7 +2446,7 @@ public class JulesDispatchService {
                 completePhilosophicalAudit(session, task);
                 return;
             }
-            if (task.getStatus() == com.eneik.production.models.persistence.TaskStatus.claimed) {
+            if (task.getStatus() == TaskStatus.claimed) {
                 log.info("Jules session {} transitioned to pr_opened. Completing implementer phase for task {}.", session.getId(), taskId);
                 systemProgressTracker.recordProgress();
                 if (claimService.hasActiveClaim(task.getId())) {
@@ -2457,7 +2457,11 @@ public class JulesDispatchService {
 
                 task = taskRepository.findById(task.getId()).orElse(task);
                 if (!task.isQualityGatePassed()) {
-                    if (task.getStatus() == com.eneik.production.models.persistence.TaskStatus.claimed) {
+                    if (!"failed".equals(session.getStatus())) {
+                        session.setStatus("failed");
+                        julesSessionRepository.save(session);
+                    }
+                    if (task.getStatus() == TaskStatus.claimed) {
                         JulesDispatchService targetProxy = self != null ? self : this;
                         targetProxy.requeueOrBlockUnverifiedTask(task.getId());
                     } else {
@@ -2486,13 +2490,13 @@ public class JulesDispatchService {
                         dispatchReviewerFallbackBatch(fallback);
                     }
                 } else if (!task.isTerminal()) {
-                    task.setStatus(com.eneik.production.models.persistence.TaskStatus.pending_review);
+                    task.setStatus(TaskStatus.pending_review);
                     taskRepository.save(task);
                     log.info("Task {} implementer PR opened; deferred to batched review (next tick).", task.getId());
                 } else {
                     log.warn("Task {} implementer PR opened but task is already terminal ({}); skipping pending_review", task.getId(), task.getStatus());
                 }
-            } else if (task.getStatus() == com.eneik.production.models.persistence.TaskStatus.review) {
+            } else if (task.getStatus() == TaskStatus.review) {
                 log.info("Jules reviewer session {} transitioned to pr_opened. Completing reviewer phase for task {}.", session.getId(), taskId);
                 if (claimService.hasActiveClaim(task.getId())) {
                     claimService.complete(task.getId());
@@ -4459,6 +4463,15 @@ public class JulesDispatchService {
                 ? "Blocked: quality gate not passed after " + nextRetry + " attempts."
                 : "Requeued: quality gate not passed (retry " + nextRetry + "/" + MAX_UNVERIFIED_QUALITY_GATE_RETRIES + ").");
         taskRepository.save(fresh);
+        List<JulesSessionEntity> sessions = julesSessionRepository.findByTaskId(taskId);
+        if (sessions != null) {
+            for (JulesSessionEntity session : sessions) {
+                if ("pr_opened".equals(session.getStatus())) {
+                    session.setStatus("failed");
+                    julesSessionRepository.save(session);
+                }
+            }
+        }
         log.warn("Evicted unverified task {} from review workflow -> {} (retryCount={}).",
                 taskId, nextStatus, nextRetry);
     }
