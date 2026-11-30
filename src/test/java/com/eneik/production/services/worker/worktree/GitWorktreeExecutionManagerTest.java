@@ -6,9 +6,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -201,6 +204,116 @@ class GitWorktreeExecutionManagerTest {
         } finally {
             manager.removeWorktree(healedMirror, worktreePath);
         }
+    }
+
+    @Test
+    @DisplayName("commit respects .gitignore and excludes target/ artifacts")
+    void commitRespectsGitignoreAndExcludesTargetArtifacts(@TempDir Path tempDir) throws Exception {
+        Path repoDir = initLocalRepo(tempDir.resolve("repo-gitignore"), "target/\n");
+        writeFile(repoDir.resolve("target/classes/App.class"), "binary-class-bytes");
+        writeFile(repoDir.resolve("src/main/java/App.java"), "public class App {}\n");
+
+        GitWorktreeExecutionManager manager = new GitWorktreeExecutionManager();
+        manager.commit(repoDir, "feat: add App");
+
+        List<String> committed = committedFilesInHead(repoDir);
+        assertEquals(List.of("src/main/java/App.java"), committed,
+                "Only source files should be committed; target/ must never enter HEAD");
+    }
+
+    @Test
+    @DisplayName("commit excludes generated build artifacts in greenfield repo without .gitignore")
+    void commitExcludesBuildArtifactsInGreenfieldRepoWithoutGitignore(@TempDir Path tempDir) throws Exception {
+        Path repoDir = initLocalRepo(tempDir.resolve("repo-greenfield"), null);
+        writeFile(repoDir.resolve("target/classes/application.properties"), "server.port=8080\n");
+        writeFile(repoDir.resolve("target/test-classes/FooTest.class"), "compiled-test-class");
+        writeFile(repoDir.resolve("sub/target/generated/Gen.java"), "class Gen {}\n");
+        writeFile(repoDir.resolve("node_modules/pkg/index.js"), "module.exports = {};\n");
+        writeFile(repoDir.resolve("__pycache__/a.pyc"), "pyc-bytes");
+        writeFile(repoDir.resolve("Stray.class"), "stray-class-bytes");
+        writeFile(repoDir.resolve("src/main/java/App.java"), "public class App {}\n");
+
+        GitWorktreeExecutionManager manager = new GitWorktreeExecutionManager();
+        manager.commit(repoDir, "feat: add App in greenfield repo");
+
+        List<String> committed = committedFilesInHead(repoDir);
+        assertEquals(List.of("src/main/java/App.java"), committed,
+                "Greenfield commit without .gitignore must exclude target/, node_modules/, __pycache__/, and *.class");
+    }
+
+    @Test
+    @DisplayName("commit throws cleanly when only build artifacts changed")
+    void commitThrowsCleanlyWhenOnlyBuildArtifactsChanged(@TempDir Path tempDir) throws Exception {
+        Path repoDir = initLocalRepo(tempDir.resolve("repo-only-target"), null);
+        String headBefore = runGitCapture(repoDir, "git", "rev-parse", "HEAD").trim();
+
+        writeFile(repoDir.resolve("target/classes/App.class"), "compiled-class");
+        writeFile(repoDir.resolve("target/maven-status/compile.lst"), "App.java\n");
+
+        GitWorktreeExecutionManager manager = new GitWorktreeExecutionManager();
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> manager.commit(repoDir, "feat: should not commit build artifacts"));
+        assertTrue(ex.getMessage().contains("No source changes to commit after excluding build artifacts"),
+                "Unexpected exception message: " + ex.getMessage());
+
+        String headAfter = runGitCapture(repoDir, "git", "rev-parse", "HEAD").trim();
+        assertEquals(headBefore, headAfter, "HEAD must not advance when only build artifacts exist");
+    }
+
+    @Test
+    @DisplayName("commit preserves .eneik/records/ carrier files while excluding target/ artifacts")
+    void commitPreservesEneikRecordsWhileExcludingBuildArtifacts(@TempDir Path tempDir) throws Exception {
+        Path repoDir = initLocalRepo(tempDir.resolve("repo-carrier"), ".eneik/\ntarget/\n");
+        writeFile(repoDir.resolve(".eneik/records/task-plan-123.json"), "{\"tasks\":[]}\n");
+        writeFile(repoDir.resolve("target/classes/App.class"), "compiled-class");
+
+        GitWorktreeExecutionManager manager = new GitWorktreeExecutionManager();
+        manager.commit(repoDir, "chore: record task plan");
+
+        List<String> committed = committedFilesInHead(repoDir);
+        assertEquals(List.of(".eneik/records/task-plan-123.json"), committed,
+                ".eneik/records/ must be preserved while target/ remains excluded");
+    }
+
+    private Path initLocalRepo(Path repoDir, String gitignoreContent) throws Exception {
+        Files.createDirectories(repoDir);
+        runGit(repoDir, "git", "init", "-b", "main");
+        runGit(repoDir, "git", "config", "user.name", "Test");
+        runGit(repoDir, "git", "config", "user.email", "test@example.com");
+        writeFile(repoDir.resolve("README.md"), "# Repo\n");
+        if (gitignoreContent != null) {
+            writeFile(repoDir.resolve(".gitignore"), gitignoreContent);
+        }
+        runGit(repoDir, "git", "add", ".");
+        runGit(repoDir, "git", "commit", "-m", "initial commit");
+        return repoDir;
+    }
+
+    private void writeFile(Path path, String content) throws Exception {
+        Files.createDirectories(path.getParent());
+        Files.writeString(path, content, StandardCharsets.UTF_8);
+    }
+
+    private List<String> committedFilesInHead(Path repoDir) throws Exception {
+        String out = runGitCapture(repoDir, "git", "show", "--pretty=", "--name-only", "HEAD");
+        return out.lines()
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .toList();
+    }
+
+    private String runGitCapture(Path dir, String... cmd) throws Exception {
+        Process p = new ProcessBuilder(cmd).directory(dir.toFile()).redirectErrorStream(true).start();
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append("\n");
+            }
+        }
+        int exit = p.waitFor();
+        assertEquals(0, exit, "Command failed: " + String.join(" ", cmd) + "\n" + sb);
+        return sb.toString();
     }
 
     private Path createSeededBareRemote(Path tempDir, String remoteName) throws Exception {

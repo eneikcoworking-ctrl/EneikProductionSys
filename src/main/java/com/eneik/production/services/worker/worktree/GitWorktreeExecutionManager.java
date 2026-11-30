@@ -31,6 +31,25 @@ public class GitWorktreeExecutionManager {
 
     private static final Logger log = LoggerFactory.getLogger(GitWorktreeExecutionManager.class);
     private static final String SAFE_ORIGIN_FETCH_REFSPEC = "+refs/heads/*:refs/remotes/origin/*";
+    private static final Set<String> EXCLUDED_BUILD_DIRS = Set.of(
+            "target",
+            "build",
+            ".gradle",
+            "node_modules",
+            ".next",
+            "dist",
+            "out",
+            "coverage",
+            "playwright-report",
+            "test-results",
+            "__pycache__",
+            ".pytest_cache",
+            ".m2-cache"
+    );
+    private static final List<String> EXCLUDED_BUILD_SUFFIXES = List.of(
+            ".class",
+            ".pyc"
+    );
 
     private final ConcurrentHashMap<Path, ReentrantLock> mirrorLocks = new ConcurrentHashMap<>();
 
@@ -490,7 +509,23 @@ public class GitWorktreeExecutionManager {
     }
 
     public void commit(Path worktreePath, String commitMessage) {
-        runCommand(worktreePath, 30, "git", "add", "-f", ".");
+        int addExit = runCommand(worktreePath, 30, "git", "add", "-A");
+        if (addExit != 0) {
+            throw new RuntimeException("git add -A failed with exit code " + addExit + " in " + worktreePath);
+        }
+
+        // Preserve orchestrator carrier records under .eneik/records/ even when .gitignore excludes .eneik/
+        if (Files.isDirectory(worktreePath.resolve(".eneik/records"))) {
+            runCommand(worktreePath, 15, "git", "add", "-f", "--", ".eneik/records");
+        }
+
+        unstageExcludedBuildArtifacts(worktreePath);
+
+        int stagedDiffExit = runCommand(worktreePath, 15, "git", "diff", "--cached", "--quiet");
+        if (stagedDiffExit == 0) {
+            throw new IllegalStateException("No source changes to commit after excluding build artifacts in " + worktreePath);
+        }
+
         int exit = runCommand(worktreePath, 30,
                 "git", "-c", "user.name=Eneik Sovereign Worker",
                 "-c", "user.email=eneikdru@gmail.com",
@@ -498,6 +533,98 @@ public class GitWorktreeExecutionManager {
         if (exit != 0) {
             throw new RuntimeException("git commit failed with exit code " + exit + " in " + worktreePath);
         }
+    }
+
+    static boolean isExcludedBuildArtifactPath(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return false;
+        }
+        String normalized = rawPath.trim().replace('\\', '/');
+        while (normalized.startsWith("./")) {
+            normalized = normalized.substring(2);
+        }
+        if (normalized.startsWith(".eneik/records/")) {
+            return false;
+        }
+        String[] segments = normalized.split("/");
+        for (int i = 0; i < segments.length; i++) {
+            String seg = segments[i];
+            if (EXCLUDED_BUILD_DIRS.contains(seg)) {
+                return true;
+            }
+        }
+        for (String suffix : EXCLUDED_BUILD_SUFFIXES) {
+            if (normalized.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void unstageExcludedBuildArtifacts(Path worktreePath) {
+        List<String> excluded = listStagedFiles(worktreePath).stream()
+                .filter(GitWorktreeExecutionManager::isExcludedBuildArtifactPath)
+                .toList();
+        if (excluded.isEmpty()) {
+            return;
+        }
+        boolean hasHead = hasBranchOrRef(worktreePath, "HEAD");
+        int batchSize = 200;
+        for (int i = 0; i < excluded.size(); i += batchSize) {
+            List<String> batch = excluded.subList(i, Math.min(i + batchSize, excluded.size()));
+            List<String> cmd = new ArrayList<>();
+            cmd.add("git");
+            if (hasHead) {
+                cmd.add("reset");
+                cmd.add("-q");
+                cmd.add("HEAD");
+                cmd.add("--");
+            } else {
+                cmd.add("rm");
+                cmd.add("--cached");
+                cmd.add("-q");
+                cmd.add("--");
+            }
+            cmd.addAll(batch);
+            int resetExit = runCommand(worktreePath, 30, cmd.toArray(String[]::new));
+            if (resetExit != 0) {
+                throw new RuntimeException("Failed to unstage excluded build artifacts (exit " + resetExit + ") in " + worktreePath);
+            }
+        }
+        log.info("Excluded {} generated build artifact(s) from commit index in {}", excluded.size(), worktreePath);
+    }
+
+    private List<String> listStagedFiles(Path worktreePath) {
+        List<String> staged = new ArrayList<>();
+        Process process = null;
+        try {
+            process = new ProcessBuilder("git", "diff", "--cached", "--name-only", "-z")
+                    .directory(worktreePath.toFile())
+                    .redirectErrorStream(false)
+                    .start();
+            byte[] raw = process.getInputStream().readAllBytes();
+            boolean finished = process.waitFor(15, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+                throw new RuntimeException("git diff --cached --name-only timed out in " + worktreePath);
+            }
+            if (process.exitValue() == 0 && raw.length > 0) {
+                String decoded = new String(raw, StandardCharsets.UTF_8);
+                for (String entry : decoded.split("\0")) {
+                    if (!entry.isEmpty()) {
+                        staged.add(entry);
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to inspect staged files in " + worktreePath + ": " + e.getMessage(), e);
+        } finally {
+            reapProcessQuietly(process);
+        }
+        return staged;
     }
 
     /**
