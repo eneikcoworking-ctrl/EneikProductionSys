@@ -30,6 +30,8 @@ public class TocAnomalyDetector {
     private final Map<String, String> resourceHolders = new ConcurrentHashMap<>();
     // Audit log of recent anomaly reports
     private final List<AnomalyReport> anomalyLog = new CopyOnWriteArrayList<>();
+    // Deduplicates repeated stall reports per active "tokenId:nodeName" until escalation or token exit
+    private final Set<String> reportedActiveStalls = ConcurrentHashMap.newKeySet();
 
     private volatile double sensitivityMultiplier = 3.0;
     private volatile double defaultTimeoutFloorMs = 5000.0;
@@ -85,6 +87,7 @@ public class TocAnomalyDetector {
      */
     public List<AnomalyReport> scanForStalls() {
         List<AnomalyReport> detected = new ArrayList<>();
+        Set<String> activeTokenNodeKeys = new HashSet<>();
 
         for (TocNode node : graph.getAllNodes()) {
             node.setStallBottleneck(false);
@@ -99,6 +102,9 @@ public class TocAnomalyDetector {
             if (activeNodeName == null) {
                 continue;
             }
+
+            String stallKey = token.getTokenId() + ":" + activeNodeName;
+            activeTokenNodeKeys.add(stallKey);
 
             TocNode node = graph.getNode(activeNodeName);
             if (node == null) {
@@ -132,35 +138,46 @@ public class TocAnomalyDetector {
             if (dwellMs > dynamicLimitMs) {
                 node.setStallBottleneck(true);
 
-                String reportId = UUID.randomUUID().toString();
-                String details = String.format(
-                        "Token '%s' stalled in node '%s' for %d ms. Dynamic Limit: %.2f ms (mu: %.2f ms, stdDev: %.2f ms).",
-                        token.getTokenId(), activeNodeName, dwellMs, dynamicLimitMs, node.getMeanDurationMs(), node.getStdDevMs()
-                );
-                String action = String.format("Flagged node '%s' as STALL_BOTTLENECK.", activeNodeName);
-
-                if (dwellMs > 2.5 * dynamicLimitMs) {
+                boolean escalated = dwellMs > 2.5 * dynamicLimitMs;
+                if (escalated) {
                     token.setStatus(TocToken.TokenStatus.STALLED);
-                    action += String.format(" Marked token '%s' status as STALLED.", token.getTokenId());
+                    activeTokenNodeKeys.remove(stallKey);
                 }
 
-                log.warn("[TOC-SENTINEL][STALL_DETECTED] {}", details);
-                log.warn("[TOC-SENTINEL][STALL_ACTION] {}", action);
+                boolean shouldReport = escalated || reportedActiveStalls.add(stallKey);
 
-                AnomalyReport report = new AnomalyReport(
-                        reportId,
-                        AnomalyReport.AnomalyType.STALL_DETECTED,
-                        token.getTokenId(),
-                        activeNodeName,
-                        null,
-                        details,
-                        action,
-                        Instant.now()
-                );
-                recordAnomaly(report);
-                detected.add(report);
+                if (shouldReport) {
+                    String reportId = UUID.randomUUID().toString();
+                    String details = String.format(
+                            "Token '%s' stalled in node '%s' for %d ms. Dynamic Limit: %.2f ms (mu: %.2f ms, stdDev: %.2f ms).",
+                            token.getTokenId(), activeNodeName, dwellMs, dynamicLimitMs, node.getMeanDurationMs(), node.getStdDevMs()
+                    );
+                    String action = String.format("Flagged node '%s' as STALL_BOTTLENECK.", activeNodeName);
+
+                    if (escalated) {
+                        action += String.format(" Marked token '%s' status as STALLED.", token.getTokenId());
+                    }
+
+                    log.warn("[TOC-SENTINEL][STALL_DETECTED] {}", details);
+                    log.warn("[TOC-SENTINEL][STALL_ACTION] {}", action);
+
+                    AnomalyReport report = new AnomalyReport(
+                            reportId,
+                            AnomalyReport.AnomalyType.STALL_DETECTED,
+                            token.getTokenId(),
+                            activeNodeName,
+                            null,
+                            details,
+                            action,
+                            Instant.now()
+                    );
+                    recordAnomaly(report);
+                    detected.add(report);
+                }
             }
         }
+
+        reportedActiveStalls.retainAll(activeTokenNodeKeys);
 
         return detected;
     }

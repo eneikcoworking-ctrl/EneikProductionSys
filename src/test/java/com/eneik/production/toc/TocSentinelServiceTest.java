@@ -470,4 +470,78 @@ public class TocSentinelServiceTest {
         assertThat(sentinelService.shouldAdmit("DISPATCH", 85)).isTrue();
         assertThat(sentinelService.shouldAdmit("AUTOMERGE", 90)).isTrue();
     }
+
+    @Test
+    void repeatedStallScansForSameActiveTokenReportOnceWhileKeepingBottleneckFlag() throws InterruptedException {
+        anomalyDetector.setDefaultTimeoutFloorMs(100.0);
+        anomalyDetector.setSensitivityMultiplier(0.0);
+        graph.getOrCreateNode("AUTOMERGE_PROCESSING").recordExecution(100_000_000L, true);
+
+        TocToken token = sentinelService.startExecution("AUTOMERGE_FLOW", 10);
+        sentinelService.enterStep(token, "AUTOMERGE_PROCESSING");
+        Thread.sleep(130);
+
+        List<AnomalyReport> firstScan = anomalyDetector.scanForStalls();
+        assertThat(firstScan).hasSize(1);
+        assertThat(firstScan.get(0).type()).isEqualTo(AnomalyReport.AnomalyType.STALL_DETECTED);
+        assertThat(firstScan.get(0).tokenId()).isEqualTo(token.getTokenId());
+        assertThat(graph.getNode("AUTOMERGE_PROCESSING").isStallBottleneck()).isTrue();
+        assertThat(token.getStatus()).isEqualTo(TocToken.TokenStatus.ACTIVE);
+
+        List<AnomalyReport> secondScan = anomalyDetector.scanForStalls();
+        assertThat(secondScan).isEmpty();
+        assertThat(graph.getNode("AUTOMERGE_PROCESSING").isStallBottleneck()).isTrue();
+        assertThat(token.getStatus()).isEqualTo(TocToken.TokenStatus.ACTIVE);
+    }
+
+    @Test
+    void stalledTokenEscalationReportsOnceAndStopsOnSubsequentScans() throws InterruptedException {
+        anomalyDetector.setDefaultTimeoutFloorMs(60.0);
+        anomalyDetector.setSensitivityMultiplier(0.0);
+        graph.getOrCreateNode("AUTOMERGE_PROCESSING").recordExecution(60_000_000L, true);
+
+        TocToken token = sentinelService.startExecution("AUTOMERGE_ESCALATION", 10);
+        sentinelService.enterStep(token, "AUTOMERGE_PROCESSING");
+        Thread.sleep(80);
+
+        List<AnomalyReport> initialScan = anomalyDetector.scanForStalls();
+        assertThat(initialScan).hasSize(1);
+        assertThat(initialScan.get(0).actionTaken()).doesNotContain("STALLED");
+        assertThat(token.getStatus()).isEqualTo(TocToken.TokenStatus.ACTIVE);
+
+        assertThat(anomalyDetector.scanForStalls()).isEmpty();
+        assertThat(graph.getNode("AUTOMERGE_PROCESSING").isStallBottleneck()).isTrue();
+
+        Thread.sleep(100);
+
+        List<AnomalyReport> escalationScan = anomalyDetector.scanForStalls();
+        assertThat(escalationScan).hasSize(1);
+        assertThat(escalationScan.get(0).actionTaken()).contains("STALLED");
+        assertThat(token.getStatus()).isEqualTo(TocToken.TokenStatus.STALLED);
+        assertThat(graph.getNode("AUTOMERGE_PROCESSING").isStallBottleneck()).isTrue();
+
+        assertThat(anomalyDetector.scanForStalls()).isEmpty();
+    }
+
+    @Test
+    void stallDeduplicationClearsEntryAfterTokenExitsNode() throws InterruptedException {
+        anomalyDetector.setDefaultTimeoutFloorMs(60.0);
+        anomalyDetector.setSensitivityMultiplier(0.0);
+        graph.getOrCreateNode("STEP_REENTER").recordExecution(60_000_000L, true);
+
+        TocToken token = sentinelService.startExecution("REENTER_FLOW", 10);
+        sentinelService.enterStep(token, "STEP_REENTER");
+        Thread.sleep(80);
+
+        assertThat(anomalyDetector.scanForStalls()).hasSize(1);
+        assertThat(anomalyDetector.scanForStalls()).isEmpty();
+
+        sentinelService.exitStep(token, "STEP_REENTER", true);
+        assertThat(anomalyDetector.scanForStalls()).isEmpty();
+
+        sentinelService.enterStep(token, "STEP_REENTER");
+        Thread.sleep(80);
+
+        assertThat(anomalyDetector.scanForStalls()).hasSize(1);
+    }
 }
