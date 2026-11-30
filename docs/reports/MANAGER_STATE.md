@@ -1,4 +1,20 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — WO #37 (P0: `MainHealthCircuitBreaker` — красный `main` останавливает генерацию дублей и разрешает мёрж ремонтного PR)
+# STATUS: ⛔ PROJECT FROZEN BY OPERATOR (2026-11-30 21:05 UTC) — ниже сохранён исторический статус на момент заморозки
+
+**Директива Оператора:** «Останови пока фабрику. Проект заморозить» (`2026-11-30 ~20:57 UTC`).
+
+Исполнено (проверено живыми данными, не декларацией):
+1. `eneik-autonomous-factory.service` — **stopped + disabled** (релей L1↔L2 больше не тикает).
+2. `eneik-l1-patrol.timer` — **stopped + disabled** (2-часовой надфабричный патруль выключен).
+3. `eneik-factory-watchdog.timer` — **stopped + disabled** (авто-восстановление фабричного backend выключено).
+4. Продукт `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) — **`status=frozen` (FROZEN)** через канонический `POST /api/projects/{id}/pause`; оркестратор `ContinuousOrchestrationService` тикает только по `active`+`stalled`, поэтому проект выпал из конвейера. Открытые WIP-PR закрыты движком с причиной `Project paused by operator` (**open PR: 34 → 0**), ветки на GitHub сохранены (100 веток, `main = 3584affc` не тронут).
+5. **Латч заморозки:** `/etc/eneik/FACTORY_FROZEN` + systemd drop-in `ExecStartPre` у релея и патруля — случайный `systemctl start` падает с `FACTORY FROZEN by operator`, а не запускает станок.
+6. `sovereign-ops.service` (пульт/чат Оператора) **не тронут** — управление и диалог доступны. Интерактивная ttyd-сессия `agy` (порт 8766) оставлена живой.
+
+Порядок разморозки описан в [FREEZE_2026-11-30.md](file:///opt/EneikProductionSys/docs/reports/FREEZE_2026-11-30.md). Никакие наряды L2 не выдавать, пока Оператор не снимет заморозку.
+
+---
+
+# ИСТОРИЧЕСКИЙ СТАТУС (до заморозки): ACTIVE_AUTONOMOUS_WORK_ORDER — WO #37 (P0: `MainHealthCircuitBreaker` — красный `main` останавливает генерацию дублей и разрешает мёрж ремонтного PR)
 
 - **Время обновления L1 (патруль):** `2026-11-30 21:00 UTC` (продукт `eneik-factory-v2` `HEAD = 3584affc` от `18:25 UTC`, `CI main = failure` → `MeasurementStorageMigrationTest` 4/4 красных, дубли Flyway-версий в `main`).
 - **21:00 UTC — исполнено:** 1-строчный фикс `scripts/eneik_budget_guard.py` (`ticks >= max_ticks and credits <= 0`) применён, `test_model_policy_and_budget.py` = `8/8 green`, `eneik-autonomous-factory.service` перезапущен. Релей перестал видеть ложный `daily_cap`, но **сразу упёрся в глобальную биллинговую квоту AGY**.

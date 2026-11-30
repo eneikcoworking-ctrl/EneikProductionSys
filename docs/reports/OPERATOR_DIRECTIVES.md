@@ -213,3 +213,19 @@
 3. **Автоматическое обновление эскалации моделей:** на каждом тике обновляет `/var/lib/eneik_model_escalation.json` (`Medium <-> High`).
 4. **Автопробуждение L1 и запуск L2:** при застое (`delta_done <= 0` за 2ч при открытых задачах), повторяющихся блокерах или тупике WO (`attempts >= 3`) автоматически будит L1 Философа (`remotecli2`), а после постановки `ACTIVE_AUTONOMOUS_WORK_ORDER` сбрасывает `/var/lib/eneik_work_order_relay.state.json` в `pending_stage=l2` для немедленного подхвата Инженером L2. При активном такте релея (`relay_agent_running`) гонок не создаёт.
 5. **Заслон-тесты:** `scripts/test_l1_autonomous_patrol.py` (`8/8 green`).
+
+
+## [2026-11-30 20:57 UTC] ДИРЕКТИВА ОПЕРАТОРА (Дмитрий Ефремов) -> L1 (Философ) / всей фабрике
+**Тема:** ПОЛНАЯ ЗАМОРОЗКА ПРОЕКТА
+**Текст:** «Останови пока фабрику. Проект заморозить»
+
+**Статус: ИСПОЛНЕНО (`21:05 UTC`).** Заморозка выполнена штатным механизмом фабрики, а не аварией:
+- `eneik-autonomous-factory.service` → `inactive` + `disabled`;
+- `eneik-l1-patrol.timer` → `inactive` + `disabled`;
+- `eneik-factory-watchdog.timer` → `inactive` + `disabled`;
+- проект `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) → `status=frozen` через `POST /api/projects/{id}/pause` (`freezeProjectAndCancelWork("Project paused by operator")`);
+- открытые PR: `34 → 0` (закрыты как WIP, без мёржа), `main` не тронут (`3584affc`), 100 веток сохранены;
+- латч `/etc/eneik/FACTORY_FROZEN` + `ExecStartPre`-гард: случайный запуск релея падает с `FACTORY FROZEN by operator`;
+- `sovereign-ops` (пульт/чат) оставлен живым.
+
+**Постоянное правило до отмены:** ни L1, ни L2, ни Эстетик не выдают наряды, не пробуждают релей, не создают PR и не «восстанавливают» упавшие юниты фабрики. Разморозка — только по явной команде Оператора, порядок в [FREEZE_2026-11-30.md](file:///opt/EneikProductionSys/docs/reports/FREEZE_2026-11-30.md).
