@@ -941,3 +941,28 @@ rounded-2xl, чистая микро-граница, естественная м
 - **Кандидаты в очередь после WO #30 (НЕ трогать в этом такте):**
   1. `OpsAuditorService`: дедупликация префикса `Recovery:` (предотвращение `Value too long for column TITLE VARCHAR(80)`).
   2. `JulesDispatchService`: диагностика цикла `Sovereign PR review: original task ... has NOT passed the quality gate; Leaving pending_review` (`6x` в `06:39Z`).
+- **Статус приёмки WO #30 (§32):** **ПРИНЯТО L1 (`94ea7563`, `AESTHETIC_PASS` `2032612a`, 2026-11-30 07:06 UTC)** — `applyPatchesWithRollback(...)` и рефлексивный ретрай внедрены (`22/22 green`, `DennettAutonomyFalsificationTest` `6/6 green`), `eneikproductionsys-backend-1` пересобран и `UP`. **Живое подтверждение в рантайме:** на задаче `05935b73-e755-486c-9db7-720ab01e6db7` в `07:02:55Z` драфт `#2/3` поймал `Search block not found in file 'pom.xml'`, откатил worktree, передал фидбек в драфт `#3`, и в `07:03:32Z` задача успешно прошла `Popperian Severe Test` и открыла PR `#199` без 60-минутного backoff.
+
+---
+
+## §33. P1 Work Order #31 (Механизм №33, `D003`/`D008`/`D002` — Дедупликация префикса `Recovery:` и лимит `VARCHAR(80)` в `OpsAuditorService`, 2026-11-30 07:06 UTC)
+- **Эмпирический дефект (живые логи `eneikproductionsys-backend-1`, `07:00:14.669Z`):**
+  - В `OpsAuditorService.java:718` строка `recovery.setTitle("Recovery: " + failedTask.getTitle())` на каждом повторном восстановлении провалившейся recovery-задачи дописывает ещё один `"Recovery: "` (`'Recovery: Recovery: Recovery: Recovery: Recovery: Recovery: Data Schema (3e433e...'`, 82 символа).
+  - При превышении `TITLE CHARACTER VARYING(80)` БД бросает `SQL 22001` (`SqlExceptionHelper: Value too long for column "TITLE CHARACTER VARYING(80)"`), срывая весь цикл `OpsAuditorService` для проекта (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`).
+- **Философское основание (RAG):** `D003` (`RIGID_API_REFERENT` — соблюдение жёсткого контракта схемы `tasks.title VARCHAR(80)`), `D002` (`INVALID_STATE` — запрет рекурсивного накопления префикса в заголовке задачи), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `OpsAuditorService`, точечно без лишних абстракций, без эфемерных тегов `WO #31` в javadoc, без ручных правок продуктов и `LOCKED_AUTONOMY`):**
+  1. **Нормализация заголовка recovery-задачи (`OpsAuditorService.java`):**
+     - Вынести формирование заголовка в компактный package-private/static метод `buildRecoveryTitle(String originalTitle)` с константами `RECOVERY_TITLE_PREFIX = "Recovery: "` и `MAX_TASK_TITLE_LENGTH = 80`.
+     - Если `originalTitle` пуст/`null` — использовать `"Unnamed task"`. Срезать все ведущие повторения префикса `Recovery:` (case-insensitive, с пробелами, например `(?i)^(recovery:\s*)+`), добавить ровно один префикс `"Recovery: "` и при превышении 80 символов обрезать строго до `<= 80` символов (`substring(0, MAX_TASK_TITLE_LENGTH).trim()`).
+     - Использовать `recovery.setTitle(buildRecoveryTitle(failedTask.getTitle()))` в `createTargetedRecoveryTask(...)` (`OpsAuditorService.java:718`).
+  2. **Попперовские тесты-заслоны (`OpsAuditorServiceTest.java` + `DennettAutonomyFalsificationTest`, чисто поведенческие имена без `Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1: `buildRecoveryTitle("Recovery: Recovery: Recovery: Data Schema (3e433e)")` возвращает ровно `"Recovery: Data Schema (3e433e)"` (дедупликация, включая смешанный регистр/пробелы).
+     - Тест 2: длинный заголовок (`>= 80` символов, с префиксом или без) всегда возвращает строку длиной `<= 80` символов с единственным ведущим `"Recovery: "`.
+     - Тест 3: сквозной вызов создания recovery-задачи в `OpsAuditorService` для задачи, чей заголовок уже начинается с `"Recovery: Recovery: ..."`, сохраняет `TaskEntity` с дедуплицированным заголовком длиной `<= 80`.
+     - Тест 4: `OpsAuditorServiceTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  3. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` (проверить диск `/` и при необходимости `docker builder prune -f && docker image prune -f`).
+     - Подтвердить `:8080/actuator/health = UP` и `0` ошибок `Value too long for column "TITLE CHARACTER VARYING(80)"` в живых логах `eneikproductionsys-backend-1` после старта.
+  4. **Фиксация:** семантический коммит `fix(d003,d002): deduplicate Recovery prefix and cap task title length in OpsAuditorService` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Кандидаты в очередь после WO #31 (НЕ трогать в этом такте):**
+  1. `JulesDispatchService`: диагностика цикла `Sovereign PR review: original task ... has NOT passed the quality gate; Leaving pending_review` (`7x` в `06:59Z`).
