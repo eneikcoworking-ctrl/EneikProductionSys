@@ -610,4 +610,151 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
         assertTrue(lastSaved.getClosureReason().contains("truncated"));
     }
+
+    @Test
+    @DisplayName("Authorized polyglot declaredScope allows 1-step greenfield retry instead of POISONED_CROSS_STACK_SCOPE_INSUFFICIENT")
+    void authorizedPolyglotDeclaredScopeTriggersGreenfieldRetryInsteadOfPoisoning(@TempDir Path tempDir) throws Exception {
+        List<String> repoFiles = List.of("pom.xml", "src/main/java/App.java");
+
+        assertFalse(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py"), repoFiles, List.of("scripts/benchmark.py")));
+        assertFalse(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("./scripts\\benchmark.py"), repoFiles, List.of("scripts/benchmark.py")));
+        assertFalse(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py"), repoFiles, List.of("scripts/")));
+        assertFalse(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py"), repoFiles, List.of("scripts/*.py")));
+
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer realScopeEnforcer = spy(new FileScopeEnforcer());
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(repoFiles);
+        doReturn(List.of("scripts/benchmark.py")).when(realScopeEnforcer).readGitStatusPorcelain(tempDir);
+
+        DeepSeekResponse attempt1ScopeInsufficient = new DeepSeekResponse(
+                "Missing declared polyglot script", "file does not exist yet", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of("scripts/benchmark.py"),
+                List.of(), 90, 40, 20, "deepseek-chat", "{}"
+        );
+        PatchOperation createdScript = new PatchOperation(
+                "scripts/benchmark.py", "CREATE", "FULL_CONTENT", "print('ok')\n", List.of());
+        DeepSeekResponse attempt2Sufficient = new DeepSeekResponse(
+                "Created polyglot script", "created from scratch", ScopeStatus.SUFFICIENT,
+                List.of(),
+                List.of(createdScript), 110, 50, 30, "deepseek-chat", "{}"
+        );
+
+        when(mockClient.generateSolution(any(), any(), any(), any()))
+                .thenReturn(attempt1ScopeInsufficient, attempt2Sufficient);
+        when(mockVerifier.runVerification(any(), any())).thenReturn(VerificationResult.success("BUILD SUCCESS"));
+        when(mockPrService.createPullRequest(any(), any(), any(), any(), any())).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/29", 29, "feat", "worker/t", "bot", false, "main", false, null)));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, realScopeEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Create Python benchmark script in Maven repo");
+        task.setFileScope("[\"scripts/benchmark.py\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertTrue(result.success(), "Authorized polyglot greenfield task must succeed via 1-step retry; got: " + result.errorMessage());
+        assertEquals("https://github.com/eneikdru/eneik-factory-v2/pull/29", result.prUrl());
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, times(1)).applyPatches(tempDir, List.of(createdScript));
+    }
+
+    @Test
+    @DisplayName("Unauthorized foreign-stack path not in declaredScope remains POISONED_CROSS_STACK_SCOPE_INSUFFICIENT")
+    void unauthorizedForeignStackRemainsPoisonedWhenNotInDeclaredScope(@TempDir Path tempDir) throws Exception {
+        List<String> repoFiles = List.of("pom.xml", "src/main/java/App.java");
+
+        assertTrue(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py"), repoFiles, List.of("src/main/java/App.java")));
+        assertTrue(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py"), repoFiles, List.of()));
+        assertTrue(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py"), repoFiles));
+        assertTrue(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py"), repoFiles, List.of("*", "**", "/", "..")));
+
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer realScopeEnforcer = new FileScopeEnforcer();
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(repoFiles);
+
+        DeepSeekResponse poisonedResponse = new DeepSeekResponse(
+                "Missing unauthorized script", "rat", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of("scripts/benchmark.py"),
+                List.of(), 80, 40, 15, "deepseek-chat", "{}"
+        );
+        when(mockClient.generateSolution(any(), any(), any(), any())).thenReturn(poisonedResponse);
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, realScopeEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Java-only task hallucinating Python");
+        task.setFileScope("[\"src/main/java/App.java\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(BelnapStatus.FALSE, result.belnapStatus());
+        assertTrue(result.errorMessage().startsWith("POISONED_CROSS_STACK_SCOPE_INSUFFICIENT"),
+                "Expected POISONED_CROSS_STACK_SCOPE_INSUFFICIENT, got: " + result.errorMessage());
+        verify(mockClient, times(1)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, never()).applyPatches(any(), any());
+    }
+
+    @Test
+    @DisplayName("Mixed missing foreign-stack paths with one authorized and one hallucinated remain poisoned")
+    void mixedScopeWithOneAuthorizedAndOneHallucinatedForeignFileIsPoisoned() {
+        List<String> repoFiles = List.of("pom.xml", "src/main/java/App.java");
+
+        assertTrue(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py", "hallucinated/other.py"),
+                repoFiles,
+                List.of("scripts/benchmark.py")));
+        assertTrue(DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope(
+                List.of("scripts/benchmark.py", "hallucinated/other.py"),
+                repoFiles,
+                List.of("scripts/")));
+    }
 }

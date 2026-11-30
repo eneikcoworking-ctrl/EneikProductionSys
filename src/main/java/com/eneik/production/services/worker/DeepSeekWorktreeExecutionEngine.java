@@ -230,7 +230,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
 
                 // Duhem-Quine check 1: Scope Insufficient escalation & Mechanism #13 (4B) cross-stack classification
                 if (response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT) {
-                    boolean poisonedCrossStack = isCrossStackPoisonedScope(response.missingFiles(), repoFiles);
+                    boolean poisonedCrossStack = isCrossStackPoisonedScope(response.missingFiles(), repoFiles, declaredScope);
                     boolean allMissingNonExistent = areAllMissingFilesAbsent(response.missingFiles(), repoFiles);
 
                     // Mechanism #24 (WO #22, D002/D008/D013): Bounded 1-step greenfield retry when non-existent
@@ -535,6 +535,16 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
      * requested in a Java/Maven repository containing pom.xml and zero *.py files).
      */
     public static boolean isCrossStackPoisonedScope(List<String> missingFiles, List<String> repoFiles) {
+        return isCrossStackPoisonedScope(missingFiles, repoFiles, List.of());
+    }
+
+    /**
+     * Mechanism #31 (WO #29, D002/D013): Detects poisoned cross-stack SCOPE_INSUFFICIENT while
+     * honoring foreign-stack paths explicitly authorized in the task's {@code declaredScope}.
+     * Any unauthorized foreign-stack missing file still triggers cross-stack poisoning (Mechanism #13 / 4B).
+     */
+    public static boolean isCrossStackPoisonedScope(
+            List<String> missingFiles, List<String> repoFiles, List<String> declaredScope) {
         if (missingFiles == null || missingFiles.isEmpty() || repoFiles == null || repoFiles.isEmpty()) {
             return false;
         }
@@ -564,7 +574,10 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
         boolean missingHasGo = false;
         boolean missingHasRust = false;
         for (String mf : missingFiles) {
-            if (mf == null) continue;
+            if (mf == null || mf.isBlank()) continue;
+            if (isAuthorizedByDeclaredScope(mf, declaredScope)) {
+                continue;
+            }
             String lower = mf.trim().toLowerCase(java.util.Locale.ROOT);
             if (lower.endsWith(".py")) missingHasPython = true;
             if (lower.endsWith(".java")) missingHasJava = true;
@@ -585,6 +598,59 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             return true;
         }
         return false;
+    }
+
+    private static boolean isAuthorizedByDeclaredScope(String missingFile, List<String> declaredScope) {
+        if (declaredScope == null || declaredScope.isEmpty()) {
+            return false;
+        }
+        String normMissing = normalizeScopePath(missingFile);
+        if (normMissing.isEmpty() || normMissing.startsWith("/") || normMissing.contains("..")) {
+            return false;
+        }
+        for (String rawDecl : declaredScope) {
+            String decl = normalizeScopePath(rawDecl);
+            if (decl.isEmpty() || decl.equals("/") || decl.equals(".") || decl.equals("*")
+                    || decl.equals("**") || decl.equals("/*") || decl.equals("/**")
+                    || decl.contains("..")) {
+                continue;
+            }
+            if (normMissing.equals(decl)) {
+                return true;
+            }
+            if (decl.endsWith("/") && normMissing.startsWith(decl)) {
+                return true;
+            }
+            if (decl.endsWith("/**") && normMissing.startsWith(decl.substring(0, decl.length() - 2))) {
+                return true;
+            }
+            if (decl.endsWith("/*") && normMissing.startsWith(decl.substring(0, decl.length() - 1))) {
+                return true;
+            }
+            int globIdx = decl.indexOf("/*.");
+            if (globIdx > 0) {
+                String prefix = decl.substring(0, globIdx + 1);
+                String suffix = decl.substring(globIdx + 2);
+                if (!suffix.contains("*") && normMissing.startsWith(prefix) && normMissing.endsWith(suffix)) {
+                    return true;
+                }
+            }
+            if (!decl.contains("*") && normMissing.startsWith(decl + "/")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeScopePath(String rawPath) {
+        if (rawPath == null) {
+            return "";
+        }
+        String p = rawPath.trim().replace('\\', '/');
+        while (p.startsWith("./")) {
+            p = p.substring(2);
+        }
+        return p;
     }
 
     public static boolean areAllMissingFilesAbsent(List<String> missingFiles, List<String> repoFiles) {
