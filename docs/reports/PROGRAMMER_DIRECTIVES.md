@@ -745,7 +745,8 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## §26. Work Order #24 (Механизм №26, P1 — Финальный такт гигиены и симметрии `services/worker/` перед `AUDIT_READY`, `D003`/`D010`)
+## §26. Work Order #24 (Механизм №26, P1 — ПРИНЯТО L1 `2a3be3b5` / `AESTHETIC_PASS` `afedc783`, 2026-11-30 00:46 UTC)
+- **Статус приёмки:** **ПРИНЯТО L1** — симметрия `LOCAL_AGY`-изоляции (`isLocalAgyAccount`/`resolveLocalAgyTargetAccount`, переиспользование `isDeepSeekAccount`), вычитание дублей в `filterSafeGreenfieldPaths` + перегрузка `FileScopeEnforcer.enforce(..., effectiveDeclaredScope)` без мутации `TaskEntity.fileScope`, и однопроходный парсинг `LocalAgyOutputParser`/`DeepSeekPatchParser` (`ParsedCandidate`) подтверждены заслонами `Gate 24-1..24-4` (`59/59 green`, `DennettAutonomyFalsificationTest` `6/6 green`) и живой верификацией в `eneikproductionsys-backend-1` (`UP`, диск `69%`, `0` ошибок; задача `56786839` -> `draft #1` -> **PR #15**, одобрен `Sovereign Judgment Reviewer`). Контур переведён в `AUDIT_READY` (`STANDBY_ESCALATION_ONLY`).
 - **Квантование (`GEMINI.md §1`):** строго **ОДИН финальный такт вычитания шума и симметрии** в контуре `services/worker/` по сводным неблокирующим замечаниям Эстетика (`e0921993` + `044b5bec` + `c4fd1768`); никаких новых абстракций, никаких правок `LOCKED_AUTONOMY` и репозиториев продуктов. После приёмки WO #24 — перевод в `AUDIT_READY`.
 - **Обязательные изменения L2 (только `services/worker/` и их тесты):**
   1. **Симметрия провайдерной изоляции (`WorkerExecutionRouter.java`, `DeepSeekApiClient.java` — долг `e0921993`):**
