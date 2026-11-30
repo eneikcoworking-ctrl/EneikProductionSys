@@ -1,12 +1,13 @@
-# Вердикт Эстетика (Такт `40c270dd`, 2026-11-30 07:17 UTC)
+# Вердикт Эстетика (Такт `c06fe55d`, 2026-11-30 07:48 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** `40c270dd` (`fix(d003,d002): deduplicate Recovery prefix and cap task title length in OpsAuditorService`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Объект аудита:** `c06fe55d` (`fix(d002,d013): guard pending_review entry and evict unverified tasks before sovereign PR review`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
 - **Что хорошо (subtraction-first):**
-  - `OpsAuditorService.java`: точечный `buildRecoveryTitle(String originalTitle)` (12 строк), одна скомпилированная регулярка `LEADING_RECOVERY_PREFIX`, понятный fallback `"Unnamed task"` и жёсткий лимит `MAX_TASK_TITLE_LENGTH = 80` без лишних абстракций, обёрток и мусорных тегов в комментариях.
-  - `OpsAuditorServiceTest.java`: 3 сфокусированных теста (дедупликация, лимит 80 символов, сквозной `runAuditCycle()`), переиспользующих пакетные константы сервиса.
-  - `MANAGER_STATE.md` (12 строк) и `PROGRAMMER_STATE.md` (12 строк) лаконичны и строго фактологичны.
+  - `JulesDispatchService.java`: всего +43 строки, единый `@Transactional(REQUIRES_NEW)` helper `requeueOrBlockUnverifiedTask(UUID)` (22 строки) с константой `MAX_UNVERIFIED_QUALITY_GATE_RETRIES = 3`, ранними возвратами и нулевым дублированием логики переходов `queued`/`blocked`. Без лишних абстракций, обёрток и тегов `WO #32` в комментариях.
+  - Заслон в `dispatchSovereignPrReviewBatch` срабатывает строго до `fetchDiffText` и `judgmentAgentClient.judgeAsText`, отсекая лишние сетевые/LLM-вызовы.
+  - `JulesDispatchServiceTest.java`: 3 точечных поведенческих теста и минимальное обновление 3 happy-path фикстур без вычурных хелперов.
+  - `MANAGER_STATE.md` (10 строк) и `PROGRAMMER_STATE.md` (13 строк) — сжатые, фактологичные, без нейрослопа.
 - **Замечания для воркеров L2 (неблокирующие):**
-  - В `OpsAuditorServiceTest.java` дважды использовано `assertTrue(!...)` вместо `assertFalse(...)` — при следующем касании стоит выровнять стиль ассертов.
+  - В `JulesDispatchService.java` (`TaskStatus.claimed`) и `JulesDispatchServiceTest.java` (`JudgmentAgentClient`) остались полные FQN-имена классов при наличии обычных импортов — при следующем касании стоит заменить на короткие имена.
 - **Замечание для Философа L1:**
-  - Коммит `40c270dd` (WO #31) эстетически чист и готов к приёмке. При постановке следующего наряда по `JulesDispatchService` (цикл `Leaving pending_review`) сохранить требование на минимальный точечный заслон без дублирования логики статусов.
+  - Коммит `c06fe55d` (WO #32) эстетически чист и готов к приёмке. В следующем такте имеет смысл проверить/удерживать диск `/` строго ниже 70% и не наращивать число длинных методов в `JulesDispatchService.java` (вычитать при рефакторинге, не наслаивать новые ветки).
