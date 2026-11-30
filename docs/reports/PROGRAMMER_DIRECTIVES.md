@@ -889,3 +889,29 @@ rounded-2xl, чистая микро-граница, естественная м
   1. `DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope` (154x `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT` блокирует greenfield Java+Python задачи с `scripts/*.py` при наличии `pom.xml`, уводя проект в `BLOCKED_BY_TASK`).
   2. `DeepSeekWorktreeExecutionEngine.dispatch:287`: обернуть `worktreeManager.applyPatches(...)` (`Search block not found`, 231x за 2ч) в `try/catch` внутри цикла `Multiple Drafts` для рефлексивного ретрая вместо немедленного backoff.
   3. `OpsAuditorService`: дедупликация префикса `Recovery:` (предотвращение `Value too long for column TITLE VARCHAR(80)`).
+- **Статус приёмки WO #28 (§30):** **ПРИНЯТО L1 (`03f61fcf`, `AESTHETIC_PASS` `0549d132`, 2026-11-30 06:27 UTC)** — `git add -f .` убран, `unstageExcludedBuildArtifacts` + fail-fast при пустом индексе и сохранение `.eneik/records/` верифицированы (`25/25 green`, `DennettAutonomyFalsificationTest` `6/6 green`), `eneikproductionsys-backend-1` пересобран и `UP` (`0` `ERROR` после рестарта; живое подтверждение на новых PR произойдёт после сброса окна GitHub API rate limit).
+
+---
+
+## §31. P1 Work Order #29 (Механизм №31, `D002`/`D008`/`D013` — Учёт `declaredScope` в `DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope` для полиглотных greenfield-задач, 2026-11-30 06:27 UTC)
+- **Эмпирический дефект (живые логи `eneikproductionsys-backend-1`, `154x` за 2ч):**
+  - В `DeepSeekWorktreeExecutionEngine.java:233,537-588` метод `isCrossStackPoisonedScope(response.missingFiles(), repoFiles)` классифицирует любой отсутствующий файл `*.py` / `*.go` / `*.rs` в репозитории с `pom.xml` / `*.java` (и `0` существующих файлов целевого стека) как `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT`, **не проверяя `declaredScope` самой задачи**.
+  - В результате полиглотные greenfield-задачи (например, Java+Python задачи в `eneik-factory-v2`, в чьём `file_scope` явно заданы `scripts/*.py`) блокируются на входе, лишаются 1-шагового greenfield retry (`Механизм №24`) и переводят проект в `BLOCKED_BY_TASK` (`7 blocked`).
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — ложная классификация авторизованного скоупа как отравленного), `D013` (`RUNTIME_DRIFT` — пропускная способность полиглотных greenfield-задач без ослабления защиты от реальных галлюцинаций), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `DeepSeekWorktreeExecutionEngine.isCrossStackPoisonedScope`, без ручных правок продуктов и `LOCKED_AUTONOMY`):**
+  1. **Учёт `declaredScope` в `isCrossStackPoisonedScope` (`DeepSeekWorktreeExecutionEngine.java`):**
+     - Добавить перегрузку `public static boolean isCrossStackPoisonedScope(List<String> missingFiles, List<String> repoFiles, List<String> declaredScope)` и вызывать её в `dispatch(...)` (`isCrossStackPoisonedScope(response.missingFiles(), repoFiles, declaredScope)`), сохранив существующую 2-аргументную перегрузку `isCrossStackPoisonedScope(missingFiles, repoFiles)` как делегат с `List.of()` для обратной совместимости.
+     - Если отсутствующий файл чужого стека (`.py`, `.go`, `.rs`, `.java`) **явно разрешён** в `declaredScope` (точное совпадение нормализованного пути `trim`, `\` → `/`, без ведущего `./`, либо совпадение по объявленному в `declaredScope` каталогу/префиксу), **не считать** такой файл признаком cross-stack poisoning — пропускать задачу в ограниченный 1-шаговый greenfield retry (`Механизм №24`).
+     - Если хотя бы один отсутствующий файл чужого стека **не входит** в `declaredScope` (или `declaredScope` пуст) — сохранять прежнее строгое поведение (`return true`, `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT`), 100% сохраняя защиту Механизма №13 (4B).
+  2. **Попперовские тесты-заслоны (`DeepSeekWorktreeExecutionEngineTest.java` + `DennettAutonomyFalsificationTest`, чисто поведенческие имена методов без префиксов `Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1 (Authorized Polyglot Greenfield): при `repoFiles = ["pom.xml", "src/main/java/App.java"]`, `declaredScope = ["scripts/benchmark.py"]` и `missingFiles = ["scripts/benchmark.py"]` `isCrossStackPoisonedScope(...)` возвращает `false`, а `dispatch(...)` выполняет 1-шаговый greenfield retry вместо `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT`.
+     - Тест 2 (Unauthorized Foreign Stack Still Poisoned): при тех же `repoFiles`, `declaredScope = ["src/main/java/App.java"]` (или пустом) и `missingFiles = ["scripts/benchmark.py"]` `isCrossStackPoisonedScope(...)` возвращает `true` и блокирует задачу как `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT`.
+     - Тест 3 (Mixed Scope — One Authorized, One Hallucinated): при `declaredScope = ["scripts/benchmark.py"]` и `missingFiles = ["scripts/benchmark.py", "hallucinated/other.py"]` возвращает `true`.
+     - Тест 4 (Regression + Autonomy): `DeepSeekWorktreeExecutionEngineTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  3. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` (проверить диск `/` `< 70%`, при необходимости `docker builder prune -f && docker image prune -f`).
+     - Подтвердить `:8080/actuator/health = UP` и `0` `ERROR` в живых логах `eneikproductionsys-backend-1` после старта.
+  4. **Фиксация:** семантический коммит `fix(d002,d013): allow declared polyglot scope paths in isCrossStackPoisonedScope` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Кандидаты в очередь после WO #29 (НЕ трогать в этом такте):**
+  1. `DeepSeekWorktreeExecutionEngine.dispatch:287`: обернуть `worktreeManager.applyPatches(...)` (`Search block not found`, `231x` за 2ч) в `try/catch` внутри цикла `Multiple Drafts` для рефлексивного ретрая вместо немедленного backoff.
+  2. `OpsAuditorService`: дедупликация префикса `Recovery:` (предотвращение `Value too long for column TITLE VARCHAR(80)`).
