@@ -764,3 +764,37 @@ rounded-2xl, чистая микро-граница, естественная м
      - `Gate 24-3`: `LocalAgyOutputParser.parse` выполняет извлечение/парсинг без повторного прохода `extractJson`, сохраняя `Gate 23-1..23-3` и `LazyTruncationDetectedException`.
      - `Gate 24-4`: `WorkerExecutionRouterTest`, `DeepSeekApiClientTest`, `DeepSeekWorktreeExecutionEngineTest`, `LocalAgyOutputParserTest`, `DeepSeekPatchParserTest`, `DeepSeekPatchParserAntiTruncationTest`, `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`, пересборка `eneikproductionsys-backend-1`, `:8080/actuator/health = UP`, диск `< 70%`.
   5. **Фиксация:** семантический коммит `refactor(d003,d010): enforce LOCAL_AGY failover symmetry and subtract worker hygiene debts` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+
+---
+
+## §27. Work Order #25 (Механизм №27, P0 — Срочный разблок автомержа суверенных PR `worker/<taskId>` в `AutoMergeService`: `D003` Леонелли + `D013` Runtime Drift + `D008` Поппер)
+- **Приоритет:** **P0 (ВЫСШИЙ — `AUDIT_READY` СНЯТ, `ACTIVE_AUTONOMOUS_WORK_ORDER`)**.
+- **Эмпирический факт сбоя в живом рантайме (`eneikproductionsys-backend-1`, `2026-11-30 01:39–02:54 UTC`):**
+  - Воркеры DeepSeek на `eneik-factory-v2` стабильно открывают суверенные PR (`#15`, `#17`, `#18`, `#19`) на ветках `worker/<taskId>` (например, `worker/56786839-57f3-413b-ac62-cfba2758d4c9` и `worker/36c3a33a-e0bd-4280-8771-4ac48f8cf9c8`), и `Sovereign Judgment Reviewer` одобряет их (`ciStatus=success`).
+  - Однако `AutoMergeService.java:1193-1200` проверяет владение PR исключительно legacy-методом `GitHubPullRequestService.matchesSessionToken(githubPr, reviewSession.getExternalSessionId())`, который ищет `externalSessionId` (`deepseek-<uuid>` / `local-agy-<uuid>`) внутри `headRef` (`worker/<taskId>`).
+  - Живые логи `02:53:27Z` и `02:54:28Z`:
+    - `AutoMergeService: Refusing to merge PR https://github.com/eneikdru/eneik-factory-v2/pull/19 because branch worker/56786839-57f3-413b-ac62-cfba2758d4c9 does not contain Jules session token deepseek-2f26a011-79ec-43d4-bc46-a929254f37d2`
+    - `AutoMergeService: Refusing to merge PR https://github.com/eneikdru/eneik-factory-v2/pull/18 because branch worker/36c3a33a-e0bd-4280-8771-4ac48f8cf9c8 does not contain Jules session token deepseek-48b60013-fb80-4e48-a345-c8a47652b747`
+  - В результате `review.ciStatus` сбрасывается в `owner_mismatch`, одобренный PR висит ~60 минут, затем `BranchGarbageCollectorService` закрывает его как `stagnated`, DeepSeek снова открывает новый PR — и конвейер крутится вхолостую уже > 2 часов (`doneTasks` замерло на `5`).
+- **Квантование (`GEMINI.md §1`):** строго **ОДИН механизм за такт** — контракт владения PR для суверенных веток в `AutoMergeService` / `GitHubPullRequestService`. Не трогать `OpsAuditorService` (уйдёт в WO #26), `LOCKED_AUTONOMY` и репозитории продуктов.
+- **Обязательные изменения L2:**
+  1. **Единый предикат владения PR (`GitHubPullRequestService.java` + `AutoMergeService.java`):**
+     - Добавить чистый, переиспользуемый static-метод (например, `GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(GitHubPullRequest pr, String externalSessionId, UUID taskId, String recordedPrUrl)` или аналогичный):
+       - возвращает `true`, если выполняется классическое `matchesSessionToken(pr, externalSessionId)` (полная обратная совместимость), **ИЛИ**
+       - если `externalSessionId` принадлежит суверенному воркеру (`deepseek-...` / `local-agy-...` / `sovereign-...`) **И** (ветка `pr.headRef()` соответствует `worker/<taskId>` / содержит `taskId.toString()` под префиксом `worker/`, **ИЛИ** `recordedPrUrl` точно совпадает с `pr.url()` при ветке `worker/...`), при строгом исключении closeout/чужих задач (`taskId` из `worker/<otherTaskId>` **обязан** отклоняться!).
+     - Применить этот предикат в `AutoMergeService.java`:
+       - **Точка 1 (`line 1193`):** гейт перед мержем (используя `githubPr`, `reviewSession.getExternalSessionId()`, `reviewTask != null ? reviewTask.getId() : reviewSession.getTaskId()`, `reviewSession.getPrUrl()`).
+       - **Точка 2 (`line 1020`, `findMatchingSession`):** чтобы сопоставление открытых суверенных PR находило актуальную `JulesSessionEntity` (с приоритетом активной/последней сессии и точным `pr.url().equals(session.getPrUrl())` или совпадением `session.getTaskId()` для `worker/<taskId>`).
+       - **Точка 3 (`line 2181`, `reconcileMergedGitHubPullRequests`):** чтобы уже смерженные суверенные PR `worker/<taskId>` также корректно сверялись (при сохранении `!GitHubPullRequestService.isCloseoutPr(pr)`).
+     - Переиспользовать/согласовать правило разбора `worker/<uuid>` без дублирования магии (вычитание шума, Поточник `D010`).
+  2. **Попперовские тесты-заслоны (`Gate 25-1..25-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 25-1 (Sovereign Merge Pass)`: одобренный PR с `headRef = "worker/<taskId>"`, `externalSessionId = "deepseek-<uuid>"` (и отдельно `"local-agy-<uuid>"`), `ciStatus = success` проходит ownership-гейт в `AutoMergeService` (НЕ получает `owner_mismatch`) и доходит до вызова merge.
+     - `Gate 25-2 (Cross-Task Spoof Rejection, D006/D003)`: PR на ветке `worker/<OTHER_taskId>` для сессии задачи `<taskId>` **жёстко отклоняется** с `owner_mismatch` и НЕ мержится.
+     - `Gate 25-3 (Legacy Jules Compatibility + Closeout Exclusion)`: legacy-ветки с токеном Jules по-прежнему работают, а `isCloseoutPr` по-прежнему исключён в `reconcileMergedGitHubPullRequests`.
+     - `Gate 25-4 (Regression + Autonomy)`: профильные тесты `AutoMergeService*Test`, `GitHubPullRequestService*Test`, `BranchGarbageCollectorService*Test` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  3. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` (проверить диск `/` `< 70%`, при необходимости `docker builder prune -f && docker image prune -f`).
+     - Подтвердить `:8080/actuator/health = UP`, `0` ошибок `does not contain Jules session token` в живом логе, и реальное продвижение одобренных суверенных PR (`#18`, `#19` или следующих) к мержу на `eneik-factory-v2`.
+  4. **Фиксация:** семантический коммит `fix(d003,d013): recognize sovereign worker/<taskId> branches in AutoMergeService ownership gate` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Следующий кандидат в очередь (НЕ делать в WO #25, оставить на WO #26):** усечённый JSON-ответ в `OpsAuditorService` (`Unexpected end-of-input: expected close marker for Array`, зафиксировано `03:00:04Z`), мешающий очистке осиротевших `converted_to_task` вишлистов.

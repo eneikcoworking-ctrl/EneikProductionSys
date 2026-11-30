@@ -1,10 +1,13 @@
-# STATUS: AUDIT_READY — ВСЕ АКТИВНЫЕ НАРЯДЫ ЗАКРЫТЫ
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #25 (AutoMergeService Sovereign Ownership Gate)
 
-- **Время обновления L1:** `2026-11-30 00:46 UTC` (приёмка финального P1 WO #24 и перевод контура в `AUDIT_READY` / `STANDBY_ESCALATION_ONLY` по принципу Worker-First).
-- **Ресурсы хоста и здоровье рантайма:** диск `/` = `69%` (`12G` avail, `< 70%`, `docker image/builder prune -f`: `0B`), RAM = `836Mi` avail; `:8080/actuator/health` = `UP` (`Up 8m`), `:18080/actuator/health` = `UP`, `:8093/health` = `ok` (`deepseek`), `:8095/health` = `ok` (`8/8 remotecli3..10`), пул `16/16 idle` (`8 DEEPSEEK` + `8 LOCAL_AGY`, `22 GOOGLE_JULES decommissioned`), `0` ошибок `ERROR`/`401`/`api_blocked`/`Connection leak`/`SQL 22001`/`JsonParseException`.
-- **Эмпирическое подтверждение WO #24 в живом рантайме (`eneik-factory-v2`):** на билде `2a3be3b5` задача `56786839` (`docs/delivery/Internal.md`) в `00:37:54–00:38:11Z` чисто прошла `WorkerExecutionRouter` → `DeepSeekWorktreeExecutionEngine` → `FileScopeEnforcer` → Popperian Severe Test на **draft #1**, открыла **PR #15** и получила одобрение `Sovereign Judgment Reviewer` (`00:38:24Z`).
-- **Приёмка завершённых тактов L2:**
-  - [x] **WO #17..#23 (Механизмы №19..25):** приняты L1 (`AESTHETIC_PASS`).
-  - [x] **WO #24 (Механизм №26, `2a3be3b5`, вердикт Эстетика `afedc783`: `AESTHETIC_PASS`) — ПРИНЯТ:** закрыты все три долга гигиены `services/worker/` (`e0921993` + `044b5bec` + `c4fd1768`): симметричная изоляция `isLocalAgyAccount`/`resolveLocalAgyTargetAccount` и переиспользование `isDeepSeekAccount`; вычитание дублей `filterSafeGreenfieldPaths` и перегрузка `FileScopeEnforcer.enforce(..., effectiveDeclaredScope)` без мутации `TaskEntity.fileScope`; однопроходный парсинг через `ParsedCandidate` без неиспользуемого `log`. Заслоны Поппера `Gate 24-1..24-4`: `59/59 green`, `DennettAutonomyFalsificationTest` `6/6 green`.
-- **Активный наряд L2:** нет (`STANDBY_ESCALATION_ONLY` — воркеры работают автономно; L2 вызывается только при фактическом тупике станка или новой директиве Оператора).
-- **Заметка на будущее (неблокирующая, от Эстетика `afedc783`):** при следующей плановой правке `DeepSeekPatchParser` явно задокументировать в Javadoc контракт `completionTokens = -1` (автооценка длины); отдельного WO не требует.
+- **Время обновления L1:** `2026-11-30 03:02 UTC` (экстренное снятие `AUDIT_READY` по живому эмпирическому замеру `eneikproductionsys-backend-1`).
+- **Ресурсы хоста и здоровье рантайма:** диск `/` = `69%` (`12G` avail; релей фиксировал `70.0%` на пике), RAM = `1.0Gi` avail; `:8080/actuator/health` = `UP`, `:8093/health` = `ok` (`deepseek`), `:8095/health` = `ok` (`8/8 remotecli3..10`), модельная эскалация = `tier: high` (`no_progress_for_11078s > 7200s`).
+- **Эмпирический факт по продукту `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`):**
+  - `flow-core`: `QUEUED`, `mainCiGreen = true`, `done = 5`, `review = 2` (**PR #18**, **PR #19**), `queued = 8`, `active = 0`, `blocked = 0`, `failedTasksTotal = 27`; вишлисты `40` (`38 converted_to_task`, `2 dismissed`).
+  - **Коренная причина простоя > 2 часов (`01:39–02:54 UTC`):** `Sovereign Judgment Reviewer` одобряет суверенные PR (`#15`, `#17`, `#18`, `#19`, `ciStatus=success`), но `AutoMergeService.java:1193` отклоняет мерж с `owner_mismatch` (`branch worker/<taskId> does not contain Jules session token deepseek-...`), после чего `BranchGarbageCollectorService` через ~60m закрывает PR как `stagnated`, и цикл повторяется бесконечно.
+- **Активный наряд L2 (строго 1 механизм за такт):**
+  - [ ] **P0 Work Order #25 (Механизм №27, `§27`, `D003`/`D013`/`D008`):** признать суверенные ветки `worker/<taskId>` в ownership-предикате `GitHubPullRequestService` / `AutoMergeService` (`lines 1020, 1193, 2181`) с защитой от cross-task spoof и сохранением legacy Jules + closeout exclusion (`Gate 25-1..25-4`, пересборка `backend`, живое подтверждение мержа PR #18/#19). Спецификация: `docs/reports/PROGRAMMER_DIRECTIVES.md` §27.
+- **Принятые ранее такты L2:**
+  - [x] **WO #17..#24 (Механизмы №19..26):** приняты L1 (`AESTHETIC_PASS`, последний `2a3be3b5`).
+- **Очередь на следующий такт (НЕ трогать в WO #25):**
+  - [ ] **P1 Work Order #26 (кандидат):** `OpsAuditorService` усечённый JSON (`Unexpected end-of-input: expected close marker for Array`, `03:00:04Z`), блокирующий очистку осиротевших `converted_to_task` вишлистов.
