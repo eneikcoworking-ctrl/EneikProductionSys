@@ -27,8 +27,10 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -48,6 +50,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
     private static final Logger log = LoggerFactory.getLogger(DeepSeekWorktreeExecutionEngine.class);
     private static final int BASE_DRAFT_ATTEMPTS = 2;
     private static final int MAX_DRAFT_ATTEMPTS = 3;
+    private static final int MAX_READ_ONLY_CONTEXT_EXPANSION_FILES = 12;
 
     private final DeepSeekApiClient deepSeekClient;
     private final GitWorktreeExecutionManager worktreeManager;
@@ -195,6 +198,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             boolean success = false;
             String pullRequestUrl = null;
             boolean greenfieldRetryUsed = false;
+            boolean contextExpansionUsed = false;
             boolean scopeExpanded = false;
             int maxAttempts = BASE_DRAFT_ATTEMPTS;
 
@@ -234,6 +238,29 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                 if (response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT) {
                     boolean poisonedCrossStack = isCrossStackPoisonedScope(response.missingFiles(), repoFiles, declaredScope);
                     boolean allMissingNonExistent = areAllMissingFilesAbsent(response.missingFiles(), repoFiles);
+
+                    if (!poisonedCrossStack && !contextExpansionUsed) {
+                        List<String> existingMissingPaths = resolveExistingRepoPaths(response.missingFiles(), repoFiles);
+                        if (!existingMissingPaths.isEmpty()) {
+                            String expandedContent = worktreeManager.readScopedFiles(worktreePath, existingMissingPaths);
+                            if (expandedContent != null && !expandedContent.isBlank()) {
+                                scopedFilesContent = scopedFilesContent.isBlank()
+                                        ? expandedContent
+                                        : scopedFilesContent + "\n\n" + expandedContent;
+                            }
+                            contextExpansionUsed = true;
+                            maxAttempts = Math.min(MAX_DRAFT_ATTEMPTS, maxAttempts + 1);
+                            reflectionFeedback = "Read-only context expansion: the requested existing repository files "
+                                    + existingMissingPaths + " have been added to the context as read-only reference "
+                                    + "(write scope is unchanged). Implement the task within the declared write scope "
+                                    + "and return scope_status=\"SUFFICIENT\". Do NOT return SCOPE_INSUFFICIENT again.";
+                            session.setLastProgressAt(Instant.now());
+                            log.info("Task {}: SCOPE_INSUFFICIENT on draft #{} for existing files {}; "
+                                    + "loaded read-only context and executing bounded 1-step retry (maxAttempts={})",
+                                    taskId, attempt, existingMissingPaths, maxAttempts);
+                            continue;
+                        }
+                    }
 
                     // Mechanism #24 (WO #22, D002/D008/D013): Bounded 1-step greenfield retry when non-existent
                     // same-stack files are reported missing. Strictly forbidden when Mechanism #13 (4B) flags cross-stack poisoning.
@@ -679,6 +706,54 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
         return p;
     }
 
+    static String extractRequestedRepoPath(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String p = raw.trim();
+        int noteIdx = p.indexOf(" (");
+        if (noteIdx >= 0) {
+            p = p.substring(0, noteIdx).trim();
+        }
+        return normalizeScopePath(p);
+    }
+
+    static List<String> resolveExistingRepoPaths(List<String> missingFiles, List<String> repoFiles) {
+        if (missingFiles == null || missingFiles.isEmpty() || repoFiles == null || repoFiles.isEmpty()) {
+            return List.of();
+        }
+        Set<String> exactRepoPaths = new HashSet<>();
+        for (String rf : repoFiles) {
+            String normRepo = normalizeScopePath(rf);
+            if (!normRepo.isBlank()) {
+                exactRepoPaths.add(normRepo);
+            }
+        }
+        Set<String> resolved = new LinkedHashSet<>();
+        for (String raw : missingFiles) {
+            if (resolved.size() >= MAX_READ_ONLY_CONTEXT_EXPANSION_FILES) {
+                break;
+            }
+            String candidate = extractRequestedRepoPath(raw);
+            if (candidate.isBlank() || candidate.startsWith("/") || candidate.contains("..")
+                    || candidate.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7F)) {
+                continue;
+            }
+            String[] segments = candidate.split("/", -1);
+            boolean unsafeSegment = false;
+            for (String seg : segments) {
+                if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg) || ".git".equalsIgnoreCase(seg)) {
+                    unsafeSegment = true;
+                    break;
+                }
+            }
+            if (!unsafeSegment && exactRepoPaths.contains(candidate)) {
+                resolved.add(candidate);
+            }
+        }
+        return new ArrayList<>(resolved);
+    }
+
     public static boolean areAllMissingFilesAbsent(List<String> missingFiles, List<String> repoFiles) {
         if (missingFiles == null || missingFiles.isEmpty()) {
             return false;
@@ -686,18 +761,19 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
         if (repoFiles == null || repoFiles.isEmpty()) {
             return true;
         }
-        java.util.Set<String> exactPaths = new java.util.HashSet<>();
-        java.util.Set<String> baseNames = new java.util.HashSet<>();
+        Set<String> exactPaths = new HashSet<>();
+        Set<String> baseNames = new HashSet<>();
         for (String rf : repoFiles) {
             if (rf == null || rf.isBlank()) continue;
-            String norm = rf.trim().replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+            String norm = normalizeScopePath(rf).toLowerCase(Locale.ROOT);
             exactPaths.add(norm);
             int slash = norm.lastIndexOf('/');
             baseNames.add(slash >= 0 ? norm.substring(slash + 1) : norm);
         }
         for (String mf : missingFiles) {
-            if (mf == null || mf.isBlank()) continue;
-            String norm = mf.trim().replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+            String extracted = extractRequestedRepoPath(mf);
+            if (extracted.isBlank()) continue;
+            String norm = extracted.toLowerCase(Locale.ROOT);
             int slash = norm.lastIndexOf('/');
             String base = slash >= 0 ? norm.substring(slash + 1) : norm;
             if (exactPaths.contains(norm) || baseNames.contains(base)) {

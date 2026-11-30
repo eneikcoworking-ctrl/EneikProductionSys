@@ -956,4 +956,188 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
         assertTrue(lastSaved.getClosureReason().contains("Search block not found in file 'src/main/java/App.java'"));
     }
+
+    @Test
+    @DisplayName("Expands read-only context once for existing missing files with parenthetical notes without widening write scope")
+    void expandsReadOnlyContextOnceForExistingMissingFilesWithoutWideningWriteScope(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+
+        List<String> repoFiles = List.of(
+                "pom.xml",
+                "src/main/java/com/app/EffectiveWeightCalculator.java",
+                "src/main/java/com/app/Tier.java",
+                "src/main/java/com/app/TargetService.java"
+        );
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(repoFiles);
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("src/main/java/com/app/TargetService.java"));
+        when(mockWorktreeManager.readScopedFiles(tempDir, List.of("src/main/java/com/app/TargetService.java")))
+                .thenReturn("FILE: src/main/java/com/app/TargetService.java\nclass TargetService {}");
+        when(mockWorktreeManager.readScopedFiles(tempDir, List.of(
+                "src/main/java/com/app/EffectiveWeightCalculator.java",
+                "src/main/java/com/app/Tier.java")))
+                .thenReturn("FILE: EffectiveWeightCalculator.java\npublic class EffectiveWeightCalculator {}\nFILE: Tier.java\npublic enum Tier { A, B }");
+
+        DeepSeekResponse draft1 = new DeepSeekResponse(
+                "Need existing APIs", "missing read-only context", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of(
+                        "src/main/java/com/app/EffectiveWeightCalculator.java (readable in tree, but its exact public API is missing)",
+                        "./src\\main\\java\\com\\app\\Tier.java (declared scope is null)",
+                        "../etc/passwd",
+                        ".git/config",
+                        "src/main/java/com/app/DoesNotExist.java"
+                ),
+                List.of(), 100, 40, 15, "deepseek-chat", "{\"draft\":1}"
+        );
+        DeepSeekResponse draft2 = new DeepSeekResponse(
+                "Implemented target service", "read-only context sufficient", ScopeStatus.SUFFICIENT,
+                List.of(),
+                List.of(new PatchOperation("src/main/java/com/app/TargetService.java", "MODIFY", "FULL_CONTENT",
+                        "class TargetService { Tier t = Tier.A; }", List.of())),
+                180, 70, 25, "deepseek-chat", "{\"draft\":2}"
+        );
+
+        ArgumentCaptor<String> contextCaptor = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
+        when(mockClient.generateSolution(any(), contextCaptor.capture(), any(), feedbackCaptor.capture()))
+                .thenReturn(draft1, draft2);
+        when(mockVerifier.runVerification(any(), any())).thenReturn(VerificationResult.success("BUILD SUCCESS"));
+        when(mockPrService.createPullRequest(any(), any(), any(), any(), any())).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/38", 38, "feat", "worker/t", "bot", false, "main", false, null)));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Use EffectiveWeightCalculator and Tier");
+        task.setFileScope("[\"src/main/java/com/app/TargetService.java\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertTrue(result.success(), "Expected read-only context expansion retry to succeed; got: " + result.errorMessage());
+        assertEquals("https://github.com/eneikdru/eneik-factory-v2/pull/38", result.prUrl());
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, times(1)).readScopedFiles(tempDir, List.of(
+                "src/main/java/com/app/EffectiveWeightCalculator.java",
+                "src/main/java/com/app/Tier.java"));
+        verify(mockEnforcer, times(1)).enforce(tempDir, task);
+        verify(mockEnforcer, never()).enforce(eq(tempDir), eq(task), anyList());
+
+        List<String> contexts = contextCaptor.getAllValues();
+        assertFalse(contexts.get(0).contains("public enum Tier"));
+        assertTrue(contexts.get(1).contains("public class EffectiveWeightCalculator"));
+        assertTrue(contexts.get(1).contains("public enum Tier"));
+
+        List<String> feedbacks = feedbackCaptor.getAllValues();
+        assertNull(feedbacks.get(0));
+        assertNotNull(feedbacks.get(1));
+        assertTrue(feedbacks.get(1).contains("read-only"));
+        assertTrue(feedbacks.get(1).contains("scope_status=\"SUFFICIENT\""));
+    }
+
+    @Test
+    @DisplayName("Terminates deterministically after one read-only context expansion when second draft still returns SCOPE_INSUFFICIENT")
+    void terminatesAfterSingleReadOnlyContextExpansionWhenSecondDraftStillInsufficient(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        List<JulesSessionEntity> savedStates = new ArrayList<>();
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            savedStates.add(s);
+            return s;
+        });
+
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of("pom.xml", "src/main/java/com/app/Tier.java"));
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of());
+        when(mockWorktreeManager.readScopedFiles(tempDir, List.of())).thenReturn("");
+        when(mockWorktreeManager.readScopedFiles(tempDir, List.of("src/main/java/com/app/Tier.java")))
+                .thenReturn("FILE: Tier.java\npublic enum Tier {}");
+
+        DeepSeekResponse stubbornScopeInsufficient = new DeepSeekResponse(
+                "Still need Tier", "still missing", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of("src/main/java/com/app/Tier.java (already in repo tree)"),
+                List.of(), 90, 35, 10, "deepseek-chat", "{}"
+        );
+        when(mockClient.generateSolution(any(), any(), any(), any())).thenReturn(stubbornScopeInsufficient);
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Stubborn existing-file scope insufficient");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(BelnapStatus.FALSE, result.belnapStatus());
+        assertTrue(result.errorMessage().startsWith("SCOPE_INSUFFICIENT: missing"),
+                "Existing file with parenthetical note must not be misclassified as NON_EXISTENT_FILES; got: " + result.errorMessage());
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, times(1)).readScopedFiles(tempDir, List.of("src/main/java/com/app/Tier.java"));
+        verify(mockWorktreeManager, never()).applyPatches(any(), any());
+        verify(mockVerifier, never()).runVerification(any(), any());
+
+        JulesSessionEntity lastSaved = savedStates.get(savedStates.size() - 1);
+        assertEquals("scope_insufficient", lastSaved.getStatus());
+        assertEquals(BelnapStatus.NEITHER.name(), lastSaved.getBelnapStatus());
+    }
+
+    @Test
+    @DisplayName("Normalizes parenthetical notes in missingFiles and caps existing read-only paths at twelve")
+    void normalizesParentheticalNotesAndCapsExistingReadOnlyPathsAtTwelve() {
+        List<String> repoFiles = new ArrayList<>();
+        List<String> missingFiles = new ArrayList<>();
+        for (int i = 1; i <= 15; i++) {
+            String path = "src/main/java/com/app/File" + i + ".java";
+            repoFiles.add(path);
+            missingFiles.add("./" + path.replace('/', '\\') + " (readable in tree, content missing)");
+        }
+        missingFiles.add("../secret.txt");
+        missingFiles.add("/etc/passwd");
+        missingFiles.add(".git/HEAD");
+        missingFiles.add("src/main/java/com/app/Absent.java (not created yet)");
+
+        assertEquals("src/main/java/com/app/File1.java",
+                DeepSeekWorktreeExecutionEngine.extractRequestedRepoPath("./src\\main\\java\\com\\app\\File1.java (note)"));
+        assertFalse(DeepSeekWorktreeExecutionEngine.areAllMissingFilesAbsent(
+                List.of("src/main/java/com/app/File1.java (readable in tree)"), repoFiles));
+
+        List<String> resolved = DeepSeekWorktreeExecutionEngine.resolveExistingRepoPaths(missingFiles, repoFiles);
+        assertEquals(12, resolved.size());
+        assertEquals("src/main/java/com/app/File1.java", resolved.get(0));
+        assertEquals("src/main/java/com/app/File12.java", resolved.get(11));
+    }
 }
