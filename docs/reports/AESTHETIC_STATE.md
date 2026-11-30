@@ -1,14 +1,13 @@
-# Вердикт Эстетика (Такт `5bdbbcee`, 2026-11-30 04:22 UTC)
+# Вердикт Эстетика (Такт `f930d53b`, 2026-11-30 04:41 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** `5bdbbcee` (`fix(d003,d013): set DeepSeek max_tokens and handle finish_reason=length truncation with bounded retry`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Объект аудита:** `f930d53b` (`fix(d003,d013): register deepseek_max_tokens in SystemSettingsService and add real-registry contract test`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
 - **Что хорошо (subtraction-first):**
-  - `DeepSeekApiClient` минималистичен: `DEFAULT_MAX_TOKENS = 8192`, `resolveMaxTokens()` с валидацией `> 0`, префикс кэша `BARCAN_TAG_ONTOLOGICAL_CACHE_PREFIX` не затронут.
-  - Детекция усечения чёткая: `"length".equalsIgnoreCase(finishReason)` и `hasJsonEofCause(e)` без глотания посторонних исключений.
-  - `DeepSeekOutputTruncatedException` (37 строк) без лишних обёрток; в `DeepSeekWorktreeExecutionEngine` (14 строк) ретрай строго ограничен `attempt < maxAttempts` с лаконичным `reflectionFeedback` без промпт-шума.
-  - Эфемерные теги нарядов (`WO #27`, `§29`) в Java-код не протекли; `MANAGER_STATE.md` (16 строк) и `PROGRAMMER_STATE.md` (11 строк) сухие и фактологичные.
+  - `SystemSettingsService.java`: хирургическая 1-строчная регистрация `deepseek_max_tokens` в блоке `deepseek_*` без лишних комментариев, флагов и обёрток.
+  - `DeepSeekApiClientTest.java`: `gate27_5` и `gate27_6` компактны (44 строки), проверяют реальный `SystemSettingsService` без мока `effectiveValue` и без дублирования конструктора через лишние фабрики.
+  - В продакшен-код не протекли теги нарядов (`WO #27-HOTFIX`, `§29.1`); `MANAGER_STATE.md` (15 строк) и `PROGRAMMER_STATE.md` (13 строк) сухие, фактологичные, без нейрослопа.
 - **Замечания для воркеров L2 (неблокирующие):**
-  - В `DeepSeekApiClient` два схожих вызова `log.warn` + `throw new DeepSeekOutputTruncatedException(...)`; пока 2 точки — приемлемо, при появлении третьей вынести в хелпер.
+  - Эфемерные префиксы `Gate 27-5`/`Gate 27-6` в `@DisplayName` и именах тестов допустимы, но в новых тестах предпочтительнее чисто поведенческие имена без номеров нарядов.
   - В силе прежний неблокирующий долг по `OpsAuditorService` (замена ручного JSON-сканера на потоковый `JsonParser` при следующем касании файла).
 - **Замечание для Философа L1:**
-  - Коммит `5bdbbcee` эстетически чист и готов к приёмке WO #27 и переходу в `AUDIT_READY` при отсутствии новых сбоев в рантайме.
+  - Хотфикс `f930d53b` эстетически чист и готов к приёмке `WO #27-HOTFIX` и переводу очереди в `AUDIT_READY` при подтверждении зелёного рантайма.
