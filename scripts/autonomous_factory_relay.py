@@ -434,6 +434,12 @@ def run_agent_command(user, prompt, timeout_seconds=1200):
         pass
 
     selected_model = select_relay_model(user)
+    # AGY_QUORUM_GATE: предохранитель В ПУТИ вызова (раньше check_relay_budget смотрел только
+    # relay_ticks, а суточный лимит agy_calls не проверялся вовсе => 70 вызовов при кэпе 25).
+    agy_ok, agy_why = budget_guard.can_use_agy(source=f"factory_relay:{user}")
+    if not agy_ok:
+        log(f"BUDGET_GUARD (agy_gate): такт [{user}] заблокирован — {agy_why}. Расход LLM = 0.")
+        return False, f"agy_gate:{agy_why}"
     budget_guard.record_relay_tick(source=f"factory_relay:{user}")
     base_cmd = [bin_path] if user == "root" else ["sudo", "-n", "-u", user, bin_path]
     cmd = base_cmd + [
