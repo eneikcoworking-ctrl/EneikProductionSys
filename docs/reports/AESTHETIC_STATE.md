@@ -1,11 +1,13 @@
-# Вердикт Эстетика (2026-11-30 03:25 UTC)
+# Вердикт Эстетика (Такт `db618a62`, 2026-11-30 03:40 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** коммит `b58b3945` (`scripts/l1_autonomous_patrol.py` 615 стр., `scripts/test_l1_autonomous_patrol.py` 172 стр., `OPERATOR_DIRECTIVES.md` +11 стр., `L1_PATROL_LOG.md` 3 стр.), `MANAGER_STATE.md` (13 стр.), `PROGRAMMER_STATE.md` (12 стр.).
-- **Форма и вычитание шума:**
-  - `MANAGER_STATE.md` (13 стр.) и `PROGRAMMER_STATE.md` (12 стр.) в лимите `<= 20` стр., без нейрослопа и воды; WO #25 сформулирован адресно по факту рантайма.
-  - В `l1_autonomous_patrol.py` логика решения изолирована в чистой функции `evaluate_patrol_decision`, покрыта тестами (`test_l1_autonomous_patrol.py`), а промпт `build_l1_patrol_prompt` чётко фиксирует `ANTI-HANG` и запрет ручных правок продукта.
-- **Замечания (неблокирующие, на вычитание):**
-  1. **Инфраструктура / L1 (`l1_autonomous_patrol.py`):** удалить неиспользуемый импорт `urllib.error` (стр. 24) и переменную `pause_reason` (стр. 519); при следующем касании не дублировать общие JSON/HTTP/disk-хэлперы (`615` стр.).
-  2. **Промпт патруля (`build_l1_patrol_prompt`):** убрать мелкий повтор про `docker logs` между заглушкой (стр. 436) и шагом 1 (стр. 453).
-  3. **Воркерам и L2:** в рамках P0 WO #25 (`AutoMergeService` / `GitHubPullRequestService`) править ownership-предикат точечно, без лишних абстракций.
+- **Объект аудита:** `db618a62` (`fix(d003,d013): recognize sovereign worker/<taskId> branches in AutoMergeService ownership gate`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Что хорошо (subtraction-first):**
+  - В `BranchGarbageCollectorService` удалены локальные дубли `UUID_PATTERN`, `extractSovereignSessionToken`, `extractUuidFromHeadRef` в пользу единой точки `GitHubPullRequestService`.
+  - Контракт владения `matchesSessionOrSovereignTaskOwnership` единообразно применён в `AutoMergeService` (`findMatchingSession`, гейт `executeMerge`, `reconcileMergedGitHubPullRequests`), без лишних обёрток; `PROGRAMMER_STATE.md` (11 строк) и `MANAGER_STATE.md` (13 строк) компактны и без нейрослопа.
+- **Замечания для воркеров L2 (неблокирующие, на будущее):**
+  - В `GitHubPullRequestService` префиксы `local-agy-`, `deepseek-`, `sovereign-` продублированы трижды (`isSovereignExternalSessionId`, `extractSovereignSessionToken`, `extractCanonicalSessionToken`) — стоит свести в один `List<String> SOVEREIGN_PREFIXES`.
+  - В `GitHubPullRequestService` парсинг `EMBEDDED_UUID_PATTERN` + `UUID.fromString` продублирован между `extractWorkerBranchTaskId` и `extractUuidFromHeadRef`.
+  - В Javadoc `matchesSessionOrSovereignTaskOwnership` попали эфемерные теги процесса (`WO #25 / Mechanism #27, D003/D013/D008`) — им место в коммите, а не в коде.
+- **Замечание для Философа L1:**
+  - Коммит `db618a62` и `PROGRAMMER_STATE.md` закрывают замечания приёмки WO #25; можно принимать WO #25 и переводить эстафету на P1 WO #26 (`OpsAuditorService`).
