@@ -740,21 +740,26 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## §25. Work Order #23 (Механизм №25, P0 — Устойчивость извлечения и санитизации JSON в `LocalAgyOutputParser` / `DeepSeekPatchParser`, `D003`/`D008`)
-- **Квантование (`GEMINI.md §1`):** строго **ОДИН механизм за такт** (только `LocalAgyOutputParser` + `DeepSeekPatchParser` + их тесты; `LOCKED_AUTONOMY` и репозитории продуктов не трогать; неблокирующий долг гигиены Эстетика `e0921993`/`044b5bec` сюда не смешивать).
-- **Каузальный диагноз (подтверждено в коде и `backend.log.2026-11-29`, `23:16:39Z` `36c3a33a`, `23:18:34Z` `15e68666`, `23:19:18Z` `130a59c7`):**
-  1. `LocalAgyOutputParser.sanitizeOutput` (`:56–75`) и `DeepSeekPatchParser.extractJson` (`:196–216`) используют наивный `contains("```json")` / `indexOf("```json")` / `lastIndexOf("```")` и `indexOf('{')` / `lastIndexOf('}')`. Когда валидный JSON-ответ содержит внутри строкового поля `"content"` встроенный markdown-блок ```` ```json ```` или ```` ``` ```` (README, Javadoc, тест), либо CLI-вывод содержит прозу с `{...}` / посторонние fenced-блоки до или после JSON, наивная обрезка режет середину JSON-строки и порождает `Unexpected character ('\' (code 92))` или `Unexpected end-of-input: was expecting closing quote for a string value`.
-  2. `DeepSeekPatchParser.sanitizeJsonControlChars` (`:161–170`) не экранирует невалидные по RFC 8259 escape-последовательности внутри JSON-строк (например, `\d`, `\s`, `\w`, `\.`, `\'` в Java-регулярках/путях, если LLM забыла удвоить `\`).
-- **Обязательные изменения L2 (`LocalAgyOutputParser.java`, `DeepSeekPatchParser.java`):**
-  1. **String-aware извлечение JSON-объекта (единый хелпер в `DeepSeekPatchParser`, переиспользуемый `LocalAgyOutputParser`):**
-     - Очищать ANSI CSI escape-последовательности (`\u001B\\[[0-?]*[ -/]*[@-~]`).
-     - Не позволять встроенным ```` ```json ```` / ```` ``` ```` внутри JSON-строк перехватывать извлечение: сканировать сбалансированные JSON-объекты `{ ... }` с учётом строковых литералов (`inString`/`escaped`) и построчных (line-anchored) markdown-блоков ```` ^```(?:json)? ```` ... ```` ^```$ ````, выбирая валидный распарсившийся объект-кандидат схемы патча (`scope_status` / `files` / `summary`).
-     - **Инвариант анти-симулякра (`D008`/`D010`):** подлинно оборванный/незакрытый JSON без закрывающей `}` **НЕ достраивать фейковым кодом**, а детерминированно отклонять `IllegalArgumentException`; `LazyTruncationDetectedException` (Anti-Truncation Gate) сохранить на 100%.
-  2. **Санитизация невалидных backslash-экранирований внутри JSON-строк (`sanitizeJsonControlChars`):**
-     - Внутри строковых литералов (`inString == true`), если после `\` стоит символ, не являющийся валидным JSON-escape (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t` или `u` + 4 hex-цифры), удваивать `\` (`\\<c>`), сохраняя строгую побайтовую идемпотентность на валидном JSON.
-  3. **Попперовские тесты-заслоны (`Gate 23-1..23-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
-     - `Gate 23-1`: валидный JSON (с внешней обёрткой ```` ```json ```` и без неё, с CLI-шумом), у которого внутри `"content"` есть встроенный ```` ```json\n{\"k\":\"v\"}\n``` ````, парсится без `Unexpected character ('\')` и без `Unexpected end-of-input`.
-     - `Gate 23-2`: CLI-вывод с прозой `{noise}` и/или посторонним ```` ```java ... ``` ```` блоком до/после целевого JSON-патча корректно извлекает и парсит целевой патч.
-     - `Gate 23-3`: невалидные escape-последовательности (`\d+`, `\s+`, `\.`, `\'`) внутри `"content"` санитизируются без потери смысла, при этом валидный JSON остаётся побайтово неизменным (идемпотентность), `LazyTruncationDetectedException` срабатывает, а реально оборванный JSON по-прежнему отклоняется.
-     - `Gate 23-4`: `LocalAgyOutputParserTest`, `DeepSeekPatchParserTest`, `DeepSeekPatchParserAntiTruncationTest`, `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`, пересборка `eneikproductionsys-backend-1`, `:8080/actuator/health = UP`, диск `< 70%`.
-  4. **Фиксация:** семантический коммит `fix(d003,d008): harden string-aware JSON extraction and escape sanitization in LocalAgyOutputParser and DeepSeekPatchParser` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+## §25. Work Order #23 (Механизм №25, P0 — ПРИНЯТО L1 `fa58f964` / `AESTHETIC_PASS` `c4fd1768`, 2026-11-30 00:25 UTC)
+- **Статус приёмки:** **ПРИНЯТО L1** — string-aware извлечение JSON (очистка ANSI CSI, line-anchored fences, сбалансированные `{...}` с учётом `inString`/`escaped`) и санитизация невалидных RFC 8259 backslash-экранирований в `DeepSeekPatchParser` / `LocalAgyOutputParser` покрыты `Gate 23-1..23-4` (`40/40 green`, `DennettAutonomyFalsificationTest` `6/6 green`) и подтверждены в живом рантайме `eneikproductionsys-backend-1` (`UP`, диск `69%`): задача `36c3a33a-e0bd-4280-8771-4ac48f8cf9c8` (`docs/delivery/Internal.md`), ранее падавшая на парсинге JSON, в `00:20:20Z` чисто распарсилась с **draft #1**, прошла Popperian Severe Test и открыла **PR #14** (`0` ошибок парсинга).
+
+---
+
+## §26. Work Order #24 (Механизм №26, P1 — Финальный такт гигиены и симметрии `services/worker/` перед `AUDIT_READY`, `D003`/`D010`)
+- **Квантование (`GEMINI.md §1`):** строго **ОДИН финальный такт вычитания шума и симметрии** в контуре `services/worker/` по сводным неблокирующим замечаниям Эстетика (`e0921993` + `044b5bec` + `c4fd1768`); никаких новых абстракций, никаких правок `LOCKED_AUTONOMY` и репозиториев продуктов. После приёмки WO #24 — перевод в `AUDIT_READY`.
+- **Обязательные изменения L2 (только `services/worker/` и их тесты):**
+  1. **Симметрия провайдерной изоляции (`WorkerExecutionRouter.java`, `DeepSeekApiClient.java` — долг `e0921993`):**
+     - В `WorkerExecutionRouter` добавить симметричные `isLocalAgyAccount(AccountEntity)` и `resolveLocalAgyTargetAccount(AccountEntity)` (если `account` не `LOCAL_AGY`, выбирать `idle` `LOCAL_AGY`-аккаунт из `accountRepository`, иначе `null`); применять их в `dispatchLocalAgyOnly` (включая откат из `HYBRID` после `DeepSeekQuotaExhaustedException` / ошибки) и в ветке `LOCAL_AGY`/`LOCAL_AGY_CLI`, чтобы `DEEPSEEK`-аккаунты (особенно `api_blocked`) никогда не передавались в `localAgyEngine`.
+     - В `DeepSeekApiClient.resolveApiKey` переиспользовать `WorkerExecutionRouter.isDeepSeekAccount(account)` вместо дубля проверки `"DEEPSEEK"`.
+  2. **Вычитание дублей и отказ от in-place мутации `TaskEntity.fileScope` (`DeepSeekWorktreeExecutionEngine.java`, при необходимости перегрузка в `FileScopeEnforcer.java` — долг `044b5bec`):**
+     - В `filterSafeGreenfieldPaths` убрать дублирующие проверки (`startsWith("/")`, `endsWith("/")`, `contains("..")`), уже покрытые циклом по `segments`, сохранив 100% семантики.
+     - Убрать in-place мутацию `task.setFileScope(...)` и ручной `toJsonArrayString(...)` при greenfield-ретрае: передавать расширенный `declaredScope` в `FileScopeEnforcer` явно (сохранив совместимость с существующими тестами/моками `enforce(worktreePath, task)`, вызывая перегрузку с `effectiveScope` при расширении).
+  3. **Устранение повторного прохода парсинга (`LocalAgyOutputParser.java`, `DeepSeekPatchParser.java` — долг `c4fd1768`):**
+     - Удалить неиспользуемый `log` в `LocalAgyOutputParser`.
+     - В `LocalAgyOutputParser.parse` исключить двойной вызов `extractJson` + `sanitizeJsonControlChars` + `readTree` (свести к одному проходу через `DeepSeekPatchParser`, сохранив публичный `sanitizeOutput(String)` и контракт `LazyTruncationDetectedException`).
+  4. **Попперовские тесты-заслоны (`Gate 24-1..24-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 24-1`: при откате `HYBRID` с `DEEPSEEK`-аккаунта (квота/ошибка) в `localAgyEngine.dispatch` передаётся `idle` `LOCAL_AGY`-аккаунт (или `null` при их отсутствии), никогда не `DEEPSEEK`-аккаунт.
+     - `Gate 24-2`: при greenfield-ретрае в `DeepSeekWorktreeExecutionEngine` исходный `task.getFileScope()` не мутируется, а `filterSafeGreenfieldPaths` по-прежнему блокирует `/abs`, `dir/`, `../escape`, `.git/config`.
+     - `Gate 24-3`: `LocalAgyOutputParser.parse` выполняет извлечение/парсинг без повторного прохода `extractJson`, сохраняя `Gate 23-1..23-3` и `LazyTruncationDetectedException`.
+     - `Gate 24-4`: `WorkerExecutionRouterTest`, `DeepSeekApiClientTest`, `DeepSeekWorktreeExecutionEngineTest`, `LocalAgyOutputParserTest`, `DeepSeekPatchParserTest`, `DeepSeekPatchParserAntiTruncationTest`, `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`, пересборка `eneikproductionsys-backend-1`, `:8080/actuator/health = UP`, диск `< 70%`.
+  5. **Фиксация:** семантический коммит `refactor(d003,d010): enforce LOCAL_AGY failover symmetry and subtract worker hygiene debts` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
