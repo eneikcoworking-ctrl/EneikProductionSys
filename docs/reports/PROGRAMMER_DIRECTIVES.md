@@ -1016,3 +1016,30 @@ rounded-2xl, чистая микро-граница, естественная м
 - **Кандидаты в очередь после WO #33 (НЕ трогать в этом такте):**
   1. `DeepSeekWorktreeExecutionEngine`: обработка `DeepSeek output truncated (finish_reason=length, completionTokens=8192)` (`14x` за 7 мин) через рефлексивный ретрай с компактным форматом патча.
   2. `TocAnomalyDetector`: троттлинг спама `STALL_DETECTED` (`898x` за 7 мин, каждые 250мс на `AUTOMERGE_PROCESSING`).
+- **Статус приёмки WO #33 (§35):** **ПРИНЯТО L1 (`b3fe8565`, `AESTHETIC_PASS` `8d66b5d1`, 2026-11-30 08:21 UTC)** — закрытие отклонённых `"pr_opened"`-сессий на ветке `!isQualityGatePassed()` и в `requeueOrBlockUnverifiedTask` внедрено (`114/114 green`, `DennettAutonomyFalsificationTest` `6/6 green`), FQN `TaskStatus` убраны, `eneikproductionsys-backend-1` пересобран и `UP`. **Живое подтверждение в рантайме (трасса `3f8841ce`):** `0` `skipping duplicate`, `0` `Leaving pending_review`; после отказа quality gate в `08:16:30Z` задача успешно передиспатчена на `remotecli8` в `08:16:57Z` без повторного реплея.
+
+---
+
+## §36. P1 Work Order #34 (Механизм №36, `D013`/`D008` — Подавление 250-мс лог-спама и дублирования `STALL_DETECTED` для одного токена в `TocAnomalyDetector`, 2026-11-30 08:21 UTC)
+- **Эмпирический дефект (живые логи `eneikproductionsys-backend-1` за 7 мин после WO #33, `STALL_DETECTED = 258x`):**
+  - `TocSentinelService:322` вызывает `TocAnomalyDetector.scanForStalls()` каждые 250 мс.
+  - В `TocAnomalyDetector.java:132-162` при `dwellMs > dynamicLimitMs` метод на каждом 250-мс тике безусловно логирует `2x WARN` (`[TOC-SENTINEL][STALL_DETECTED]` и `[TOC-SENTINEL][STALL_ACTION]`) и добавляет дубликат в `detected` для одного и того же токена (`tok-20bfeb5f` в `AUTOMERGE_PROCESSING`, `+254ms` между строками, 516 строк лог-шума за 7 минут), засоряя `backend.log` на хосте с диском `/` = `70%`.
+- **Философское основание (RAG):** `D013` (`RUNTIME_DRIFT` — устранение 250-мс телеметрического шторма без потери детекции узких мест), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `TocAnomalyDetector`, точечно без лишних абстракций и тегов `WO #34` в javadoc, НЕ трогать `JulesDispatchService` и `LOCKED_AUTONOMY`):**
+  1. **Дедупликация уведомлений о stall per `(tokenId, nodeName)` (`TocAnomalyDetector.java:86-166`):**
+     - Сохранить 100% инвариант TOC-графа: `node.setStallBottleneck(true)` выставляется на каждом скане, пока `dwellMs > dynamicLimitMs`, и `token.setStatus(STALLED)` срабатывает при `dwellMs > 2.5 * dynamicLimitMs`.
+     - Отслеживать уже отрепорченные активные stall-состояния (например, `Set<String>` / `Map<String, Boolean>` по ключу `tokenId + ":" + activeNodeName`):
+       - При первом обнаружении `dwellMs > dynamicLimitMs` для `(tokenId, activeNodeName)` — логировать `STALL_DETECTED`/`STALL_ACTION`, вызывать `recordAnomaly(report)` и добавлять в `detected`.
+       - На последующих 250-мс сканах для того же `(tokenId, activeNodeName)`, пока не произошла эскалация в `STALLED` (`dwellMs > 2.5 * dynamicLimitMs`), **не** повторять `log.warn` и не плодить дубликаты `AnomalyReport`.
+       - При эскалации `dwellMs > 2.5 * dynamicLimitMs` (перевод токена в `STALLED`) — залогировать и вернуть эскалированный `AnomalyReport` ровно 1 раз (далее токен не `ACTIVE` и пропускается).
+     - В конце `scanForStalls()` очищать из трекера ключи токенов, которых больше нет среди `ACTIVE` (отсутствие утечки памяти).
+  2. **Попперовские тесты-заслоны (`TocSentinelServiceTest` / новый точечный тест в `toc` + `DennettAutonomyFalsificationTest`, поведенческие имена без `Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1: повторный вызов `scanForStalls()` для одного и того же застрявшего токена (`dynamicLimitMs < dwellMs <= 2.5 * dynamicLimitMs`) возвращает отчёт только на первом скане, на втором возвращает пустой список, при этом `node.isStallBottleneck()` остаётся `true`.
+     - Тест 2: при эскалации того же токена за `2.5 * dynamicLimitMs` `scanForStalls()` переводит токен в `STALLED`, возвращает эскалированный отчёт ровно 1 раз, а следующий скан снова возвращает пустой список.
+     - Тест 3: прогон всех тестов `toc` (`TocSentinelServiceTest`, `AnomalyReportFalsificationTest`, `TocNodeTimeoutTest`) и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  3. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` и `docker builder prune -f && docker image prune -f` (проверить диск `/` и зафиксировать `%`).
+     - Подтвердить `:8080/actuator/health = UP` и резкое снижение `STALL_DETECTED` (отсутствие 250-мс дублей одного токена в живых логах `eneikproductionsys-backend-1`).
+  4. **Фиксация:** семантический коммит `fix(d013): deduplicate repeated STALL_DETECTED reports per active token in TocAnomalyDetector` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Кандидаты в очередь после WO #34 (НЕ трогать в этом такте):**
+  1. `DeepSeekWorktreeExecutionEngine`: обработка `DeepSeek output truncated (finish_reason=length)` (`2x` за 7 мин) и `No source changes to commit after excluding build artifacts` (`3x` за 7 мин).
