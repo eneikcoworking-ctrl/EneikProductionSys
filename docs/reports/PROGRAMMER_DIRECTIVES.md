@@ -966,3 +966,28 @@ rounded-2xl, чистая микро-граница, естественная м
   4. **Фиксация:** семантический коммит `fix(d003,d002): deduplicate Recovery prefix and cap task title length in OpsAuditorService` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **Кандидаты в очередь после WO #31 (НЕ трогать в этом такте):**
   1. `JulesDispatchService`: диагностика цикла `Sovereign PR review: original task ... has NOT passed the quality gate; Leaving pending_review` (`7x` в `06:59Z`).
+- **Статус приёмки WO #31 (§33):** **ПРИНЯТО L1 (`40c270dd`, `AESTHETIC_PASS` `05a724cd`, 2026-11-30 07:25 UTC)** — `buildRecoveryTitle(...)` внедрён и покрыт 3 поведенческими заслонами (`24/24 green`, `DennettAutonomyFalsificationTest` `6/6 green`), `eneikproductionsys-backend-1` пересобран и `UP` (`0` ошибок `TITLE CHARACTER VARYING(80)` после старта).
+
+---
+
+## §34. P1 Work Order #32 (Механизм №34, `D002`/`D008`/`D013` — Запрет входа и бесконечного цикла `Leaving pending_review` при `!isQualityGatePassed()` в `JulesDispatchService`, 2026-11-30 07:25 UTC)
+- **Эмпирический дефект (живые логи `eneikproductionsys-backend-1`, `07:17:17Z..07:17:24Z`, `8x` за 7 сек на задачах `fac76734`, `05935b73`, `30e1d4a9`, `82cbddfd`, `4734fe7b`, `bba87554`, `286fd5de`, `bc21624f`):**
+  - В `JulesDispatchService.java:2449-2482` после `claimService.complete(task.getId())` (который при `!task.isQualityGatePassed()` переводит задачу в `queued`/`blocked`) код не перечитывает задачу и безусловно перезаписывает её статус обратно на `TaskStatus.pending_review` (`!task.isTerminal()` истинно для `queued`/`blocked`).
+  - Далее `dispatchSovereignPrReviewBatch` (`JulesDispatchService.java:4227-4295`) на каждом тике для всех 8 застрявших задач вызывает GitHub `fetchDiffText(...)` и LLM `judgmentAgentClient.judgeAsText(...)`, после чего `applySovereignReviewVerdictToTask:4485` логирует `ERROR ... has NOT passed the quality gate; Leaving pending_review.` и оставляет их в `pending_review` навечно (зомби-цикл сжигания LLM-квоты).
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — запрет перезаписи `queued`/`blocked` в `pending_review` и эвакуация невалидного `pending_review` до LLM), `D013` (`RUNTIME_DRIFT` — устранение бесконечного сжигания квоты Sovereign Judgment Reviewer), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`) при 100% сохранении Charter Pattern #12 (механический гейт не обходится).
+- **Обязательные изменения L2 (строго 1 механизм — `JulesDispatchService`, минимальный точечный заслон без дублирования логики статусов и без эфемерных тегов `WO #32` в javadoc, без ручных правок продуктов и `LOCKED_AUTONOMY`):**
+  1. **Охрана входа в `pending_review` (`JulesDispatchService.java:2449-2482`):**
+     - После `claimService.complete(task.getId())` перечитать актуальное состояние задачи из `taskRepository.findById(task.getId()).orElse(task)`.
+     - Если `!task.isQualityGatePassed()`: **не** переводить задачу в `pending_review` и **не** вызывать `executeCodeReview(...)`. Если `claimService.complete` уже перевёл задачу в `queued`/`blocked` — сохранить это состояние; если активного claim не было и задача осталась в `claimed` — перевести её через единый helper `requeueOrBlockUnverifiedTask(UUID taskId)` (см. п.2).
+  2. **Эвакуация застрявших `!isQualityGatePassed()` задач до GitHub/LLM (`JulesDispatchService.java:4233-4250`):**
+     - Добавить компактный транзакционный helper `@Transactional(propagation = Propagation.REQUIRES_NEW) public void requeueOrBlockUnverifiedTask(UUID taskId)` (вызывается через `targetProxy`): перечитывает задачу, если не терминальная и `!isQualityGatePassed()`, увеличивает `retryCount` (`retryCount >= 3` → `blocked`, иначе → `queued`), выставляет ясный `julesDispatchStatus` и сохраняет.
+     - В `dispatchSovereignPrReviewBatch` **до** `fetchDiffText` и `judgmentAgentClient.judgeAsText`: при `!task.isQualityGatePassed()` вызывать `targetProxy.requeueOrBlockUnverifiedTask(task.getId())`, логировать предупреждение и делать `continue;` (0 сетевых/LLM-вызовов). Защиту в `applySovereignReviewVerdictToTask:4485` сохранить как defense in depth.
+  3. **Попперовские тесты-заслоны (`JulesDispatchServiceTest` / целевой тест + `DennettAutonomyFalsificationTest`, чисто поведенческие имена без `Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1: когда `claimService.complete` отклоняет задачу по quality gate (`isQualityGatePassed() == false`, статус `queued`), обработка `pr_opened` **не** перезаписывает её статус на `pending_review`.
+     - Тест 2: `dispatchSovereignPrReviewBatch` для задачи в `pending_review` с `isQualityGatePassed() == false` **не** вызывает `fetchDiffText` и `judgmentAgentClient.judgeAsText`, а переводит задачу в `queued` (при `retryCount < 3`, инкрементируя `retryCount`) или `blocked` (при `retryCount >= 3`).
+     - Тест 3: задача с `isQualityGatePassed() == true` проходит `dispatchSovereignPrReviewBatch` штатно.
+     - Тест 4: `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  4. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` (проверить диск `/` и при необходимости очистить Docker-кэш/образы).
+     - Подтвердить `:8080/actuator/health = UP` и `0` повторяющихся ошибок `has NOT passed the quality gate; a reviewer verdict alone cannot approve it. Leaving pending_review` в живых логах `eneikproductionsys-backend-1` после старта.
+  5. **Фиксация:** семантический коммит `fix(d002,d013): guard pending_review entry and evict unverified tasks before sovereign PR review` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
