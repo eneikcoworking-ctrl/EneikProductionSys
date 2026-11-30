@@ -2378,6 +2378,7 @@ class JulesDispatchServiceTest {
         task.setProject(project);
         task.setRole(role);
         task.setStatus(TaskStatus.claimed);
+        task.setQualityGatePassed(true);
 
         JulesSessionEntity session = new JulesSessionEntity();
         session.setId(sessionId);
@@ -2453,6 +2454,7 @@ class JulesDispatchServiceTest {
         task.setProject(project);
         task.setRole(role);
         task.setStatus(TaskStatus.claimed);
+        task.setQualityGatePassed(true);
 
         JulesSessionEntity session = new JulesSessionEntity();
         session.setId(sessionId);
@@ -2538,6 +2540,7 @@ class JulesDispatchServiceTest {
         task.setProject(project);
         task.setRole(role);
         task.setStatus(TaskStatus.claimed);
+        task.setQualityGatePassed(true);
         task.setCynefinDomain("chaotic");
 
         JulesSessionEntity session = new JulesSessionEntity();
@@ -3911,5 +3914,131 @@ class JulesDispatchServiceTest {
 
         assertTrue(result.dispatched(), "Dispatch should be considered successful when session is pr_opened");
         assertEquals("local-agy-123", result.sessionName());
+    }
+
+    @Test
+    void prOpenedDoesNotOverwriteQueuedStatusWhenQualityGateNotPassed() {
+        UUID sessionId = UUID.randomUUID();
+        UUID taskId = UUID.randomUUID();
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setRepositoryName("org/repo");
+
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setProject(project);
+        task.setStatus(TaskStatus.claimed);
+        task.setQualityGatePassed(false);
+
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(sessionId);
+        session.setTaskId(taskId);
+        session.setExternalSessionId("sessions/unverified-pr");
+        session.setPrUrl("https://github.com/org/repo/pull/91");
+        session.setStatus("pr_opened");
+
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
+        when(claimService.hasActiveClaim(taskId)).thenReturn(true);
+        doAnswer(inv -> {
+            task.setStatus(TaskStatus.queued);
+            task.setRetryCount(1);
+            return null;
+        }).when(claimService).complete(taskId);
+
+        julesDispatchService.handlePrOpenedWorkflow(session);
+
+        assertEquals(TaskStatus.queued, task.getStatus());
+        assertEquals(1, task.getRetryCount());
+        verify(taskRepository, never()).save(any(TaskEntity.class));
+    }
+
+    @Test
+    void sovereignPrReviewBatchEvictsUnverifiedTasksWithoutCallingDiffOrJudgmentClient() {
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setRepositoryName("org/repo");
+
+        TaskEntity retryableTask = new TaskEntity();
+        retryableTask.setId(UUID.randomUUID());
+        retryableTask.setProject(project);
+        retryableTask.setStatus(TaskStatus.pending_review);
+        retryableTask.setQualityGatePassed(false);
+        retryableTask.setRetryCount(1);
+
+        TaskEntity exhaustedTask = new TaskEntity();
+        exhaustedTask.setId(UUID.randomUUID());
+        exhaustedTask.setProject(project);
+        exhaustedTask.setStatus(TaskStatus.pending_review);
+        exhaustedTask.setQualityGatePassed(false);
+        exhaustedTask.setRetryCount(2);
+
+        com.eneik.production.services.judgment.JudgmentAgentClient judgmentClient =
+                mock(com.eneik.production.services.judgment.JudgmentAgentClient.class);
+        julesDispatchService.setJudgmentAgentClient(judgmentClient);
+
+        when(taskRepository.findById(retryableTask.getId())).thenReturn(Optional.of(retryableTask));
+        when(taskRepository.findById(exhaustedTask.getId())).thenReturn(Optional.of(exhaustedTask));
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        julesDispatchService.dispatchSovereignPrReviewBatch(List.of(
+                new JulesDispatchService.PendingFallbackReview(retryableTask, "https://github.com/org/repo/pull/101"),
+                new JulesDispatchService.PendingFallbackReview(exhaustedTask, "https://github.com/org/repo/pull/102")
+        ));
+
+        assertEquals(TaskStatus.queued, retryableTask.getStatus());
+        assertEquals(2, retryableTask.getRetryCount());
+        assertEquals(TaskStatus.blocked, exhaustedTask.getStatus());
+        assertEquals(3, exhaustedTask.getRetryCount());
+        verify(gitHubPullRequestService, never()).fetchDiffText(any(), anyInt());
+        verifyNoInteractions(judgmentClient);
+    }
+
+    @Test
+    void sovereignPrReviewBatchProcessesVerifiedTaskNormally() {
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setRepositoryName("org/repo");
+
+        RoleEntity role = new RoleEntity();
+        role.setTag("BARCAN-TAG-08");
+
+        UUID taskId = UUID.randomUUID();
+        String prUrl = "https://github.com/org/repo/pull/103";
+
+        TaskEntity verifiedTask = new TaskEntity();
+        verifiedTask.setId(taskId);
+        verifiedTask.setProject(project);
+        verifiedTask.setRole(role);
+        verifiedTask.setTitle("Verified task");
+        verifiedTask.setDescription("Implement verified feature");
+        verifiedTask.setStatus(TaskStatus.pending_review);
+        verifiedTask.setQualityGatePassed(true);
+
+        JulesSessionEntity implementerSession = new JulesSessionEntity();
+        implementerSession.setId(UUID.randomUUID());
+        implementerSession.setTaskId(taskId);
+        implementerSession.setPrUrl(prUrl);
+        implementerSession.setStatus("pr_opened");
+
+        com.eneik.production.services.judgment.JudgmentAgentClient judgmentClient =
+                mock(com.eneik.production.services.judgment.JudgmentAgentClient.class);
+        julesDispatchService.setJudgmentAgentClient(judgmentClient);
+
+        when(gitHubPullRequestService.fetchDiffText(project, 103))
+                .thenReturn(Optional.of("diff --git a/src/App.java b/src/App.java\n+++ b/src/App.java\n+ok"));
+        when(judgmentClient.judgeAsText(anyString(), anyString()))
+                .thenReturn("{\"verdict\":\"approve\",\"criticalReason\":\"\",\"concerns\":[]}");
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(verifiedTask));
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(List.of(implementerSession));
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        julesDispatchService.dispatchSovereignPrReviewBatch(List.of(
+                new JulesDispatchService.PendingFallbackReview(verifiedTask, prUrl)
+        ));
+
+        verify(gitHubPullRequestService).fetchDiffText(project, 103);
+        verify(judgmentClient).judgeAsText(anyString(), anyString());
+        assertEquals(TaskStatus.review, verifiedTask.getStatus());
     }
 }

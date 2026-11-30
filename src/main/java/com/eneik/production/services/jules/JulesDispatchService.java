@@ -2455,6 +2455,18 @@ public class JulesDispatchService {
                     log.info("No active implementer claim for task {}; continuing PR review workflow", task.getId());
                 }
 
+                task = taskRepository.findById(task.getId()).orElse(task);
+                if (!task.isQualityGatePassed()) {
+                    if (task.getStatus() == com.eneik.production.models.persistence.TaskStatus.claimed) {
+                        JulesDispatchService targetProxy = self != null ? self : this;
+                        targetProxy.requeueOrBlockUnverifiedTask(task.getId());
+                    } else {
+                        log.warn("Task {} did not pass the quality gate (status={}); skipping pending_review.",
+                                task.getId(), task.getStatus());
+                    }
+                    return;
+                }
+
                 // Create PR Review entry using real PR URL if available, otherwise fallback to mock
                 String prUrl = session.getPrUrl();
                 if (prUrl == null || prUrl.isBlank()) {
@@ -4235,6 +4247,12 @@ public class JulesDispatchService {
                         task.getId());
                 continue;
             }
+            if (!task.isQualityGatePassed()) {
+                log.warn("Sovereign PR review: task {} has not passed the quality gate; evicting before diff/LLM review.",
+                        task.getId());
+                targetProxy.requeueOrBlockUnverifiedTask(task.getId());
+                continue;
+            }
             if (reviewablePrUrls != null && !reviewablePrUrls.contains(prUrl)) {
                 GitHubPullRequestService.GitHubPullRequest closedUnmerged = closedUnmergedByUrl.get(prUrl);
                 if (closedUnmerged != null) {
@@ -4418,6 +4436,31 @@ public class JulesDispatchService {
                 files,
                 hasTests
         );
+    }
+
+    private static final int MAX_UNVERIFIED_QUALITY_GATE_RETRIES = 3;
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void requeueOrBlockUnverifiedTask(UUID taskId) {
+        if (taskId == null) {
+            return;
+        }
+        TaskEntity fresh = taskRepository.findById(taskId).orElse(null);
+        if (fresh == null || fresh.isTerminal() || fresh.isQualityGatePassed()) {
+            return;
+        }
+        int nextRetry = fresh.getRetryCount() + 1;
+        fresh.setRetryCount(nextRetry);
+        TaskStatus nextStatus = nextRetry >= MAX_UNVERIFIED_QUALITY_GATE_RETRIES
+                ? TaskStatus.blocked
+                : TaskStatus.queued;
+        fresh.setStatus(nextStatus);
+        fresh.setJulesDispatchStatus(nextStatus == TaskStatus.blocked
+                ? "Blocked: quality gate not passed after " + nextRetry + " attempts."
+                : "Requeued: quality gate not passed (retry " + nextRetry + "/" + MAX_UNVERIFIED_QUALITY_GATE_RETRIES + ").");
+        taskRepository.save(fresh);
+        log.warn("Evicted unverified task {} from review workflow -> {} (retryCount={}).",
+                taskId, nextStatus, nextRetry);
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
