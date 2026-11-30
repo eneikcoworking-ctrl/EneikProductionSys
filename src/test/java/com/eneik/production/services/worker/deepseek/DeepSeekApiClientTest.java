@@ -8,6 +8,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.env.MockEnvironment;
 
 import java.io.ByteArrayOutputStream;
 import java.net.http.HttpClient;
@@ -15,6 +17,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.Flow;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -245,6 +248,50 @@ class DeepSeekApiClientTest {
         assertEquals("deepseek-chat", exEof.getModel());
         assertEquals(4096, exEof.getCompletionTokens());
         assertNotNull(exEof.getCause());
+    }
+
+    @Test
+    @DisplayName("Gate 27-5 (D003/D013): DeepSeekApiClient.resolveMaxTokens works against real SystemSettingsService registry without mocking effectiveValue")
+    void gate27_5_resolveMaxTokensWorksWithRealSystemSettingsRegistry() {
+        JdbcTemplate jdbcTemplate = mock(JdbcTemplate.class);
+        MockEnvironment envDefault = new MockEnvironment();
+        SystemSettingsService realSettingsDefault = new SystemSettingsService(jdbcTemplate, envDefault);
+
+        DeepSeekApiClient clientDefault = new DeepSeekApiClient(
+                new ObjectMapper(), new DeepSeekPatchParser(new ObjectMapper()), realSettingsDefault, mock(HttpClient.class));
+
+        assertEquals(DeepSeekApiClient.DEFAULT_MAX_TOKENS, assertDoesNotThrow(clientDefault::resolveMaxTokens),
+                "Real SystemSettingsService must recognize deepseek_max_tokens and default to 8192");
+
+        MockEnvironment envOverride = new MockEnvironment().withProperty("deepseek.max-tokens", "6144");
+        SystemSettingsService realSettingsOverride = new SystemSettingsService(jdbcTemplate, envOverride);
+        DeepSeekApiClient clientOverride = new DeepSeekApiClient(
+                new ObjectMapper(), new DeepSeekPatchParser(new ObjectMapper()), realSettingsOverride, mock(HttpClient.class));
+
+        assertEquals(6144, clientOverride.resolveMaxTokens(),
+                "Real SystemSettingsService must resolve deepseek.max-tokens override");
+    }
+
+    @Test
+    @DisplayName("Gate 27-6 (D003/D008): All deepseek_* keys read by DeepSeekApiClient are registered in real SystemSettingsService")
+    void gate27_6_allDeepSeekApiClientKeysRegisteredInRealSystemSettingsService() {
+        SystemSettingsService realSettings = new SystemSettingsService(mock(JdbcTemplate.class), new MockEnvironment());
+        List<String> requiredKeys = List.of(
+                "deepseek_api_key",
+                "deepseek_base_url",
+                "deepseek_fallback_url",
+                "deepseek_fallback_api_key",
+                "deepseek_chat_model",
+                "deepseek_reasoner_model",
+                "deepseek_max_tokens"
+        );
+
+        for (String key : requiredKeys) {
+            assertDoesNotThrow(() -> realSettings.effectiveValue(key),
+                    "SystemSettingsService.DEFINITIONS must register key: " + key);
+            assertNotNull(assertDoesNotThrow(() -> realSettings.toDto(key)),
+                    "SystemSettingsService.toDto must succeed for registered key: " + key);
+        }
     }
 
     private static String readRequestBody(HttpRequest request) {

@@ -603,6 +603,7 @@ public class SystemSettingsService {
         definitions.put("deepseek_fallback_api_key", secret("deepseek_fallback_api_key", "DEEPSEEK_FALLBACK_API_KEY", "deepseek.fallback-api-key"));
         definitions.put("deepseek_chat_model", plain("deepseek_chat_model", "DEEPSEEK_CHAT_MODEL", "deepseek.chat-model"));
         definitions.put("deepseek_reasoner_model", plain("deepseek_reasoner_model", "DEEPSEEK_REASONER_MODEL", "deepseek.reasoner-model"));
+        definitions.put("deepseek_max_tokens", plain("deepseek_max_tokens", "DEEPSEEK_MAX_TOKENS", "deepseek.max-tokens"));
         // Mechanism #13 (4C, D006): Projects whose frontend UI (src/main/resources/static/index.html) is
         // exclusively owned by aesthetic-master; factory owns Java backend, SQLite, and REST API only.
         definitions.put("external_ui_owned_projects", plain("external_ui_owned_projects",
