@@ -735,30 +735,26 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## §24. Work Order #22 (Механизм №24, P0 — 1-шаговый greenfield retry при `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` в `DeepSeekWorktreeExecutionEngine`, `D002`/`D008`/`D013`)
-
-- **Квантование (`GEMINI.md §1`):** строго **ОДИН механизм за такт** (только `DeepSeekWorktreeExecutionEngine` + тесты; `§25` WO #23 по JSON-парсеру не смешивать; `LOCKED_AUTONOMY` и репозитории продуктов не трогать).
-- **Каузальный диагноз (`DeepSeekWorktreeExecutionEngine.java:189–233`, живой лог `23:21:41 UTC`, task `15e68666`):**
-  - В ветке `response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT`, когда `!poisonedCrossStack && allMissingNonExistent` (задача просит создать новые файлы того же стека, которых ещё нет в репозитории), движок немедленно закрывает сессию со статусом `scope_insufficient` (`SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)`), уводя валидные greenfield-задачи в backoff / `blocked (NEEDS_RECOMPILATION)`.
-- **Обязательные изменения L2 (`src/main/java/com/eneik/production/services/worker/DeepSeekWorktreeExecutionEngine.java`):**
-  1. Перед циклом Multiple Drafts завести ограниченный однократный флаг `boolean greenfieldRetryUsed = false;` (с верхней границей числа попыток `maxAttempts <= 3`, чтобы исключить бесконечные циклы).
-  2. При `response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT`:
-     - **Инвариант безопасности (Механизм №13 / 4B):** если `poisonedCrossStack == true` (`isCrossStackPoisonedScope(missingFiles, repoFiles)`), ретрай **КАТЕГОРИЧЕСКИ ЗАПРЕЩЁН** — немедленный fail-fast с `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT` и `BelnapStatus.FALSE`.
-     - Если `!poisonedCrossStack && allMissingNonExistent && !greenfieldRetryUsed`:
-       - выставить `greenfieldRetryUsed = true;` и при необходимости расширить `maxAttempts` не более чем на `+1` (строго `<= 3`);
-       - отфильтровать безопасные относительные пути из `response.missingFiles()` (без `..`, ведущего `/`, `.git/`) и при непустом `declaredScope` допускать их в scope задачи (чтобы `fileScopeEnforcer.enforce(...)` не отклонил вновь созданные файлы на следующей попытке);
-       - сформировать явный `reflectionFeedback`: запрошенные файлы `response.missingFiles()` ещё не существуют, так как это greenfield-создание — создай их с нуля с полным содержимым и верни `scope_status = "SUFFICIENT"`, не возвращай `SCOPE_INSUFFICIENT` повторно; выполнить `continue`.
-     - Во всех остальных случаях (`greenfieldRetryUsed == true` или `!allMissingNonExistent`) сохранить штатный терминальный выход `scope_insufficient` (`WorkerDispatchResult.failed(...)`).
-  3. **Попперовские тесты-заслоны (`Gate 22-1..22-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
-     - `Gate 22-1` (greenfield recovery): попытка #1 возвращает `SCOPE_INSUFFICIENT` на несуществующие Java-файлы в `pom.xml`-репо → движок делает ровно 1 greenfield-ретрай с `reflectionFeedback`, попытка #2 возвращает `SUFFICIENT` с созданием этих файлов → патч успешно применяется (и проходит `fileScopeEnforcer`).
-     - `Gate 22-2` (верхняя граница ретрая): если попытка #2 повторно возвращает `SCOPE_INSUFFICIENT` на несуществующие файлы → детерминированный выход `SCOPE_INSUFFICIENT (NON_EXISTENT_FILES)` после ровно 1 ретрая (2 вызова `deepSeekClient`, без зацикливания).
-     - `Gate 22-3` (сохранение барьера 4B): при `isCrossStackPoisonedScope == true` (например, `app/main.py` в `pom.xml`-репо) движок падает на попытке #1 (`1` вызов, `0` ретраев, `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT`, `BelnapStatus.FALSE`).
-     - `Gate 22-4`: `DennettAutonomyFalsificationTest` остаётся `6/6 green` (плюс 100% green `DeepSeekWorktreeExecutionEngineTest`).
-  4. **Живой рантайм:** пересобрать `eneikproductionsys-backend-1` (`docker compose up -d --build backend`), проверить `:8080/actuator/health = UP`, диск `/` `< 70%`, `0` ошибок старта/регрессий.
-  5. **Фиксация:** семантический коммит `fix(d002,d008): add bounded 1-step greenfield retry on non-existent SCOPE_INSUFFICIENT in DeepSeekWorktreeExecutionEngine` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+## §24. Work Order #22 (Механизм №24, P0 — ПРИНЯТО L1 `66d19af8` / `AESTHETIC_PASS` `044b5bec`, 2026-11-30 00:02 UTC)
+- **Статус приёмки:** **ПРИНЯТО L1** — ограниченный 1-шаговый greenfield retry в `DeepSeekWorktreeExecutionEngine` (`greenfieldRetryUsed`, `MAX_DRAFT_ATTEMPTS = 3`, `filterSafeGreenfieldPaths`, расширение `declaredScope`, сохранение fail-fast барьера 4B `isCrossStackPoisonedScope`) покрыт `Gate 22-1..22-4` (`27/27 green`, `DennettAutonomyFalsificationTest` `6/6 green`) и верифицирован в живом `eneikproductionsys-backend-1` (`UP`, диск `69%`, `0` ошибок старта; дополнительно подтверждено авто-восстановление `8/8 remotecli3..10` из `api_blocked` в `idle` после истечения 30m cooldown WO #21). Неблокирующие замечания Эстетика `044b5bec` (вычитание дублей в `filterSafeGreenfieldPaths`, избежание мутации `TaskEntity.fileScope`) учтены в отдельном неблокирующем долге гигиены.
 
 ---
 
-## §25. Work Order #23 (Механизм №25, P0 — Очередь после приёмки WO #22: устойчивость JSON-парсера `LocalAgyOutputParser` / `DeepSeekPatchParser`, `D003`/`D008`)
-- **Каузальный диагноз:** в живом логе `23:19:18 UTC` (`task 130a59c7`) `LocalAgyOutputParser` / `DeepSeekPatchParser` роняют валидные ответы воркера на `Unexpected end-of-input: was expecting closing quote for a string value` / `Unexpected character ('\')`.
-- **Статус:** Запланирован следующим тактом строго после приёмки WO #22 (квантование: 1 механизм за такт).
+## §25. Work Order #23 (Механизм №25, P0 — Устойчивость извлечения и санитизации JSON в `LocalAgyOutputParser` / `DeepSeekPatchParser`, `D003`/`D008`)
+- **Квантование (`GEMINI.md §1`):** строго **ОДИН механизм за такт** (только `LocalAgyOutputParser` + `DeepSeekPatchParser` + их тесты; `LOCKED_AUTONOMY` и репозитории продуктов не трогать; неблокирующий долг гигиены Эстетика `e0921993`/`044b5bec` сюда не смешивать).
+- **Каузальный диагноз (подтверждено в коде и `backend.log.2026-11-29`, `23:16:39Z` `36c3a33a`, `23:18:34Z` `15e68666`, `23:19:18Z` `130a59c7`):**
+  1. `LocalAgyOutputParser.sanitizeOutput` (`:56–75`) и `DeepSeekPatchParser.extractJson` (`:196–216`) используют наивный `contains("```json")` / `indexOf("```json")` / `lastIndexOf("```")` и `indexOf('{')` / `lastIndexOf('}')`. Когда валидный JSON-ответ содержит внутри строкового поля `"content"` встроенный markdown-блок ```` ```json ```` или ```` ``` ```` (README, Javadoc, тест), либо CLI-вывод содержит прозу с `{...}` / посторонние fenced-блоки до или после JSON, наивная обрезка режет середину JSON-строки и порождает `Unexpected character ('\' (code 92))` или `Unexpected end-of-input: was expecting closing quote for a string value`.
+  2. `DeepSeekPatchParser.sanitizeJsonControlChars` (`:161–170`) не экранирует невалидные по RFC 8259 escape-последовательности внутри JSON-строк (например, `\d`, `\s`, `\w`, `\.`, `\'` в Java-регулярках/путях, если LLM забыла удвоить `\`).
+- **Обязательные изменения L2 (`LocalAgyOutputParser.java`, `DeepSeekPatchParser.java`):**
+  1. **String-aware извлечение JSON-объекта (единый хелпер в `DeepSeekPatchParser`, переиспользуемый `LocalAgyOutputParser`):**
+     - Очищать ANSI CSI escape-последовательности (`\u001B\\[[0-?]*[ -/]*[@-~]`).
+     - Не позволять встроенным ```` ```json ```` / ```` ``` ```` внутри JSON-строк перехватывать извлечение: сканировать сбалансированные JSON-объекты `{ ... }` с учётом строковых литералов (`inString`/`escaped`) и построчных (line-anchored) markdown-блоков ```` ^```(?:json)? ```` ... ```` ^```$ ````, выбирая валидный распарсившийся объект-кандидат схемы патча (`scope_status` / `files` / `summary`).
+     - **Инвариант анти-симулякра (`D008`/`D010`):** подлинно оборванный/незакрытый JSON без закрывающей `}` **НЕ достраивать фейковым кодом**, а детерминированно отклонять `IllegalArgumentException`; `LazyTruncationDetectedException` (Anti-Truncation Gate) сохранить на 100%.
+  2. **Санитизация невалидных backslash-экранирований внутри JSON-строк (`sanitizeJsonControlChars`):**
+     - Внутри строковых литералов (`inString == true`), если после `\` стоит символ, не являющийся валидным JSON-escape (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t` или `u` + 4 hex-цифры), удваивать `\` (`\\<c>`), сохраняя строгую побайтовую идемпотентность на валидном JSON.
+  3. **Попперовские тесты-заслоны (`Gate 23-1..23-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 23-1`: валидный JSON (с внешней обёрткой ```` ```json ```` и без неё, с CLI-шумом), у которого внутри `"content"` есть встроенный ```` ```json\n{\"k\":\"v\"}\n``` ````, парсится без `Unexpected character ('\')` и без `Unexpected end-of-input`.
+     - `Gate 23-2`: CLI-вывод с прозой `{noise}` и/или посторонним ```` ```java ... ``` ```` блоком до/после целевого JSON-патча корректно извлекает и парсит целевой патч.
+     - `Gate 23-3`: невалидные escape-последовательности (`\d+`, `\s+`, `\.`, `\'`) внутри `"content"` санитизируются без потери смысла, при этом валидный JSON остаётся побайтово неизменным (идемпотентность), `LazyTruncationDetectedException` срабатывает, а реально оборванный JSON по-прежнему отклоняется.
+     - `Gate 23-4`: `LocalAgyOutputParserTest`, `DeepSeekPatchParserTest`, `DeepSeekPatchParserAntiTruncationTest`, `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`, пересборка `eneikproductionsys-backend-1`, `:8080/actuator/health = UP`, диск `< 70%`.
+  4. **Фиксация:** семантический коммит `fix(d003,d008): harden string-aware JSON extraction and escape sanitization in LocalAgyOutputParser and DeepSeekPatchParser` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
