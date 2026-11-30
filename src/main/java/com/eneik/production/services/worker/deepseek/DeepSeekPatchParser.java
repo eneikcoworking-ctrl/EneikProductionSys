@@ -9,6 +9,8 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Surgical patch parser with Anti-Truncation Gate (GEMINI.md §0, D008 Popper Severe Test).
@@ -18,6 +20,10 @@ import java.util.Locale;
 public class DeepSeekPatchParser {
 
     private static final Logger log = LoggerFactory.getLogger(DeepSeekPatchParser.class);
+
+    private static final Pattern ANSI_CSI_PATTERN = Pattern.compile("\u001B\\[[0-?]*[ -/]*[@-~]");
+    private static final Pattern FENCE_OPEN_PATTERN = Pattern.compile("^\\s*(`{3,})([a-zA-Z0-9_-]*)\\s*$");
+    private static final Pattern FENCE_CLOSE_PATTERN = Pattern.compile("^\\s*(`{3,})\\s*$");
 
     private static final List<String> STOP_MARKERS = List.of(
             "// ... rest of",
@@ -50,11 +56,14 @@ public class DeepSeekPatchParser {
         }
 
         try {
-            // Unquote or extract JSON if LLM wrapped in markdown fences ```json ... ```
+            // Unquote or extract JSON if LLM wrapped in markdown fences ```json ... ``` or CLI prose
             String extractedJson = extractJson(jsonContent);
-            // Sanitize unescaped control chars (LF/CR/TAB/<0x20) inside JSON string literals (D003)
+            // Sanitize unescaped control chars (LF/CR/TAB/<0x20) and invalid RFC 8259 escapes inside JSON string literals (D003)
             String cleanJson = sanitizeJsonControlChars(extractedJson);
             JsonNode root = objectMapper.readTree(cleanJson);
+            if (root == null || !root.isObject()) {
+                throw new IllegalArgumentException("DeepSeek JSON response root must be a JSON object");
+            }
 
             String summary = root.path("summary").asText("");
             String rationale = root.path("rationale").asText("");
@@ -138,38 +147,54 @@ public class DeepSeekPatchParser {
 
     /**
      * Deterministic state-machine sanitizer (D003 Contract Drift):
-     * Escapes raw control characters (< 0x20: LF, CR, TAB, BS, FF, etc.) strictly inside
-     * JSON string literals while leaving structural whitespace outside strings and already
-     * valid escape sequences (quotes, backslashes, newline/tab, unicode escapes) untouched
-     * (strictly idempotent).
+     * Escapes raw control characters (< 0x20: LF, CR, TAB, BS, FF, etc.) and invalid RFC 8259
+     * backslash escape sequences (e.g. \d, \s, \w, \., \', invalid unicode escapes) strictly inside JSON
+     * string literals while leaving structural whitespace outside strings and already valid
+     * escape sequences untouched (strictly byte-idempotent on valid JSON).
      */
     public static String sanitizeJsonControlChars(String rawJson) {
         if (rawJson == null || rawJson.isEmpty()) {
             return rawJson;
         }
-        StringBuilder sb = new StringBuilder(rawJson.length() + 32);
+        int len = rawJson.length();
+        StringBuilder sb = new StringBuilder(len + 32);
         boolean inString = false;
-        boolean escaped = false;
 
-        for (int i = 0; i < rawJson.length(); i++) {
+        for (int i = 0; i < len; i++) {
             char c = rawJson.charAt(i);
             if (!inString) {
                 sb.append(c);
                 if (c == '"') {
                     inString = true;
                 }
-            } else if (escaped) {
-                if (c < 0x20) {
-                    // Escape the preceding backslash so it does not dangle before a control char
-                    sb.append('\\');
-                    appendEscapedControlChar(sb, c);
-                } else {
-                    sb.append(c);
-                }
-                escaped = false;
             } else if (c == '\\') {
-                sb.append(c);
-                escaped = true;
+                if (i + 1 >= len) {
+                    // Dangling backslash at EOF (truncated JSON) — preserve so Jackson rejects it
+                    sb.append(c);
+                } else {
+                    char next = rawJson.charAt(i + 1);
+                    if (isValidSimpleJsonEscape(next)) {
+                        sb.append('\\').append(next);
+                        i++;
+                    } else if (next == 'u') {
+                        if (hasFourHexDigits(rawJson, i + 2)) {
+                            sb.append(rawJson, i, i + 6);
+                            i += 5;
+                        } else {
+                            sb.append("\\\\u");
+                            i++;
+                        }
+                    } else if (next < 0x20) {
+                        // Escape the preceding backslash so it does not dangle before a control char
+                        sb.append("\\\\");
+                        appendEscapedControlChar(sb, next);
+                        i++;
+                    } else {
+                        // Invalid RFC 8259 escape (e.g. \d, \s, \w, \., \') -> escape backslash
+                        sb.append("\\\\").append(next);
+                        i++;
+                    }
+                }
             } else if (c == '"') {
                 sb.append(c);
                 inString = false;
@@ -180,6 +205,29 @@ public class DeepSeekPatchParser {
             }
         }
         return sb.toString();
+    }
+
+    private static boolean isValidSimpleJsonEscape(char c) {
+        return c == '"' || c == '\\' || c == '/'
+                || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't';
+    }
+
+    private static boolean hasFourHexDigits(String s, int offset) {
+        if (offset + 4 > s.length()) {
+            return false;
+        }
+        for (int k = 0; k < 4; k++) {
+            if (!isHexDigit(s.charAt(offset + k))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isHexDigit(char c) {
+        return (c >= '0' && c <= '9')
+                || (c >= 'a' && c <= 'f')
+                || (c >= 'A' && c <= 'F');
     }
 
     private static void appendEscapedControlChar(StringBuilder sb, char c) {
@@ -193,25 +241,246 @@ public class DeepSeekPatchParser {
         }
     }
 
-    private String extractJson(String text) {
-        String trimmed = text.trim();
-        if (trimmed.startsWith("```json")) {
-            int end = trimmed.lastIndexOf("```");
-            if (end > 7) {
-                return trimmed.substring(7, end).trim();
-            }
-        } else if (trimmed.startsWith("```")) {
-            int end = trimmed.lastIndexOf("```");
-            if (end > 3) {
-                return trimmed.substring(3, end).trim();
+    /**
+     * Strips ANSI CSI escape sequences (ESC '[' followed by parameter/intermediate/final bytes) from CLI output.
+     */
+    public static String stripAnsiCsi(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        return ANSI_CSI_PATTERN.matcher(text).replaceAll("");
+    }
+
+    /**
+     * String-aware JSON object extractor shared with LocalAgyOutputParser (D003/D008).
+     * Strips ANSI CSI codes, evaluates line-anchored json/unlabeled markdown fences first,
+     * then scans balanced {...} objects respecting JSON string literals/escapes, selecting
+     * a valid parsed patch-schema object (scope_status / files / summary).
+     * Never fabricates closing braces for genuinely truncated JSON (Anti-Simulacrum D008/D010).
+     */
+    public String extractJson(String text) {
+        if (text == null) {
+            return "";
+        }
+        String cleaned = stripAnsiCsi(text).trim();
+        if (cleaned.isEmpty()) {
+            return "";
+        }
+
+        // Fast path: already a single balanced patch-schema JSON object
+        if (cleaned.charAt(0) == '{' && cleaned.charAt(cleaned.length() - 1) == '}') {
+            if (findBalancedObjectEnd(cleaned, 0) == cleaned.length() - 1) {
+                JsonNode parsed = tryParseJsonObject(cleaned);
+                if (parsed != null && scorePatchSchema(parsed) > 0) {
+                    return cleaned;
+                }
             }
         }
-        // If not in code fence, find first '{' and last '}'
-        int firstBrace = trimmed.indexOf('{');
-        int lastBrace = trimmed.lastIndexOf('}');
-        if (firstBrace != -1 && lastBrace > firstBrace) {
-            return trimmed.substring(firstBrace, lastBrace + 1);
+
+        // Pass 1: line-anchored markdown fenced blocks (```json or unlabeled ```), ignoring ```java etc.
+        List<String> fencedBlocks = extractLineAnchoredJsonFences(cleaned);
+        String bestFromFences = null;
+        int bestFenceScore = -1;
+        for (String block : fencedBlocks) {
+            ScoredCandidate candidate = findBestPatchCandidate(block);
+            if (candidate != null && candidate.score() >= bestFenceScore) {
+                bestFenceScore = candidate.score();
+                bestFromFences = candidate.json();
+            }
         }
-        return trimmed;
+        if (bestFromFences != null) {
+            return bestFromFences;
+        }
+
+        // Pass 2: full-text string-aware balanced {...} scan (handles unfenced JSON,
+        // embedded ```json/``` fences inside multiline "content" strings, or missing outer fence)
+        ScoredCandidate bestFromText = findBestPatchCandidate(cleaned);
+        if (bestFromText != null) {
+            return bestFromText.json();
+        }
+
+        // No valid balanced patch JSON found (e.g., genuinely truncated JSON): return cleaned as-is
+        // so Jackson deterministically rejects it with IllegalArgumentException.
+        return cleaned;
+    }
+
+    private record ScoredCandidate(String json, int score) {}
+
+    private ScoredCandidate findBestPatchCandidate(String text) {
+        ScoredCandidate best = null;
+        int len = text.length();
+        int i = 0;
+        while (i < len) {
+            int braceIdx = text.indexOf('{', i);
+            if (braceIdx == -1) {
+                break;
+            }
+            if (!looksLikeJsonObjectStart(text, braceIdx)) {
+                i = braceIdx + 1;
+                continue;
+            }
+            int endIdx = findBalancedObjectEnd(text, braceIdx);
+            if (endIdx == -1) {
+                i = braceIdx + 1;
+                continue;
+            }
+
+            String candidate = text.substring(braceIdx, endIdx + 1);
+            JsonNode parsed = tryParseJsonObject(candidate);
+            if (parsed != null) {
+                int score = scorePatchSchema(parsed);
+                if (score > 0 && (best == null || score >= best.score())) {
+                    best = new ScoredCandidate(candidate, score);
+                }
+                // Valid JSON object: skip past it so nested objects inside it are not re-scanned
+                i = endIdx + 1;
+            } else {
+                // Not valid JSON (e.g. malformed prose starting with '{"'): advance by 1
+                i = braceIdx + 1;
+            }
+        }
+        return best;
+    }
+
+    private JsonNode tryParseJsonObject(String candidate) {
+        try {
+            String sanitized = sanitizeJsonControlChars(candidate);
+            JsonNode node = objectMapper.readTree(sanitized);
+            return (node != null && node.isObject()) ? node : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static int scorePatchSchema(JsonNode node) {
+        if (node == null || !node.isObject()) {
+            return 0;
+        }
+        boolean hasScopeStatus = node.has("scope_status") && node.get("scope_status").isTextual();
+        boolean hasFiles = node.has("files") && node.get("files").isArray();
+        boolean hasSummary = node.has("summary") && node.get("summary").isTextual();
+        if (!hasScopeStatus && !hasFiles && !hasSummary) {
+            return 0;
+        }
+        int score = 0;
+        if (hasScopeStatus) {
+            score += 3;
+        }
+        if (hasFiles) {
+            score += 3;
+        }
+        if (hasSummary) {
+            score += 2;
+        }
+        if (node.has("rationale") && node.get("rationale").isTextual()) {
+            score += 1;
+        }
+        if (node.has("missing_files") && node.get("missing_files").isArray()) {
+            score += 1;
+        }
+        return score;
+    }
+
+    private static boolean looksLikeJsonObjectStart(String text, int braceIdx) {
+        int len = text.length();
+        for (int i = braceIdx + 1; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                continue;
+            }
+            return c == '"' || c == '}';
+        }
+        return false;
+    }
+
+    /**
+     * Scans from an opening '{' at startIdx to its matching '}' while tracking JSON string
+     * literals and backslash escapes. Returns -1 if braces are unbalanced (truncated JSON).
+     */
+    private static int findBalancedObjectEnd(String text, int startIdx) {
+        int len = text.length();
+        int depth = 0;
+        boolean inString = false;
+
+        for (int i = startIdx; i < len; i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (c == '\\') {
+                    // Skip escaped character so \" does not terminate string and \\" terminates properly
+                    if (i + 1 < len) {
+                        i++;
+                    }
+                } else if (c == '"') {
+                    inString = false;
+                }
+            } else {
+                if (c == '"') {
+                    inString = true;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        return i;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Extracts bodies of line-anchored markdown fenced blocks (```json or unlabeled ```),
+     * skipping blocks tagged with other languages (e.g. ```java) and preserving exact line endings.
+     */
+    private static List<String> extractLineAnchoredJsonFences(String text) {
+        List<String> blocks = new ArrayList<>();
+        int len = text.length();
+        int pos = 0;
+        boolean inFence = false;
+        boolean targetFence = false;
+        int openBackticks = 0;
+        int bodyStart = -1;
+
+        while (pos < len) {
+            int lineStart = pos;
+            int lineEnd = pos;
+            while (lineEnd < len && text.charAt(lineEnd) != '\n' && text.charAt(lineEnd) != '\r') {
+                lineEnd++;
+            }
+            int nextPos = lineEnd;
+            if (nextPos < len && text.charAt(nextPos) == '\r') {
+                nextPos++;
+            }
+            if (nextPos < len && text.charAt(nextPos) == '\n') {
+                nextPos++;
+            }
+
+            String line = text.substring(lineStart, lineEnd);
+            if (!inFence) {
+                Matcher openMatcher = FENCE_OPEN_PATTERN.matcher(line);
+                if (openMatcher.matches()) {
+                    openBackticks = openMatcher.group(1).length();
+                    String lang = openMatcher.group(2).toLowerCase(Locale.ROOT);
+                    inFence = true;
+                    targetFence = lang.isEmpty() || "json".equals(lang);
+                    bodyStart = nextPos;
+                }
+            } else {
+                Matcher closeMatcher = FENCE_CLOSE_PATTERN.matcher(line);
+                if (closeMatcher.matches() && closeMatcher.group(1).length() >= openBackticks) {
+                    if (targetFence && bodyStart >= 0 && lineStart >= bodyStart) {
+                        blocks.add(text.substring(bodyStart, lineStart).trim());
+                    }
+                    inFence = false;
+                    targetFence = false;
+                    openBackticks = 0;
+                    bodyStart = -1;
+                }
+            }
+
+            pos = nextPos;
+        }
+        return blocks;
     }
 }

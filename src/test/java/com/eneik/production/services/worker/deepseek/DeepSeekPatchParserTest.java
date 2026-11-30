@@ -146,4 +146,85 @@ class DeepSeekPatchParserTest {
                 () -> parser.parse(multilinePatchBlockWithStopMarker, 0, 100, 50, "deepseek-chat")
         );
     }
+
+    @Test
+    @DisplayName("Gate 23-1 (D003/D008): DeepSeekPatchParser extracts JSON containing embedded ```json/``` fences in content")
+    void gate23_1_embeddedCodeFencesInContentParsedCleanly() {
+        String rawWithEmbeddedFences = "```json\n"
+                + "{\n"
+                + "  \"summary\": \"Doc with json fence\",\n"
+                + "  \"rationale\": \"Contains markdown block inside content\",\n"
+                + "  \"scope_status\": \"SUFFICIENT\",\n"
+                + "  \"files\": [\n"
+                + "    {\n"
+                + "      \"path\": \"docs/EXAMPLE.md\",\n"
+                + "      \"operation\": \"CREATE\",\n"
+                + "      \"mode\": \"FULL_CONTENT\",\n"
+                + "      \"content\": \"Example:\\n```json\\n{\\\"k\\\":\\\"v\\\"}\\n```\\nDone\"\n"
+                + "    }\n"
+                + "  ]\n"
+                + "}\n"
+                + "```";
+
+        DeepSeekResponse response = parser.parse(rawWithEmbeddedFences, 10, 20, 30, "deepseek-chat");
+        assertEquals("Doc with json fence", response.summary());
+        assertEquals("Example:\n```json\n{\"k\":\"v\"}\n```\nDone", response.files().get(0).content());
+    }
+
+    @Test
+    @DisplayName("Gate 23-3 (D003/D008): sanitizes invalid RFC 8259 escapes (\\d+, \\s+, \\w+, \\., \\', \\user), preserves idempotency, Anti-Truncation, and rejects truncated JSON")
+    void gate23_3_invalidBackslashEscapesSanitizedWithIdempotencyAndAntiSimulacrum() {
+        String jsonWithInvalidEscapes = "{\n"
+                + "  \"summary\": \"Add regex validator\",\n"
+                + "  \"rationale\": \"Matches \\d+\\.\\s+\\w+ and \\'single\\' and \\user path\",\n"
+                + "  \"scope_status\": \"SUFFICIENT\",\n"
+                + "  \"files\": [\n"
+                + "    {\n"
+                + "      \"path\": \"src/main/RegexValidator.java\",\n"
+                + "      \"operation\": \"CREATE\",\n"
+                + "      \"mode\": \"FULL_CONTENT\",\n"
+                + "      \"content\": \"Pattern p = Pattern.compile(\\\"^\\d+\\.\\s+\\w+\\'test\\'\\\");\\nString u = \\\"C:\\user\\u00A9\\\";\"\n"
+                + "    }\n"
+                + "  ]\n"
+                + "}";
+
+        // Falsification baseline: raw Jackson MUST reject invalid escape '\d'
+        JsonParseException rawError = assertThrows(JsonParseException.class, () -> objectMapper.readTree(jsonWithInvalidEscapes));
+        assertTrue(rawError.getMessage().contains("Unrecognized character escape"),
+                "Expected raw Jackson unrecognized escape error, got: " + rawError.getMessage());
+
+        // Sanitizer produces valid JSON and is strictly idempotent on the sanitized output
+        String sanitizedOnce = DeepSeekPatchParser.sanitizeJsonControlChars(jsonWithInvalidEscapes);
+        String sanitizedTwice = DeepSeekPatchParser.sanitizeJsonControlChars(sanitizedOnce);
+        assertEquals(sanitizedOnce, sanitizedTwice, "Sanitizer must be idempotent after escaping invalid sequences");
+
+        // Parsed content preserves exact literal regex / path semantics and valid \u00A9 unicode escape
+        DeepSeekResponse response = parser.parse(jsonWithInvalidEscapes, 0, 100, 80, "deepseek-chat");
+        assertEquals("Matches \\d+\\.\\s+\\w+ and \\'single\\' and \\user path", response.rationale());
+        assertEquals("Pattern p = Pattern.compile(\"^\\d+\\.\\s+\\w+\\'test\\'\");\nString u = \"C:\\user\u00A9\";",
+                response.files().get(0).content());
+
+        // Anti-Truncation Gate still triggers when combined with invalid escapes and CLI noise
+        String lazyWithInvalidEscape = "[cli] {noise}\n```json\n{\n"
+                + "  \"summary\": \"Lazy regex\",\n"
+                + "  \"scope_status\": \"SUFFICIENT\",\n"
+                + "  \"files\": [{\"path\": \"A.java\", \"operation\": \"MODIFY\", \"mode\": \"FULL_CONTENT\", "
+                + "\"content\": \"String r = \\\"\\d+\\\";\\n// ... rest of implementation\\n\"}]\n"
+                + "}\n```";
+        assertThrows(LazyTruncationDetectedException.class,
+                () -> parser.parse(lazyWithInvalidEscape, 0, 50, 50, "deepseek-chat"));
+
+        // Anti-Simulacrum (D008/D010): genuinely truncated JSON MUST be rejected with IllegalArgumentException
+        String genuinelyTruncated = "{\n"
+                + "  \"summary\": \"Truncated response\",\n"
+                + "  \"scope_status\": \"SUFFICIENT\",\n"
+                + "  \"files\": [\n"
+                + "    {\n"
+                + "      \"path\": \"src/main/A.java\",\n"
+                + "      \"operation\": \"CREATE\",\n"
+                + "      \"mode\": \"FULL_CONTENT\",\n"
+                + "      \"content\": \"public class A { // truncated without closing quote or braces";
+        assertThrows(IllegalArgumentException.class,
+                () -> parser.parse(genuinelyTruncated, 0, 50, 50, "deepseek-chat"));
+    }
 }

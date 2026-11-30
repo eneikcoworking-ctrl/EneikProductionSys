@@ -43,37 +43,13 @@ public class LocalAgyOutputParser {
     }
 
     /**
-     * Cleans up CLI headers, spinners, ANSI escape codes, or wrapper noise before JSON parsing.
+     * Cleans up CLI headers, spinners, ANSI CSI escape codes, or wrapper noise before JSON parsing
+     * using the shared string-aware JSON extractor in DeepSeekPatchParser (D003/D008).
      */
     public String sanitizeOutput(String output) {
         if (output == null) {
             return "";
         }
-        // Strip ANSI escape codes
-        String stripped = output.replaceAll("\u001B\\[[;\\d]*m", "").trim();
-
-        // If enclosed in markdown code fences, locate the fence
-        if (stripped.contains("```json")) {
-            int start = stripped.indexOf("```json");
-            int end = stripped.lastIndexOf("```");
-            if (end > start + 7) {
-                return stripped.substring(start + 7, end).trim();
-            }
-        } else if (stripped.contains("```")) {
-            int start = stripped.indexOf("```");
-            int end = stripped.lastIndexOf("```");
-            if (end > start + 3) {
-                return stripped.substring(start + 3, end).trim();
-            }
-        }
-
-        // If no fence, isolate first '{' and matching '}'
-        int firstBrace = stripped.indexOf('{');
-        int lastBrace = stripped.lastIndexOf('}');
-        if (firstBrace != -1 && lastBrace > firstBrace) {
-            return stripped.substring(firstBrace, lastBrace + 1).trim();
-        }
-
-        return stripped;
+        return patchParser.extractJson(output);
     }
 }
