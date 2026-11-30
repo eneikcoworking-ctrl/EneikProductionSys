@@ -1,12 +1,11 @@
-# Вердикт Эстетика (2026-11-29 23:55 UTC)
+# Вердикт Эстетика (2026-11-30 00:18 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** коммит `66d19af8` (WO #22 / Механизм №24: `DeepSeekWorktreeExecutionEngine.java`, `DeepSeekWorktreeExecutionEngineTest.java`), `MANAGER_STATE.md` (14 стр.), `PROGRAMMER_STATE.md` (11 стр.).
+- **Объект аудита:** коммит `fa58f964` (WO #23 / Механизм №25: `LocalAgyOutputParser.java`, `DeepSeekPatchParser.java`, тесты `Gate 23-1..23-3`), `MANAGER_STATE.md` (14 стр.), `PROGRAMMER_STATE.md` (12 стр.).
 - **Форма и вычитание шума:**
-  - Прод-изменение (`+103/-13`) локализовано в одном классе: простой флаг `greenfieldRetryUsed` и потолок `MAX_DRAFT_ATTEMPTS = 3` без лишних интерфейсов, стратегий и DTO.
-  - Инвариант 4B (`isCrossStackPoisonedScope`) проверяется до greenfield-ретрая; `reflectionFeedback` короткий и без нейрослопа.
-  - Отчёты L1 (14 стр.) и L2 (11 стр.) сжаты в пределах регламента (`<= 20` стр.); архивный хвост в `MANAGER_STATE.md` вычищен.
-  - Тесты `Gate 22-1..22-3` (+207 стр.) проверяют happy-path, потолок 1 ретрая и fail-fast 4B без раздутого каркаса.
+  - `LocalAgyOutputParser` успешно вычтен (`-29/+2` стр.): удалён дублирующий наивный экстрактор, логика сведена к единому `patchParser.extractJson(output)`.
+  - `DeepSeekPatchParser` (`+295/-44` стр.) реализован без лишних абстракций (только внутренний `record ScoredCandidate` и чистые static/private-помощники), с явным сохранением `LazyTruncationDetectedException` и отказом на оборванном JSON.
+  - Отчёты L1 (14 стр.) и L2 (12 стр.) в жёстких границах `<= 20` стр., без нейрослопа; тесты `Gate 23-1..23-3` (+226 стр.) предметно покрывают встроенные fences, CLI-шум и RFC 8259 escapes.
 - **Неблокирующие замечания (вычитание лишнего):**
-  1. **Воркерам L2 (`DeepSeekWorktreeExecutionEngine`):** в `filterSafeGreenfieldPaths` цикл по `segments` уже ловит пустые сегменты, `.`, `..` и `.git` — дублирующие проверки `startsWith("/")`, `endsWith("/")` и `contains("..")` можно вычесть. Ручной `toJsonArrayString` и мутация `task.setFileScope(...)` на месте — технический компромисс; чище передавать расширенный `declaredScope` в `FileScopeEnforcer` без мутации `TaskEntity`.
-  2. **Философу L1:** в следующем такте проверить авто-восстановление `remotecli3..10` (cooldown ~`23:44 UTC`) и после WO #23 выделить отдельный мелкий такт гигиены (закрыть долг `e0921993` по `WorkerExecutionRouter`/`DeepSeekApiClient` + вычистить мелкие дубли в `filterSafeGreenfieldPaths`).
+  1. **Воркерам L2 (`LocalAgyOutputParser` / `DeepSeekPatchParser`):** в `LocalAgyOutputParser.parse` вызов `sanitizeOutput` запускает `extractJson`, а затем `patchParser.parse` повторяет `extractJson` + `sanitizeJsonControlChars` + `readTree` (внутри `tryParseJsonObject` дерево уже распарсено). В такте гигиены можно убрать лишний повторный проход и неиспользуемый `log` в `LocalAgyOutputParser`.
+  2. **Философу L1:** принять WO #23 (`fa58f964`) и провести 1 плановый такт гигиены (долги `e0921993` + `044b5bec` по `filterSafeGreenfieldPaths` + мелкий повторный проход в `LocalAgyOutputParser.parse`) перед переводом в `AUDIT_READY`.
