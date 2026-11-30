@@ -416,4 +416,176 @@ class OpsAuditorServiceTest {
         verify(mlPredictionServiceClient, never()).chatCritical(anyString(), anyString());
         verify(taskRepository, never()).save(any(TaskEntity.class));
     }
+
+    @Test
+    void gate26_1_batchesEvidenceAndExecutesAllBatchesWithConciseReasoningDirective() {
+        setUp();
+        ProjectEntity project = project();
+        int totalItems = 12;
+        java.util.List<WishlistEntity> wishlists = new java.util.ArrayList<>();
+        for (int i = 0; i < totalItems; i++) {
+            UUID wishlistId = UUID.randomUUID();
+            WishlistEntity w = new WishlistEntity();
+            w.setId(wishlistId);
+            w.setProjectId(project.getId());
+            w.setStatus(WishlistStatus.converted_to_task);
+            w.setCompiledByRole("BARCAN-TAG-09");
+            wishlists.add(w);
+
+            TaskEntity failedTask = new TaskEntity();
+            failedTask.setId(UUID.randomUUID());
+            failedTask.setStatus(TaskStatus.failed);
+            failedTask.setJulesDispatchStatus("terminal failure #" + i);
+
+            when(wishlistRepository.findById(wishlistId)).thenReturn(java.util.Optional.of(w));
+            when(taskRepository.findBySourceWishlistIdIn(List.of(wishlistId))).thenReturn(List.of(failedTask));
+        }
+
+        when(settingsService.effectiveBoolean("ops_auditor_enabled")).thenReturn(true);
+        when(projectRepository.findAll()).thenReturn(List.of(project));
+        when(wishlistRepository.findByProjectId(project.getId())).thenReturn(wishlists);
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of());
+        when(mlPredictionServiceClient.chatCritical(anyString(), anyString())).thenAnswer(inv -> {
+            String prompt = inv.getArgument(0, String.class);
+            java.util.regex.Matcher matcher = java.util.regex.Pattern
+                    .compile("subjectId=([0-9a-f\\-]{36})")
+                    .matcher(prompt);
+            StringBuilder decisionsJson = new StringBuilder("{\"decisions\": [");
+            boolean first = true;
+            while (matcher.find()) {
+                if (!first) {
+                    decisionsJson.append(", ");
+                }
+                first = false;
+                decisionsJson.append("{\"tool\": \"dismissOrphanedWishlist\", \"args\": {\"wishlistId\": \"")
+                        .append(matcher.group(1))
+                        .append("\", \"reasoning\": \"all derived tasks failed\"}}");
+            }
+            decisionsJson.append("]}");
+            return decisionsJson.toString();
+        });
+
+        service.runAuditCycle();
+
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        verify(mlPredictionServiceClient, org.mockito.Mockito.times(3))
+                .chatCritical(promptCaptor.capture(), anyString());
+
+        List<String> prompts = promptCaptor.getAllValues();
+        java.util.Set<String> seenIds = new java.util.HashSet<>();
+        int[] expectedBatchSizes = {OpsAuditorService.MAX_EVIDENCE_PER_BATCH, OpsAuditorService.MAX_EVIDENCE_PER_BATCH, 2};
+        for (int b = 0; b < prompts.size(); b++) {
+            String prompt = prompts.get(b);
+            assertTrue(prompt.contains("<= 120 characters"),
+                    "audit prompt must instruct concise reasoning <= 120 characters");
+            java.util.regex.Matcher matcher = java.util.regex.Pattern
+                    .compile("subjectId=([0-9a-f\\-]{36})")
+                    .matcher(prompt);
+            int count = 0;
+            while (matcher.find()) {
+                count++;
+                seenIds.add(matcher.group(1));
+            }
+            assertEquals(expectedBatchSizes[b], count, "batch " + b + " evidence count mismatch");
+        }
+        assertEquals(totalItems, seenIds.size(), "every gathered evidence item must be sent in exactly one batch");
+        for (WishlistEntity w : wishlists) {
+            assertEquals(WishlistStatus.dismissed, w.getStatus(),
+                    "every batched wishlist decision must be executed");
+        }
+    }
+
+    @Test
+    void gate26_2_salvagesCompleteDecisionsFromTruncatedJsonAndDiscardsIncompleteTail() {
+        setUp();
+        UUID id1 = UUID.randomUUID();
+        UUID id2 = UUID.randomUUID();
+        String truncatedResponse = """
+                {"decisions": [
+                  {"tool": "dismissOrphanedWishlist", "args": {"wishlistId": "%s", "reasoning": "all derived {tasks} \\"failed\\""}},
+                  {"tool": "createTargetedRecoveryTask", "args": {"subjectId": "%s", "reasoning": "transient failure"}},
+                  {"tool": "dismissOrphanedWishlist", "args": {"wishlistId": "trunc
+                """.formatted(id1, id2);
+
+        List<OpsAuditorService.AuditorDecision> decisions = service.parseDecisions(truncatedResponse);
+
+        assertEquals(2, decisions.size());
+        assertEquals("dismissOrphanedWishlist", decisions.get(0).tool());
+        assertEquals(id1.toString(), decisions.get(0).subjectId());
+        assertEquals("all derived {tasks} \"failed\"", decisions.get(0).reasoning());
+        assertEquals("createTargetedRecoveryTask", decisions.get(1).tool());
+        assertEquals(id2.toString(), decisions.get(1).subjectId());
+        assertEquals("transient failure", decisions.get(1).reasoning());
+    }
+
+    @Test
+    void gate26_2_executesSalvagedDecisionsFromTruncatedResponseEndToEnd() {
+        setUp();
+        ProjectEntity project = project();
+        WishlistEntity w1 = new WishlistEntity();
+        w1.setId(UUID.randomUUID());
+        w1.setProjectId(project.getId());
+        w1.setStatus(WishlistStatus.converted_to_task);
+        w1.setCompiledByRole("BARCAN-TAG-09");
+
+        WishlistEntity w2 = new WishlistEntity();
+        w2.setId(UUID.randomUUID());
+        w2.setProjectId(project.getId());
+        w2.setStatus(WishlistStatus.converted_to_task);
+        w2.setCompiledByRole("BARCAN-TAG-09");
+
+        WishlistEntity w3 = new WishlistEntity();
+        w3.setId(UUID.randomUUID());
+        w3.setProjectId(project.getId());
+        w3.setStatus(WishlistStatus.converted_to_task);
+        w3.setCompiledByRole("BARCAN-TAG-09");
+
+        for (WishlistEntity w : List.of(w1, w2, w3)) {
+            TaskEntity failed = new TaskEntity();
+            failed.setId(UUID.randomUUID());
+            failed.setStatus(TaskStatus.failed);
+            when(wishlistRepository.findById(w.getId())).thenReturn(java.util.Optional.of(w));
+            when(taskRepository.findBySourceWishlistIdIn(List.of(w.getId()))).thenReturn(List.of(failed));
+        }
+
+        when(settingsService.effectiveBoolean("ops_auditor_enabled")).thenReturn(true);
+        when(projectRepository.findAll()).thenReturn(List.of(project));
+        when(wishlistRepository.findByProjectId(project.getId())).thenReturn(List.of(w1, w2, w3));
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of());
+        when(mlPredictionServiceClient.chatCritical(anyString(), anyString())).thenReturn("""
+                {"decisions": [
+                  {"tool": "dismissOrphanedWishlist", "args": {"wishlistId": "%s", "reasoning": "all tasks failed"}},
+                  {"tool": "dismissOrphanedWishlist", "args": {"wishlistId": "%s", "reasoning": "all tasks failed"}},
+                  {"tool": "dismissOrphanedWishlist", "args": {"wishlistId": "%s", "reasoning": "truncated before closing
+                """.formatted(w1.getId(), w2.getId(), w3.getId().toString().substring(0, 8)));
+
+        service.runAuditCycle();
+
+        assertEquals(WishlistStatus.dismissed, w1.getStatus());
+        assertEquals(WishlistStatus.dismissed, w2.getStatus());
+        assertEquals(WishlistStatus.converted_to_task, w3.getStatus(),
+                "truncated 3rd decision must be discarded rather than executed");
+    }
+
+    @Test
+    void gate26_3_returnsEmptyListSafelyForEmptyOrMalformedResponses() {
+        setUp();
+        List<String> invalidResponses = java.util.Arrays.asList(
+                null,
+                "",
+                "   ",
+                "not json at all",
+                "{broken json without close",
+                "{}",
+                "{\"decisions\": []}",
+                "{\"decisions\": \"not-an-array\"}",
+                "{\"decisions\": [{\"tool\": \"dismissOrphanedWishlist\", \"args\": {\"wishlistId\": \"trunc",
+                "{\"other\": [{\"tool\": \"dismissOrphanedWishlist\", \"args\": {\"wishlistId\": \"11111111-1111-1111-1111-111111111111\"}}]}"
+        );
+
+        for (String raw : invalidResponses) {
+            List<OpsAuditorService.AuditorDecision> parsed = service.parseDecisions(raw);
+            assertTrue(parsed.isEmpty(), "expected empty decisions for input: " + raw);
+        }
+    }
 }

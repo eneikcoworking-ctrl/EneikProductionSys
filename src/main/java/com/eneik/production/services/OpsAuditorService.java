@@ -58,6 +58,7 @@ import java.util.UUID;
 @Service
 public class OpsAuditorService {
     private static final Logger log = LoggerFactory.getLogger(OpsAuditorService.class);
+    static final int MAX_EVIDENCE_PER_BATCH = 5;
 
     private final ProjectRepository projectRepository;
     private final WishlistRepository wishlistRepository;
@@ -157,27 +158,33 @@ public class OpsAuditorService {
             return;
         }
 
-        String prompt = buildAuditPrompt(project, evidence);
-        String memorillaContext = "";
-        try {
-            String block = geminiContextService.buildLatentSemanticMemoryBlock(prompt);
-            memorillaContext = block != null ? block : "";
-        } catch (Exception e) {
-            log.warn("OpsAuditorService: Memorilla K=16 retrieval failed for project {}: {}", project.getName(), e.getMessage());
+        int totalExecuted = 0;
+        int totalBatches = (evidence.size() + MAX_EVIDENCE_PER_BATCH - 1) / MAX_EVIDENCE_PER_BATCH;
+        for (int offset = 0; offset < evidence.size(); offset += MAX_EVIDENCE_PER_BATCH) {
+            List<Evidence> batch = evidence.subList(offset, Math.min(offset + MAX_EVIDENCE_PER_BATCH, evidence.size()));
+            int batchIndex = (offset / MAX_EVIDENCE_PER_BATCH) + 1;
+            String prompt = buildAuditPrompt(project, batch);
+            String memorillaContext = "";
+            try {
+                String block = geminiContextService.buildLatentSemanticMemoryBlock(prompt);
+                memorillaContext = block != null ? block : "";
+            } catch (Exception e) {
+                log.warn("OpsAuditorService: Memorilla K=16 retrieval failed for project {} (batch {}/{}): {}",
+                        project.getName(), batchIndex, totalBatches, e.getMessage());
+            }
+            String systemInstruction = "You are a cautious, evidence-only operations auditor. You may ONLY act on the evidence "
+                    + "given to you in this prompt - never invent additional facts. Respond with strict JSON only.\n\n"
+                    + memorillaContext;
+            String response = mlPredictionServiceClient.chatCritical(prompt, systemInstruction);
+            List<AuditorDecision> decisions = parseDecisions(response);
+            for (AuditorDecision decision : decisions) {
+                executeDecision(project, decision);
+                totalExecuted++;
+            }
         }
-        String systemInstruction = "You are a cautious, evidence-only operations auditor. You may ONLY act on the evidence "
-                + "given to you in this prompt - never invent additional facts. Respond with strict JSON only.\n\n"
-                + memorillaContext;
-        String response = mlPredictionServiceClient.chatCritical(prompt, systemInstruction);
-        List<AuditorDecision> decisions = parseDecisions(response);
-        if (decisions.isEmpty()) {
-            log.info("OpsAuditorService: project {} - {} evidence item(s) gathered, Gemini returned no actionable decisions",
-                    project.getName(), evidence.size());
-            return;
-        }
-
-        for (AuditorDecision decision : decisions) {
-            executeDecision(project, decision);
+        if (totalExecuted == 0) {
+            log.info("OpsAuditorService: project {} - {} evidence item(s) gathered across {} batch(es), Gemini returned no actionable decisions",
+                    project.getName(), evidence.size(), totalBatches);
         }
     }
 
@@ -315,6 +322,7 @@ public class OpsAuditorService {
 
                 For EACH evidence item, decide independently: call exactly one tool. Do not invent a fourth
                 tool. Do not act on anything not listed in the evidence above.
+                Keep each "reasoning" concise (<= 120 characters, no restating of the input evidence).
 
                 Respond with STRICT JSON only, no prose, no markdown fences:
                 {"decisions": [
@@ -325,20 +333,20 @@ public class OpsAuditorService {
                 """.formatted(project.getName(), evidenceBlock);
     }
 
-    private record AuditorDecision(String tool, String subjectId, String reasoning) {
+    record AuditorDecision(String tool, String subjectId, String reasoning) {
     }
 
-    private List<AuditorDecision> parseDecisions(String response) {
+    List<AuditorDecision> parseDecisions(String response) {
         if (response == null || response.isBlank()) {
             return List.of();
         }
+        String cleaned = response.trim();
+        int start = cleaned.indexOf('{');
+        int end = cleaned.lastIndexOf('}');
+        if (start < 0 || end < 0 || end <= start) {
+            return List.of();
+        }
         try {
-            String cleaned = response.trim();
-            int start = cleaned.indexOf('{');
-            int end = cleaned.lastIndexOf('}');
-            if (start < 0 || end < 0 || end <= start) {
-                return List.of();
-            }
             JsonNode root = objectMapper.readTree(cleaned.substring(start, end + 1));
             JsonNode rawDecisions = root.path("decisions");
             if (!rawDecisions.isArray()) {
@@ -346,20 +354,189 @@ public class OpsAuditorService {
             }
             List<AuditorDecision> result = new ArrayList<>();
             for (JsonNode d : rawDecisions) {
-                String tool = d.path("tool").asText("");
-                if (tool.isBlank()) {
-                    continue;
+                AuditorDecision decision = extractDecision(d);
+                if (decision != null) {
+                    result.add(decision);
                 }
-                JsonNode args = d.path("args");
-                String subjectId = args.path("wishlistId").asText(args.path("subjectId").asText(""));
-                String reasoning = args.path("reasoning").asText("(no reasoning given)");
-                result.add(new AuditorDecision(tool, subjectId, reasoning));
             }
             return result;
         } catch (Exception e) {
+            List<AuditorDecision> salvaged = salvageCompleteDecisions(cleaned.substring(start));
+            if (!salvaged.isEmpty()) {
+                log.warn("OpsAuditorService: parsed {} complete decision(s) from truncated response (discarded truncated tail; original parse error: {})",
+                        salvaged.size(), e.getMessage());
+                return salvaged;
+            }
             log.warn("OpsAuditorService: failed to parse Gemini response as structured decisions, treating as no action: {}", e.getMessage());
             return List.of();
         }
+    }
+
+    private AuditorDecision extractDecision(JsonNode d) {
+        if (d == null || !d.isObject()) {
+            return null;
+        }
+        String tool = d.path("tool").asText("");
+        if (tool.isBlank()) {
+            return null;
+        }
+        JsonNode args = d.path("args");
+        if (!args.isObject()) {
+            return null;
+        }
+        String subjectId = args.path("wishlistId").asText("");
+        if (subjectId.isBlank()) {
+            subjectId = args.path("subjectId").asText("");
+        }
+        if (subjectId.isBlank()) {
+            return null;
+        }
+        String reasoning = args.path("reasoning").asText("(no reasoning given)");
+        return new AuditorDecision(tool, subjectId, reasoning);
+    }
+
+    private List<AuditorDecision> salvageCompleteDecisions(String json) {
+        int arrayStart = findDecisionsArrayStart(json);
+        if (arrayStart < 0) {
+            return List.of();
+        }
+        List<AuditorDecision> salvaged = new ArrayList<>();
+        int len = json.length();
+        int i = arrayStart;
+        while (i < len) {
+            i = skipWhitespace(json, i);
+            if (i < len && json.charAt(i) == ',') {
+                i++;
+                continue;
+            }
+            if (i >= len || json.charAt(i) == ']') {
+                break;
+            }
+            if (json.charAt(i) != '{') {
+                break;
+            }
+            int objEnd = findBalancedObjectEnd(json, i);
+            if (objEnd < 0) {
+                break;
+            }
+            String candidate = json.substring(i, objEnd + 1);
+            try {
+                JsonNode node = objectMapper.readTree(candidate);
+                AuditorDecision decision = extractDecision(node);
+                if (decision != null) {
+                    salvaged.add(decision);
+                }
+            } catch (Exception ignored) {
+                // Malformed decision object - discard strictly.
+            }
+            i = objEnd + 1;
+        }
+        return salvaged;
+    }
+
+    private int findDecisionsArrayStart(String json) {
+        boolean inString = false;
+        boolean escaped = false;
+        int braceDepth = 0;
+        int bracketDepth = 0;
+        int len = json.length();
+        for (int i = 0; i < len; i++) {
+            char c = json.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                if (braceDepth == 1 && bracketDepth == 0) {
+                    int keyEnd = findStringEnd(json, i);
+                    if (keyEnd < 0) {
+                        return -1;
+                    }
+                    String key = json.substring(i + 1, keyEnd);
+                    i = keyEnd;
+                    if ("decisions".equals(key)) {
+                        int cursor = skipWhitespace(json, i + 1);
+                        if (cursor < len && json.charAt(cursor) == ':') {
+                            cursor = skipWhitespace(json, cursor + 1);
+                            if (cursor < len && json.charAt(cursor) == '[') {
+                                return cursor + 1;
+                            }
+                        }
+                        return -1;
+                    }
+                } else {
+                    inString = true;
+                }
+            } else if (c == '{') {
+                braceDepth++;
+            } else if (c == '}') {
+                braceDepth--;
+            } else if (c == '[') {
+                bracketDepth++;
+            } else if (c == ']') {
+                bracketDepth--;
+            }
+        }
+        return -1;
+    }
+
+    private int findBalancedObjectEnd(String s, int openBraceIndex) {
+        boolean inString = false;
+        boolean escaped = false;
+        int depth = 0;
+        for (int i = openBraceIndex; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private int findStringEnd(String s, int openQuoteIndex) {
+        boolean escaped = false;
+        for (int i = openQuoteIndex + 1; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int skipWhitespace(String s, int index) {
+        int i = index;
+        while (i < s.length() && Character.isWhitespace(s.charAt(i))) {
+            i++;
+        }
+        return i;
     }
 
     private void executeDecision(ProjectEntity project, AuditorDecision decision) {
