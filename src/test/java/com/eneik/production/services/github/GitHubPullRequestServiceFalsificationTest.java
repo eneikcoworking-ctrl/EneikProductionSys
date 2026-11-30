@@ -271,4 +271,86 @@ class GitHubPullRequestServiceFalsificationTest {
         assertTrue(snapshot2.available());
         verify(httpClient, times(4)).send(any(), any());
     }
+
+    // =========================================================================
+    // 4. WO #25 (Mechanism #27, D003/D013/D008): SOVEREIGN OWNERSHIP PREDICATE
+    // =========================================================================
+
+    @Test
+    @DisplayName("Gate 25-1/25-2/25-3 (D003/D006): Sovereign ownership accepts worker/<taskId>, rejects cross-task spoof and closeout PRs")
+    void falsifySovereignOwnershipPredicate_acceptsOwnWorkerBranchAndRejectsCrossTaskSpoofAndCloseout() {
+        UUID taskId = UUID.randomUUID();
+        UUID otherTaskId = UUID.randomUUID();
+        UUID worktreeToken = UUID.randomUUID();
+        String prUrl = "https://github.com/eneikdru/eneik-factory-v2/pull/19";
+
+        var ownWorkerPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 19, "Implement sovereign task", "worker/" + taskId, "eneik-bot",
+                false, "main", false, Instant.now());
+
+        // Sovereign providers owning worker/<taskId>
+        assertTrue(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                ownWorkerPr, "deepseek-" + UUID.randomUUID(), taskId, prUrl),
+                "DeepSeek session must own worker/<taskId>");
+        assertTrue(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                ownWorkerPr, "local-agy-" + UUID.randomUUID(), taskId, null),
+                "LocalAgy session must own worker/<taskId> even before prUrl is persisted");
+        assertTrue(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                ownWorkerPr, "sovereign-" + UUID.randomUUID(), taskId, null),
+                "Sovereign session must own worker/<taskId>");
+
+        // LocalAgy worktree-token branch (worker/<worktreeToken>) still passes via canonical token
+        var worktreeTokenPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 19, "Implement via worktree token", "worker/" + worktreeToken, "eneik-bot",
+                false, "main", false, Instant.now());
+        assertTrue(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                worktreeTokenPr, "local-agy-" + worktreeToken, taskId, null),
+                "LocalAgy session with matching worktree token must own worker/<worktreeToken>");
+
+        // Non-UUID worker/* branch allowed only on exact recordedPrUrl match
+        var customWorkerPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 19, "Custom worker fix", "worker/hotfix-auth", "eneik-bot",
+                false, "main", false, Instant.now());
+        assertTrue(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                customWorkerPr, "deepseek-" + UUID.randomUUID(), taskId, prUrl));
+        assertFalse(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                customWorkerPr, "deepseek-" + UUID.randomUUID(), taskId, "https://github.com/eneikdru/eneik-factory-v2/pull/99"));
+
+        // Gate 25-2: Cross-task spoof MUST fail closed even if recordedPrUrl matches!
+        var spoofedOtherTaskPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 19, "Spoofed PR", "worker/" + otherTaskId, "eneik-bot",
+                false, "main", false, Instant.now());
+        assertFalse(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                spoofedOtherTaskPr, "deepseek-" + UUID.randomUUID(), taskId, prUrl),
+                "Falsification: worker/<otherTaskId> must be rejected even when recordedPrUrl matches");
+        assertFalse(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                spoofedOtherTaskPr, "local-agy-" + UUID.randomUUID(), taskId, prUrl),
+                "Falsification: local-agy cross-task spoof must be rejected");
+
+        // Non-worker branch with sovereign session must be rejected
+        var manualBranchPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 19, "Manual PR", "feature/manual-edit", "human",
+                false, "main", false, Instant.now());
+        assertFalse(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                manualBranchPr, "deepseek-" + UUID.randomUUID(), taskId, prUrl));
+
+        // Gate 25-3: Legacy Jules compatibility + Closeout exclusion
+        var legacyJulesPr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/org/repo/pull/21", 21, "Legacy task",
+                "jules/sessions-12568286363758467645-schema", "jules",
+                false, "main", false, Instant.now());
+        assertTrue(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                legacyJulesPr, "sessions/12568286363758467645", taskId, null));
+        assertFalse(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                ownWorkerPr, "sessions/12568286363758467645", taskId, prUrl),
+                "Legacy Jules session must not match sovereign worker/<taskId> branch");
+
+        var closeoutPr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/org/repo/pull/99", 99, "Closeout: integrate feature " + taskId + " into main",
+                "worker/" + taskId, "eneik-bot",
+                false, "main", false, Instant.now());
+        assertFalse(GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                closeoutPr, "deepseek-" + UUID.randomUUID(), taskId, closeoutPr.url()),
+                "Falsification: Closeout PR must always be excluded from task ownership");
+    }
 }

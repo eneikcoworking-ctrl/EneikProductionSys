@@ -391,4 +391,378 @@ class AutoMergeServiceFalsificationTest {
         assertFalse(service.belongsToActiveProject(activeReview),
                 "Falsification: review mapped to non-active project must return false to protect API budget");
     }
+
+    // =========================================================================
+    // 4. WO #25 (Mechanism #27, D003/D013/D008): SOVEREIGN OWNERSHIP GATE
+    // =========================================================================
+
+    @SuppressWarnings("rawtypes")
+    private java.net.http.HttpResponse mockHttpResponse(int statusCode, String body) {
+        java.net.http.HttpResponse response = mock(java.net.http.HttpResponse.class);
+        when(response.statusCode()).thenReturn(statusCode);
+        when(response.body()).thenReturn(body != null ? body : "");
+        when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(java.util.Map.of(), (a, b) -> true));
+        return response;
+    }
+
+    @Test
+    @DisplayName("Gate 25-1 (D003/D013): Sovereign worker/<taskId> PRs (deepseek & local-agy) pass ownership gate and merge")
+    void falsifyGate25_1_sovereignWorkerPrsPassOwnershipGateAndExecuteMerge() throws Exception {
+        for (String prefix : List.of("deepseek-", "local-agy-")) {
+            UUID projectId = UUID.randomUUID();
+            UUID taskId = UUID.randomUUID();
+            UUID sessionId = UUID.randomUUID();
+            int prNumber = prefix.startsWith("deepseek") ? 19 : 20;
+            String prUrl = "https://github.com/eneikdru/eneik-factory-v2/pull/" + prNumber;
+
+            ProjectEntity project = new ProjectEntity();
+            project.setId(projectId);
+            project.setStatus(ProjectStatus.active);
+            project.setRepositoryName("eneik-factory-v2");
+
+            TaskEntity task = new TaskEntity();
+            task.setId(taskId);
+            task.setProject(project);
+            task.setStatus(TaskStatus.review);
+
+            JulesSessionEntity session = new JulesSessionEntity();
+            session.setId(sessionId);
+            session.setTaskId(taskId);
+            session.setExternalSessionId(prefix + UUID.randomUUID());
+            session.setStatus("pr_opened");
+            session.setPrUrl(prUrl);
+
+            PrReviewEntity review = reviewWithStatus("success");
+            review.setJulesSessionId(sessionId);
+            review.setPrUrl(prUrl);
+
+            when(julesSessions.findById(sessionId)).thenReturn(Optional.of(session));
+            when(tasks.findById(taskId)).thenReturn(Optional.of(task));
+            when(settings.effectiveBoolean("github_enabled")).thenReturn(true);
+            when(settings.effectiveValue("github_token")).thenReturn("ghp_sovereign_token");
+
+            var allowedDecision = new OperationalPolicyService.OperationalDecision(
+                    projectId, OperationalAction.MERGE_PR, true, "OK", "ALLOWED", "Ready", List.of(), null);
+            when(operationalPolicyService.authorize(eq(projectId), eq(OperationalAction.MERGE_PR)))
+                    .thenReturn(allowedDecision);
+
+            var sovereignPr = new GitHubPullRequestService.GitHubPullRequest(
+                    prUrl, prNumber, "Implement sovereign task", "worker/" + taskId,
+                    "eneik-bot", false, "main", false, Instant.now());
+            when(gitHub.fetchPullRequestByNumber("eneikdru", "eneik-factory-v2", prNumber))
+                    .thenReturn(Optional.of(sovereignPr));
+            when(gitHub.mergeableState(project, prNumber))
+                    .thenReturn(Optional.of(new GitHubPullRequestService.MergeableState(true, "clean")));
+            when(gitHub.pullRequestChecks(project, prNumber))
+                    .thenReturn(new GitHubPullRequestService.PullRequestChecks(true, true, "success", "All green"));
+
+            java.net.http.HttpClient mockHttpClient = mock(java.net.http.HttpClient.class);
+            when(mockHttpClient.send(any(java.net.http.HttpRequest.class), any()))
+                    .thenAnswer(inv -> {
+                        java.net.http.HttpRequest req = inv.getArgument(0);
+                        if ("PUT".equals(req.method()) && req.uri().toString().endsWith("/pulls/" + prNumber + "/merge")) {
+                            return mockHttpResponse(200, "{\"merged\":true}");
+                        }
+                        return mockHttpResponse(200, "[{\"filename\":\"src/main/java/App.java\"}]");
+                    });
+            ReflectionTestUtils.setField(service, "sharedHttpClient", mockHttpClient);
+
+            service.executeMerge(review);
+
+            assertEquals("success", review.getCiStatus(),
+                    "Falsification (" + prefix + "): sovereign worker/<taskId> PR must NOT get owner_mismatch");
+            assertTrue(review.getMerged(),
+                    "Falsification (" + prefix + "): sovereign worker/<taskId> PR must complete merge");
+            verify(mockHttpClient).send(
+                    org.mockito.ArgumentMatchers.argThat(req ->
+                            "PUT".equals(req.method()) && req.uri().toString().endsWith("/pulls/" + prNumber + "/merge")),
+                    any());
+        }
+    }
+
+    @Test
+    @DisplayName("Gate 25-2 (D006/D003): Cross-task spoof worker/<otherTaskId> is rejected with owner_mismatch and never merged")
+    void falsifyGate25_2_crossTaskSpoofIsRejectedWithOwnerMismatchAndNeverMerged() throws Exception {
+        UUID projectId = UUID.randomUUID();
+        UUID taskId = UUID.randomUUID();
+        UUID otherTaskId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        String prUrl = "https://github.com/eneikdru/eneik-factory-v2/pull/25";
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(projectId);
+        project.setStatus(ProjectStatus.active);
+        project.setRepositoryName("eneik-factory-v2");
+
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setProject(project);
+        task.setStatus(TaskStatus.review);
+
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(sessionId);
+        session.setTaskId(taskId);
+        session.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        session.setStatus("pr_opened");
+        // Even if session.prUrl was corrupted/spoofed to point to PR #25, branch worker/<otherTaskId> MUST fail closed!
+        session.setPrUrl(prUrl);
+
+        PrReviewEntity review = reviewWithStatus("success");
+        review.setJulesSessionId(sessionId);
+        review.setPrUrl(prUrl);
+
+        when(julesSessions.findById(sessionId)).thenReturn(Optional.of(session));
+        when(tasks.findById(taskId)).thenReturn(Optional.of(task));
+        when(settings.effectiveBoolean("github_enabled")).thenReturn(true);
+        when(settings.effectiveValue("github_token")).thenReturn("ghp_sovereign_token");
+
+        var allowedDecision = new OperationalPolicyService.OperationalDecision(
+                projectId, OperationalAction.MERGE_PR, true, "OK", "ALLOWED", "Ready", List.of(), null);
+        when(operationalPolicyService.authorize(eq(projectId), eq(OperationalAction.MERGE_PR)))
+                .thenReturn(allowedDecision);
+
+        var spoofedPr = new GitHubPullRequestService.GitHubPullRequest(
+                prUrl, 25, "Spoofed cross-task PR", "worker/" + otherTaskId,
+                "eneik-bot", false, "main", false, Instant.now());
+        when(gitHub.fetchPullRequestByNumber("eneikdru", "eneik-factory-v2", 25))
+                .thenReturn(Optional.of(spoofedPr));
+
+        java.net.http.HttpClient mockHttpClient = mock(java.net.http.HttpClient.class);
+        var filesResponse = mockHttpResponse(200, "[{\"filename\":\"src/main/java/App.java\"}]");
+        when(mockHttpClient.send(any(java.net.http.HttpRequest.class), any()))
+                .thenReturn(filesResponse);
+        ReflectionTestUtils.setField(service, "sharedHttpClient", mockHttpClient);
+
+        service.executeMerge(review);
+
+        assertEquals("owner_mismatch", review.getCiStatus(),
+                "Falsification: cross-task worker/<otherTaskId> spoof must be marked owner_mismatch");
+        assertFalse(review.getMerged(),
+                "Falsification: cross-task spoof must never be merged");
+        verify(gitHub, never()).pullRequestChecks(any(), eq(25));
+        verify(mockHttpClient, never()).send(
+                org.mockito.ArgumentMatchers.argThat(req -> "PUT".equals(req.method())),
+                any());
+    }
+
+    @Test
+    @DisplayName("Gate 25-3 (D003/D008): Legacy Jules token merge, sovereign findMatchingSession, and merged reconciliation with closeout exclusion")
+    void falsifyGate25_3_legacyJulesCompatibilitySovereignMatchingAndReconcileCloseoutExclusion() throws Exception {
+        UUID projectId = UUID.randomUUID();
+        UUID taskId = UUID.randomUUID();
+        UUID otherTaskId = UUID.randomUUID();
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(projectId);
+        project.setStatus(ProjectStatus.active);
+        project.setRepositoryName("eneik-factory-v2");
+
+        // Part A: findMatchingSession selects active/latest sovereign session for worker/<taskId> and rejects spoof
+        JulesSessionEntity failedOld = new JulesSessionEntity();
+        failedOld.setId(UUID.randomUUID());
+        failedOld.setTaskId(taskId);
+        failedOld.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        failedOld.setStatus("failed");
+        failedOld.setCreatedAt(Instant.parse("2026-11-30T01:00:00Z"));
+
+        JulesSessionEntity activeNew = new JulesSessionEntity();
+        activeNew.setId(UUID.randomUUID());
+        activeNew.setTaskId(taskId);
+        activeNew.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        activeNew.setStatus("pr_opened");
+        activeNew.setPrUrl("https://github.com/eneikdru/eneik-factory-v2/pull/18");
+        activeNew.setCreatedAt(Instant.parse("2026-11-30T02:00:00Z"));
+
+        var sovereignOpenPr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/eneikdru/eneik-factory-v2/pull/18", 18,
+                "Implement feature", "worker/" + taskId, "eneik-bot",
+                false, "main", false, Instant.now());
+        var matched = service.findMatchingSession(List.of(failedOld, activeNew), sovereignOpenPr);
+        assertEquals(activeNew.getId(), matched.getId(),
+                "findMatchingSession must pick active/latest sovereign session for worker/<taskId>");
+
+        var crossTaskOpenPr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/eneikdru/eneik-factory-v2/pull/18", 18,
+                "Spoof", "worker/" + otherTaskId, "eneik-bot",
+                false, "main", false, Instant.now());
+        assertThat(service.findMatchingSession(List.of(failedOld, activeNew), crossTaskOpenPr))
+                .as("findMatchingSession must reject cross-task worker/<otherTaskId> even when prUrl collides")
+                .isNull();
+
+        // Part B: reconcileMergedGitHubPullRequests reconciles merged sovereign worker/<taskId> PR
+        // and still strictly excludes Closeout PRs
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setProject(project);
+        task.setStatus(TaskStatus.pending_review);
+
+        JulesSessionEntity unrecordedSovereign = new JulesSessionEntity();
+        unrecordedSovereign.setId(UUID.randomUUID());
+        unrecordedSovereign.setTaskId(taskId);
+        unrecordedSovereign.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        unrecordedSovereign.setStatus("running");
+        unrecordedSovereign.setPrUrl(null);
+        unrecordedSovereign.setCreatedAt(Instant.parse("2026-11-30T02:10:00Z"));
+
+        var mergedCloseoutPr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/eneikdru/eneik-factory-v2/pull/30", 30,
+                "Closeout: integrate feature " + taskId + " into main", "worker/" + taskId, "eneik-bot",
+                true, "main", true, Instant.now());
+        var mergedSovereignPr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/eneikdru/eneik-factory-v2/pull/31", 31,
+                "Sovereign implementation", "worker/" + taskId, "eneik-bot",
+                true, "main", true, Instant.now());
+
+        when(settings.effectiveBoolean("github_enabled")).thenReturn(true);
+        when(projects.findByStatusOrderByCreatedAtDesc(ProjectStatus.active)).thenReturn(List.of(project));
+        when(projects.findByStatusOrderByCreatedAtDesc(ProjectStatus.stalled)).thenReturn(List.of());
+        when(gitHub.pullRequestSnapshot(project)).thenReturn(new GitHubPullRequestService.PullRequestSnapshot(
+                true, "eneikdru", "eneik-factory-v2", List.of(), List.of(mergedCloseoutPr, mergedSovereignPr), ""));
+        when(julesSessions.findByPrUrlIn(any())).thenReturn(List.of());
+        when(tasks.findByProjectIdOrderByCreatedAtDesc(projectId)).thenReturn(List.of(task));
+        when(julesSessions.findByTaskId(taskId)).thenReturn(List.of(failedOld, unrecordedSovereign));
+        when(prReviews.findByJulesSessionIdIsNotNull()).thenReturn(List.of());
+
+        service.reconcileMergedGitHubPullRequests();
+
+        // Must attribute mergedSovereignPr (#31), NOT mergedCloseoutPr (#30), to unrecordedSovereign via PrReviewEntity
+        var reviewCaptor = org.mockito.ArgumentCaptor.forClass(PrReviewEntity.class);
+        verify(prReviews).save(reviewCaptor.capture());
+        PrReviewEntity reconciledReview = reviewCaptor.getValue();
+        assertEquals(unrecordedSovereign.getId(), reconciledReview.getJulesSessionId(),
+                "reconcileMergedGitHubPullRequests must attribute merged sovereign PR to active/latest session");
+        assertEquals(mergedSovereignPr.url(), reconciledReview.getPrUrl(),
+                "reconcileMergedGitHubPullRequests must match merged sovereign worker/<taskId> and skip Closeout PR");
+        assertTrue(reconciledReview.getMerged());
+
+        // Part C: Legacy Jules token PR continues to pass executeMerge ownership gate
+        UUID legacyTaskId = UUID.randomUUID();
+        UUID legacySessionId = UUID.randomUUID();
+        TaskEntity legacyTask = new TaskEntity();
+        legacyTask.setId(legacyTaskId);
+        legacyTask.setProject(project);
+        legacyTask.setStatus(TaskStatus.review);
+
+        JulesSessionEntity legacySession = new JulesSessionEntity();
+        legacySession.setId(legacySessionId);
+        legacySession.setTaskId(legacyTaskId);
+        legacySession.setExternalSessionId("sessions/12568286363758467645");
+        legacySession.setStatus("pr_opened");
+
+        PrReviewEntity legacyReview = reviewWithStatus("success");
+        legacyReview.setJulesSessionId(legacySessionId);
+        legacyReview.setPrUrl("https://github.com/eneikdru/eneik-factory-v2/pull/40");
+
+        when(julesSessions.findById(legacySessionId)).thenReturn(Optional.of(legacySession));
+        when(tasks.findById(legacyTaskId)).thenReturn(Optional.of(legacyTask));
+        when(settings.effectiveValue("github_token")).thenReturn("ghp_legacy_token");
+        var allowedDecision = new OperationalPolicyService.OperationalDecision(
+                projectId, OperationalAction.MERGE_PR, true, "OK", "ALLOWED", "Ready", List.of(), null);
+        when(operationalPolicyService.authorize(eq(projectId), eq(OperationalAction.MERGE_PR)))
+                .thenReturn(allowedDecision);
+        var legacyPr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/eneikdru/eneik-factory-v2/pull/40", 40,
+                "Legacy Jules change", "jules/sessions-12568286363758467645-schema", "jules",
+                false, "main", false, Instant.now());
+        when(gitHub.fetchPullRequestByNumber("eneikdru", "eneik-factory-v2", 40))
+                .thenReturn(Optional.of(legacyPr));
+        when(gitHub.mergeableState(project, 40))
+                .thenReturn(Optional.of(new GitHubPullRequestService.MergeableState(true, "clean")));
+        when(gitHub.pullRequestChecks(project, 40))
+                .thenReturn(new GitHubPullRequestService.PullRequestChecks(true, true, "success", "All green"));
+
+        java.net.http.HttpClient legacyHttpClient = mock(java.net.http.HttpClient.class);
+        when(legacyHttpClient.send(any(java.net.http.HttpRequest.class), any()))
+                .thenAnswer(inv -> {
+                    java.net.http.HttpRequest req = inv.getArgument(0);
+                    if ("PUT".equals(req.method())) {
+                        return mockHttpResponse(200, "{\"merged\":true}");
+                    }
+                    return mockHttpResponse(200, "[{\"filename\":\"src/main/java/Legacy.java\"}]");
+                });
+        ReflectionTestUtils.setField(service, "sharedHttpClient", legacyHttpClient);
+
+        service.executeMerge(legacyReview);
+
+        assertEquals("success", legacyReview.getCiStatus());
+        assertTrue(legacyReview.getMerged(),
+                "Falsification: legacy Jules session token branch must remain 100% compatible");
+    }
+
+    @Test
+    @DisplayName("Gate 25-1/25-2 Self-Heal (D013): Stale owner_mismatch on valid worker/<taskId> recovers while cross-task spoof stays terminal")
+    void falsifyStaleOwnerMismatchReconciliation_recoversSovereignPrAndKeepsCrossTaskSpoofTerminal() {
+        UUID projectId = UUID.randomUUID();
+        UUID validTaskId = UUID.randomUUID();
+        UUID spoofedTaskId = UUID.randomUUID();
+        UUID otherTaskId = UUID.randomUUID();
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(projectId);
+        project.setStatus(ProjectStatus.active);
+        project.setRepositoryName("eneik-factory-v2");
+
+        TaskEntity validTask = new TaskEntity();
+        validTask.setId(validTaskId);
+        validTask.setProject(project);
+        validTask.setStatus(TaskStatus.review);
+
+        TaskEntity spoofedTask = new TaskEntity();
+        spoofedTask.setId(spoofedTaskId);
+        spoofedTask.setProject(project);
+        spoofedTask.setStatus(TaskStatus.review);
+
+        JulesSessionEntity validSession = new JulesSessionEntity();
+        validSession.setId(UUID.randomUUID());
+        validSession.setTaskId(validTaskId);
+        validSession.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        validSession.setStatus("pr_opened");
+        validSession.setPrUrl("https://github.com/eneikdru/eneik-factory-v2/pull/19");
+
+        JulesSessionEntity spoofedSession = new JulesSessionEntity();
+        spoofedSession.setId(UUID.randomUUID());
+        spoofedSession.setTaskId(spoofedTaskId);
+        spoofedSession.setExternalSessionId("deepseek-" + UUID.randomUUID());
+        spoofedSession.setStatus("pr_opened");
+        spoofedSession.setPrUrl("https://github.com/eneikdru/eneik-factory-v2/pull/29");
+
+        PrReviewEntity validReview = reviewWithStatus("owner_mismatch");
+        validReview.setJulesSessionId(validSession.getId());
+        validReview.setPrUrl(validSession.getPrUrl());
+
+        PrReviewEntity spoofedReview = reviewWithStatus("owner_mismatch");
+        spoofedReview.setJulesSessionId(spoofedSession.getId());
+        spoofedReview.setPrUrl(spoofedSession.getPrUrl());
+
+        var validOpenPr = new GitHubPullRequestService.GitHubPullRequest(
+                validSession.getPrUrl(), 19, "Sovereign PR", "worker/" + validTaskId,
+                "eneik-bot", false, "main", false, Instant.now());
+        var spoofedOpenPr = new GitHubPullRequestService.GitHubPullRequest(
+                spoofedSession.getPrUrl(), 29, "Spoof PR", "worker/" + otherTaskId,
+                "eneik-bot", false, "main", false, Instant.now());
+
+        when(settings.effectiveBoolean("github_enabled")).thenReturn(true);
+        when(projects.findByStatusOrderByCreatedAtDesc(ProjectStatus.active)).thenReturn(List.of(project));
+        when(projects.findByStatusOrderByCreatedAtDesc(ProjectStatus.stalled)).thenReturn(List.of());
+        when(gitHub.pullRequestSnapshot(project)).thenReturn(new GitHubPullRequestService.PullRequestSnapshot(
+                true, "eneikdru", "eneik-factory-v2", List.of(validOpenPr, spoofedOpenPr), List.of(), ""));
+        when(julesSessions.findByPrUrlIn(any())).thenReturn(List.of(validSession, spoofedSession));
+        when(tasks.findById(validTaskId)).thenReturn(Optional.of(validTask));
+        when(tasks.findById(spoofedTaskId)).thenReturn(Optional.of(spoofedTask));
+        when(prReviews.existsByJulesSessionId(validSession.getId())).thenReturn(true);
+        when(prReviews.existsByJulesSessionId(spoofedSession.getId())).thenReturn(true);
+        when(prReviews.findByJulesSessionId(validSession.getId())).thenReturn(List.of(validReview));
+        when(prReviews.findByJulesSessionId(spoofedSession.getId())).thenReturn(List.of(spoofedReview));
+        when(gitHub.pullRequestChecks(project, 19))
+                .thenReturn(new GitHubPullRequestService.PullRequestChecks(true, true, "success", "All green"));
+
+        service.reconcileOpenGitHubPullRequests();
+
+        assertEquals("success", validReview.getCiStatus(),
+                "Stale owner_mismatch on valid sovereign worker/<taskId> must self-heal to real CI status");
+        assertEquals("owner_mismatch", spoofedReview.getCiStatus(),
+                "Genuine cross-task spoof worker/<otherTaskId> must remain terminal owner_mismatch");
+        verify(prReviews).save(validReview);
+        verify(prReviews, never()).save(spoofedReview);
+    }
 }

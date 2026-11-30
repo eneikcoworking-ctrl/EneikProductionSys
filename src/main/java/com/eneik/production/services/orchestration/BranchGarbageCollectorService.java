@@ -37,8 +37,6 @@ public class BranchGarbageCollectorService {
     // Same trust-window concept JulesDispatchService's own stall detection uses (DAVIDSON_TRUST_WINDOW_MINUTES)
     // - reused here rather than inventing a second number for "how long is silence before we distrust it".
     private static final int STALENESS_TRUST_WINDOW_MINUTES = 60;
-    private static final java.util.regex.Pattern UUID_PATTERN =
-            java.util.regex.Pattern.compile("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})");
     private static final java.util.Set<String> ACTIVE_SESSION_STATUSES =
             java.util.Set.of("running", "queued", "revising", "pr_opened", "stuck");
     private static final java.util.Set<TaskStatus> PROTECTED_SOVEREIGN_TASK_STATUSES =
@@ -268,7 +266,7 @@ public class BranchGarbageCollectorService {
             // carries `deepseek-<uuid>` / `local-agy-<uuid>`, so legacy `matchesSessionToken` alone falsely
             // destroyed live sovereign PRs seconds after opening.
             Optional<JulesSessionEntity> sessionOpt = findOwningSession(pr, projectSessions);
-            UUID workerTaskId = extractUuidFromHeadRef(headRef);
+            UUID workerTaskId = GitHubPullRequestService.extractUuidFromHeadRef(headRef);
 
             TaskEntity task = null;
             if (sessionOpt.isPresent()) {
@@ -455,14 +453,14 @@ public class BranchGarbageCollectorService {
             return byLegacyToken;
         }
 
-        // 3. Sovereign session token match (e.g. externalSessionId = "local-agy-<uuid>" / "deepseek-<uuid>"
+        // 3. Sovereign session token match (e.g. externalSessionId = "local-agy-<uuid>" / "deepseek-<uuid>" / "sovereign-<uuid>"
         //    against headRef = "worker/<uuid>")
         String headRef = pr.headRef();
         if (headRef != null && !headRef.isBlank()) {
             Optional<JulesSessionEntity> bySovereignToken = sessions.stream()
                     .filter(s -> s != null && s.getExternalSessionId() != null && !s.getExternalSessionId().isBlank())
                     .filter(s -> {
-                        String sovereignToken = extractSovereignSessionToken(s.getExternalSessionId());
+                        String sovereignToken = GitHubPullRequestService.extractSovereignSessionToken(s.getExternalSessionId());
                         return sovereignToken != null && headRef.contains(sovereignToken);
                     })
                     .max(sessionPreference);
@@ -472,7 +470,7 @@ public class BranchGarbageCollectorService {
         }
 
         // 4. Sovereign worker branch `worker/<taskId>` (or embedded task UUID) matched against session.taskId
-        UUID workerTaskId = extractUuidFromHeadRef(headRef);
+        UUID workerTaskId = GitHubPullRequestService.extractUuidFromHeadRef(headRef);
         if (workerTaskId != null) {
             return sessions.stream()
                     .filter(s -> s != null && workerTaskId.equals(s.getTaskId()))
@@ -491,51 +489,15 @@ public class BranchGarbageCollectorService {
         }
         String externalId = session.getExternalSessionId();
         if (externalId != null && !externalId.isBlank()) {
-            String token = externalId.startsWith("sessions/") ? externalId.substring("sessions/".length()) : externalId;
+            String token = GitHubPullRequestService.extractCanonicalSessionToken(externalId);
             if (!token.isBlank() && branchName.contains(token)) {
                 return true;
             }
-            String sovereignToken = extractSovereignSessionToken(externalId);
+            String sovereignToken = GitHubPullRequestService.extractSovereignSessionToken(externalId);
             if (sovereignToken != null && branchName.contains(sovereignToken)) {
                 return true;
             }
         }
         return session.getTaskId() != null && branchName.equals("worker/" + session.getTaskId());
-    }
-
-    private static String extractSovereignSessionToken(String externalSessionId) {
-        if (externalSessionId == null || externalSessionId.isBlank()) {
-            return null;
-        }
-        String trimmed = externalSessionId.trim();
-        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
-        String suffix = null;
-        if (lower.startsWith("local-agy-")) {
-            suffix = trimmed.substring("local-agy-".length()).trim();
-        } else if (lower.startsWith("deepseek-")) {
-            suffix = trimmed.substring("deepseek-".length()).trim();
-        }
-        return (suffix != null && suffix.length() >= 8) ? suffix : null;
-    }
-
-    private static UUID extractUuidFromHeadRef(String headRef) {
-        if (headRef == null || headRef.isBlank()) {
-            return null;
-        }
-        if (headRef.startsWith("worker/")) {
-            String suffix = headRef.substring("worker/".length()).trim();
-            try {
-                return UUID.fromString(suffix);
-            } catch (IllegalArgumentException ignored) {
-            }
-        }
-        java.util.regex.Matcher matcher = UUID_PATTERN.matcher(headRef);
-        if (matcher.find()) {
-            try {
-                return UUID.fromString(matcher.group(1));
-            } catch (IllegalArgumentException ignored) {
-            }
-        }
-        return null;
     }
 }

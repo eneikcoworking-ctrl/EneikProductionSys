@@ -1013,26 +1013,36 @@ public class AutoMergeService {
     private static final java.util.Set<String> TERMINAL_SESSION_STATUSES = java.util.Set.of(
             "closed_terminal_task", "closed_no_code", "cancelled", "failed", "closed");
 
-    private com.eneik.production.models.persistence.JulesSessionEntity findMatchingSession(
+    com.eneik.production.models.persistence.JulesSessionEntity findMatchingSession(
             List<com.eneik.production.models.persistence.JulesSessionEntity> projectSessions,
             GitHubPullRequestService.GitHubPullRequest pr) {
+        if (projectSessions == null || projectSessions.isEmpty() || pr == null || GitHubPullRequestService.isCloseoutPr(pr)) {
+            return null;
+        }
+        String prUrl = pr.url();
+        java.util.Comparator<com.eneik.production.models.persistence.JulesSessionEntity> sessionOrder =
+                java.util.Comparator
+                        .comparing((com.eneik.production.models.persistence.JulesSessionEntity s) ->
+                                isDelimitedTokenMatch(pr.headRef(), s.getExternalSessionId()) ? 0 : 1)
+                        .thenComparing(s -> TERMINAL_SESSION_STATUSES.contains(s.getStatus()) ? 1 : 0)
+                        .thenComparing(s -> (prUrl != null && !prUrl.isBlank() && prUrl.equals(s.getPrUrl())) ? 0 : 1)
+                        .thenComparing(com.eneik.production.models.persistence.JulesSessionEntity::getCreatedAt,
+                                java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder()));
+
         List<com.eneik.production.models.persistence.JulesSessionEntity> candidates = projectSessions.stream()
-                .filter(session -> GitHubPullRequestService.matchesSessionToken(pr, session.getExternalSessionId()))
+                .filter(session -> session != null && GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                        pr, session.getExternalSessionId(), session.getTaskId(), session.getPrUrl()))
                 .toList();
         if (!candidates.isEmpty()) {
-            return candidates.stream()
-                    .min(java.util.Comparator
-                            .comparing((com.eneik.production.models.persistence.JulesSessionEntity s) ->
-                                    isDelimitedTokenMatch(pr.headRef(), s.getExternalSessionId()) ? 0 : 1)
-                            .thenComparing(s -> TERMINAL_SESSION_STATUSES.contains(s.getStatus()) ? 1 : 0)
-                            .thenComparing(com.eneik.production.models.persistence.JulesSessionEntity::getCreatedAt,
-                                    java.util.Comparator.reverseOrder()))
-                    .orElse(null);
+            return candidates.stream().min(sessionOrder).orElse(null);
         }
-        for (com.eneik.production.models.persistence.JulesSessionEntity session : projectSessions) {
-            if (pr.url().equals(session.getPrUrl())) {
-                return session;
-            }
+        if (prUrl != null && !prUrl.isBlank()) {
+            java.util.UUID workerBranchTaskId = GitHubPullRequestService.extractWorkerBranchTaskId(pr.headRef());
+            return projectSessions.stream()
+                    .filter(session -> session != null && prUrl.equals(session.getPrUrl()))
+                    .filter(session -> workerBranchTaskId == null || workerBranchTaskId.equals(session.getTaskId()))
+                    .min(sessionOrder)
+                    .orElse(null);
         }
         return null;
     }
@@ -1041,8 +1051,7 @@ public class AutoMergeService {
         if (headRef == null || externalSessionId == null) {
             return false;
         }
-        String token = externalSessionId.startsWith("sessions/")
-                ? externalSessionId.substring("sessions/".length()) : externalSessionId;
+        String token = GitHubPullRequestService.extractCanonicalSessionToken(externalSessionId);
         if (token.isBlank()) {
             return false;
         }
@@ -1190,12 +1199,14 @@ public class AutoMergeService {
             if (rejectByFactoryPokaYoke(review, reviewTask, reviewSession, pullRequestTarget, githubPr)) {
                 return;
             }
-            if (!GitHubPullRequestService.matchesSessionToken(githubPr, reviewSession.getExternalSessionId())) {
+            java.util.UUID owningTaskId = reviewTask != null ? reviewTask.getId() : reviewSession.getTaskId();
+            if (!GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                    githubPr, reviewSession.getExternalSessionId(), owningTaskId, reviewSession.getPrUrl())) {
                 review.setCiStatus("owner_mismatch");
                 prReviewRepository.save(review);
-                log.warn("AutoMergeService: Refusing to merge PR {} because branch {} does not contain Jules session token {}",
+                log.warn("AutoMergeService: Refusing to merge PR {} because branch {} does not match session {} or sovereign task {}",
                         review.getPrUrl(), githubPr == null ? "<unavailable>" : githubPr.headRef(),
-                        reviewSession.getExternalSessionId());
+                        reviewSession.getExternalSessionId(), owningTaskId);
                 return;
             }
             // A conflicted PR must reach conflict resolution BEFORE the CI gate, because the conflict is
@@ -2163,8 +2174,23 @@ public class AutoMergeService {
                 List<com.eneik.production.models.persistence.TaskEntity> allProjectTasks =
                         taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
                 for (com.eneik.production.models.persistence.TaskEntity task : allProjectTasks) {
-                    for (com.eneik.production.models.persistence.JulesSessionEntity session
-                            : julesSessionRepository.findByTaskId(task.getId())) {
+                    List<com.eneik.production.models.persistence.JulesSessionEntity> taskSessions =
+                            julesSessionRepository.findByTaskId(task.getId());
+                    if (taskSessions == null || taskSessions.isEmpty()) {
+                        continue;
+                    }
+                    java.util.Set<String> alreadyAttributedMergedUrls = taskSessions.stream()
+                            .map(com.eneik.production.models.persistence.JulesSessionEntity::getPrUrl)
+                            .filter(url -> url != null && mergedPrUrls.contains(url))
+                            .collect(java.util.stream.Collectors.toSet());
+                    List<com.eneik.production.models.persistence.JulesSessionEntity> orderedSessions = taskSessions.stream()
+                            .sorted(java.util.Comparator
+                                    .comparing((com.eneik.production.models.persistence.JulesSessionEntity s) ->
+                                            TERMINAL_SESSION_STATUSES.contains(s.getStatus()) ? 1 : 0)
+                                    .thenComparing(com.eneik.production.models.persistence.JulesSessionEntity::getCreatedAt,
+                                            java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder())))
+                            .toList();
+                    for (com.eneik.production.models.persistence.JulesSessionEntity session : orderedSessions) {
                         if (session.getExternalSessionId() == null || session.getExternalSessionId().isBlank()) {
                             continue;
                         }
@@ -2178,9 +2204,14 @@ public class AutoMergeService {
                                 // a matching Closeout PR (empty, unrelated event) can overwrite a task's
                                 // already-correct hasCode=true evidence with hasCode=false.
                                 .filter(pr -> !GitHubPullRequestService.isCloseoutPr(pr))
-                                .filter(pr -> GitHubPullRequestService.matchesSessionToken(pr, session.getExternalSessionId()))
+                                .filter(pr -> !alreadyAttributedMergedUrls.contains(pr.url()))
+                                .filter(pr -> GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                                        pr, session.getExternalSessionId(), task.getId(), session.getPrUrl()))
                                 .findFirst()
-                                .ifPresent(pr -> repairTaskForConfirmedMerge(task, session, pr.url()));
+                                .ifPresent(pr -> {
+                                    alreadyAttributedMergedUrls.add(pr.url());
+                                    repairTaskForConfirmedMerge(task, session, pr.url());
+                                });
                     }
                 }
             }
@@ -2245,6 +2276,9 @@ public class AutoMergeService {
             com.eneik.production.models.persistence.JulesSessionEntity session,
             GitHubPullRequestService.GitHubPullRequest openPr) {
         boolean reviewMissing = !prReviewRepository.existsByJulesSessionId(session.getId());
+        if (!reviewMissing) {
+            reconcileFalseOwnerMismatchReviews(project, task, session, openPr);
+        }
         boolean statusStale = !"pr_opened".equals(session.getStatus());
         if (!reviewMissing && !statusStale) {
             return;
@@ -2300,6 +2334,46 @@ public class AutoMergeService {
 
         log.info("Poka-yoke: reconciled open-but-unreconciled PR for task {} from PR {}; created review={}, corrected status={}",
                 task.getId(), openPr.url(), reviewMissing, statusStale);
+    }
+
+    /**
+     * Self-heals open sovereign PR reviews that were previously stamped {@code owner_mismatch} by the
+     * legacy token-only check, while leaving genuine cross-task {@code owner_mismatch} spoofs terminal.
+     */
+    private void reconcileFalseOwnerMismatchReviews(
+            com.eneik.production.models.persistence.ProjectEntity project,
+            com.eneik.production.models.persistence.TaskEntity task,
+            com.eneik.production.models.persistence.JulesSessionEntity session,
+            GitHubPullRequestService.GitHubPullRequest openPr) {
+        if (openPr == null || session == null || task == null) {
+            return;
+        }
+        List<PrReviewEntity> sessionReviews = prReviewRepository.findByJulesSessionId(session.getId());
+        if (sessionReviews == null || sessionReviews.isEmpty()) {
+            return;
+        }
+        for (PrReviewEntity existing : sessionReviews) {
+            if (existing == null || Boolean.TRUE.equals(existing.getMerged())) {
+                continue;
+            }
+            if (!"owner_mismatch".equalsIgnoreCase(existing.getCiStatus())) {
+                continue;
+            }
+            if (existing.getPrUrl() != null && !existing.getPrUrl().equals(openPr.url())) {
+                continue;
+            }
+            if (!GitHubPullRequestService.matchesSessionOrSovereignTaskOwnership(
+                    openPr, session.getExternalSessionId(), task.getId(), session.getPrUrl())) {
+                continue;
+            }
+            var checks = gitHubPullRequestService.pullRequestChecks(project, openPr.number());
+            String nextStatus = (checks != null && checks.status() != null && !checks.status().isBlank())
+                    ? checks.status() : "pending";
+            existing.setCiStatus(nextStatus);
+            prReviewRepository.save(existing);
+            log.info("AutoMergeService: Reconciled stale owner_mismatch for sovereign PR {} (branch {}, task {}) -> ciStatus={}",
+                    openPr.url(), openPr.headRef(), task.getId(), nextStatus);
+        }
     }
 
     /**
