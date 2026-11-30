@@ -757,4 +757,203 @@ class DeepSeekWorktreeExecutionEngineTest {
                 repoFiles,
                 List.of("scripts/")));
     }
+
+    @Test
+    @DisplayName("applyPatches search-block failure rolls back worktree, feeds reflection feedback, and recovers on next draft")
+    void patchApplySearchBlockFailureRollsBackAndRecoversOnNextDraft(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of("pom.xml", "src/main/java/App.java"));
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("pom.xml"));
+
+        PatchOperation badPatch = new PatchOperation("pom.xml", "MODIFY", "PATCH_BLOCKS", null, List.of());
+        PatchOperation goodPatch = new PatchOperation("pom.xml", "MODIFY", "FULL_CONTENT", "<project/>", List.of());
+        DeepSeekResponse draft1 = new DeepSeekResponse(
+                "Update pom", "draft 1", ScopeStatus.SUFFICIENT, List.of(),
+                List.of(badPatch), 100, 50, 20, "deepseek-chat", "{\"draft\":1}");
+        DeepSeekResponse draft2 = new DeepSeekResponse(
+                "Update pom full", "draft 2", ScopeStatus.SUFFICIENT, List.of(),
+                List.of(goodPatch), 120, 60, 30, "deepseek-chat", "{\"draft\":2}");
+
+        ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
+        when(mockClient.generateSolution(any(), any(), any(), feedbackCaptor.capture()))
+                .thenReturn(draft1, draft2);
+
+        doThrow(new IllegalArgumentException("Search block not found in file 'pom.xml': [<version>0.0.1</version>]"))
+                .doNothing()
+                .when(mockWorktreeManager).applyPatches(eq(tempDir), any());
+
+        when(mockVerifier.runVerification(any(), any())).thenReturn(VerificationResult.success("BUILD SUCCESS"));
+        when(mockPrService.createPullRequest(any(), any(), any(), any(), any())).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/30", 30, "feat", "worker/t", "bot", false, "main", false, null)));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Update pom.xml");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertTrue(result.success(), "Draft #2 must recover after draft #1 applyPatches failure; got: " + result.errorMessage());
+        assertEquals("https://github.com/eneikdru/eneik-factory-v2/pull/30", result.prUrl());
+        verify(mockEnforcer, times(1)).rollbackWorktree(tempDir);
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockVerifier, times(1)).runVerification(tempDir, task);
+
+        List<String> feedbacks = feedbackCaptor.getAllValues();
+        assertNull(feedbacks.get(0));
+        assertNotNull(feedbacks.get(1));
+        assertTrue(feedbacks.get(1).contains("Search block not found in file 'pom.xml'"),
+                "Draft #2 reflection feedback must carry patch failure details");
+        assertTrue(feedbacks.get(1).contains("content"),
+                "Draft #2 reflection feedback must instruct fallback to full content replacement");
+    }
+
+    @Test
+    @DisplayName("Repeated identical applyPatches failure stops via Duhem-Quine anti-loop detector")
+    void repeatedIdenticalPatchApplyFailureTriggersDuhemQuineLoopAndStops(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        List<JulesSessionEntity> savedStates = new ArrayList<>();
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            savedStates.add(s);
+            return s;
+        });
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of("pom.xml"));
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("pom.xml"));
+
+        PatchOperation badPatch = new PatchOperation("pom.xml", "MODIFY", "PATCH_BLOCKS", null, List.of());
+        DeepSeekResponse repeatedDraft = new DeepSeekResponse(
+                "Update pom", "same draft", ScopeStatus.SUFFICIENT, List.of(),
+                List.of(badPatch), 100, 50, 20, "deepseek-chat", "{\"same\":true}");
+        when(mockClient.generateSolution(any(), any(), any(), any())).thenReturn(repeatedDraft);
+
+        doThrow(new IllegalArgumentException("Search block not found in file 'pom.xml': [<missing/>]"))
+                .when(mockWorktreeManager).applyPatches(eq(tempDir), any());
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Looping pom patch");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(BelnapStatus.FALSE, result.belnapStatus());
+        assertNull(result.prUrl());
+        assertTrue(result.errorMessage().startsWith("DUHEM_QUINE_LOOP_DETECTED"),
+                "Expected DUHEM_QUINE_LOOP_DETECTED, got: " + result.errorMessage());
+        assertTrue(result.errorMessage().contains("PATCH_APPLY_ERROR:"));
+        verify(mockEnforcer, times(2)).rollbackWorktree(tempDir);
+        verify(mockVerifier, never()).runVerification(any(), any());
+        verify(mockPrService, never()).createPullRequest(any(), any(), any(), any(), any());
+
+        JulesSessionEntity lastSaved = savedStates.get(savedStates.size() - 1);
+        assertEquals("closed_no_code", lastSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
+        assertTrue(lastSaved.getClosureReason().startsWith("DUHEM_QUINE_LOOP_DETECTED"));
+    }
+
+    @Test
+    @DisplayName("Exhausting all draft attempts on distinct applyPatches failures returns honest failed result with rollback")
+    void exhaustingAllDraftsOnPatchApplyFailuresReturnsHonestFailureWithRollback(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        List<JulesSessionEntity> savedStates = new ArrayList<>();
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            savedStates.add(s);
+            return s;
+        });
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of("pom.xml", "src/main/java/App.java"));
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("pom.xml", "src/main/java/App.java"));
+
+        DeepSeekResponse draft1 = new DeepSeekResponse(
+                "Attempt 1", "rat 1", ScopeStatus.SUFFICIENT, List.of(),
+                List.of(new PatchOperation("pom.xml", "MODIFY", "PATCH_BLOCKS", null, List.of())),
+                100, 50, 20, "deepseek-chat", "{\"attempt\":1}");
+        DeepSeekResponse draft2 = new DeepSeekResponse(
+                "Attempt 2", "rat 2", ScopeStatus.SUFFICIENT, List.of(),
+                List.of(new PatchOperation("src/main/java/App.java", "MODIFY", "PATCH_BLOCKS", null, List.of())),
+                110, 55, 25, "deepseek-chat", "{\"attempt\":2}");
+        when(mockClient.generateSolution(any(), any(), any(), any())).thenReturn(draft1, draft2);
+
+        doThrow(new IllegalArgumentException("Search block not found in file 'pom.xml': [<a/>]"))
+                .doThrow(new IllegalArgumentException("Search block not found in file 'src/main/java/App.java': [void old()]"))
+                .when(mockWorktreeManager).applyPatches(eq(tempDir), any());
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Exhausted patch attempts");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(BelnapStatus.FALSE, result.belnapStatus());
+        assertNull(result.prUrl());
+        assertTrue(result.errorMessage().startsWith("PATCH_APPLY_FAILED:"),
+                "Expected PATCH_APPLY_FAILED, got: " + result.errorMessage());
+        assertTrue(result.errorMessage().contains("Search block not found in file 'src/main/java/App.java'"));
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockEnforcer, times(2)).rollbackWorktree(tempDir);
+        verify(mockVerifier, never()).runVerification(any(), any());
+        verify(mockPrService, never()).createPullRequest(any(), any(), any(), any(), any());
+
+        JulesSessionEntity lastSaved = savedStates.get(savedStates.size() - 1);
+        assertEquals("closed_no_code", lastSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
+        assertTrue(lastSaved.getClosureReason().contains("Search block not found in file 'src/main/java/App.java'"));
+    }
 }

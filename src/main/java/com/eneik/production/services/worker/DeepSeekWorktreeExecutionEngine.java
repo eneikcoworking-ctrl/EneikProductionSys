@@ -10,6 +10,7 @@ import com.eneik.production.services.worker.deepseek.DeepSeekApiClient;
 import com.eneik.production.services.worker.deepseek.DeepSeekOutputTruncatedException;
 import com.eneik.production.services.worker.deepseek.DeepSeekQuotaExhaustedException;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
+import com.eneik.production.services.worker.deepseek.PatchOperation;
 import com.eneik.production.services.worker.deepseek.ScopeStatus;
 import com.eneik.production.services.worker.verification.DuhemQuineDetector;
 import com.eneik.production.services.worker.verification.LocalVerificationRunner;
@@ -190,6 +191,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
 
             // Multiple Drafts loop (base 2 attempts, bounded to <= 3 with at most 1 greenfield retry)
             String reflectionFeedback = null;
+            String failureReason = null;
             boolean success = false;
             String pullRequestUrl = null;
             boolean greenfieldRetryUsed = false;
@@ -283,8 +285,26 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                     return WorkerDispatchResult.failed(sessionId, reason, WorkerEngineType.DEEPSEEK_WORKTREE);
                 }
 
-                // Apply surgical patch
-                worktreeManager.applyPatches(worktreePath, response.files());
+                // Apply surgical patch with rollback and reflective retry on search-block mismatch
+                String patchError = applyPatchesWithRollback(worktreePath, response.files());
+                if (patchError != null) {
+                    String patchErrorSignature = "PATCH_APPLY_ERROR:" + truncateLogs(patchError, 200);
+                    log.warn("Task {}: draft #{}/{} failed to apply patches: {}",
+                            taskId, attempt, maxAttempts, patchError);
+                    if (antiLoopDetector.isLoopDetected(response.rawContent(), patchErrorSignature)) {
+                        log.warn("Task {}: Duhem-Quine semantic loop detected on patch apply. Aborting reflection.", taskId);
+                        failureReason = "DUHEM_QUINE_LOOP_DETECTED: " + patchErrorSignature;
+                        session.setClosureReason(failureReason);
+                        break;
+                    }
+                    failureReason = "PATCH_APPLY_FAILED: " + patchError;
+                    reflectionFeedback = "Patch application failed: " + patchError
+                            + "\nAdjust the search anchor to match the exact current file content from the repository context, "
+                            + "or provide a full file replacement (content) instead of a search_replace block.";
+                    session.setLastProgressAt(Instant.now());
+                    continue;
+                }
+                failureReason = null;
 
                 // Epistemic Pulse: RAZ_SCOPE_VERIFIED (Deontic Gate D006)
                 try {
@@ -388,14 +408,20 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                 log.info("DeepSeekWorktreeEngine: Task {} COMPLETED with PR: {}", taskId, pullRequestUrl);
                 return WorkerDispatchResult.completed(sessionId, session.getExternalSessionId(), WorkerEngineType.DEEPSEEK_WORKTREE, pullRequestUrl);
             } else {
+                String finalClosureReason = failureReason != null
+                        ? failureReason
+                        : "Failed Popperian severe tests after reflection";
+                String finalErrorMessage = failureReason != null
+                        ? failureReason
+                        : "Popperian severe test failed";
                 session.setStatus("closed_no_code");
                 session.setBelnapStatus(BelnapStatus.FALSE.name());
-                session.setClosureReason("Failed Popperian severe tests after reflection");
+                session.setClosureReason(finalClosureReason);
                 session.setClosedAt(Instant.now());
                 sessionRepository.save(session);
 
-                log.warn("DeepSeekWorktreeEngine: Task {} FALSIFIED after reflection", taskId);
-                return WorkerDispatchResult.failed(sessionId, "Popperian severe test failed", WorkerEngineType.DEEPSEEK_WORKTREE);
+                log.warn("DeepSeekWorktreeEngine: Task {} FALSIFIED after reflection ({})", taskId, finalClosureReason);
+                return WorkerDispatchResult.failed(sessionId, finalErrorMessage, WorkerEngineType.DEEPSEEK_WORKTREE);
             }
 
         } catch (DeepSeekQuotaExhaustedException e) {
@@ -721,6 +747,23 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             }
         }
         return new ArrayList<>(safe);
+    }
+
+    /**
+     * Applies candidate patches to the worktree and rolls back partial edits when patch application
+     * fails with {@link IllegalArgumentException} (for example, an unmatched search block).
+     *
+     * @return {@code null} when patches applied cleanly, or the patch failure message otherwise
+     */
+    private String applyPatchesWithRollback(Path worktreePath, List<PatchOperation> patches) throws IOException {
+        try {
+            worktreeManager.applyPatches(worktreePath, patches);
+            return null;
+        } catch (IllegalArgumentException e) {
+            fileScopeEnforcer.rollbackWorktree(worktreePath);
+            String message = e.getMessage();
+            return (message != null && !message.isBlank()) ? message : e.getClass().getSimpleName();
+        }
     }
 
     private String truncateLogs(String text, int maxLength) {
