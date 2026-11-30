@@ -3,14 +3,19 @@ package com.eneik.production.services.worker.deepseek;
 import com.eneik.production.models.persistence.AccountEntity;
 import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.services.settings.SystemSettingsService;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.io.ByteArrayOutputStream;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Flow;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -112,5 +117,160 @@ class DeepSeekApiClientTest {
         String authHeader = requestCaptor.getValue().headers().firstValue("Authorization").orElse("");
         assertEquals("Bearer sk-account-specific-deepseek", authHeader,
                 "Genuine DEEPSEEK account apiKey must be used for Authorization header");
+    }
+
+    @Test
+    @DisplayName("Gate 27-1 (D003): DeepSeekApiClient sends default max_tokens=8192, respects deepseek_max_tokens, and keeps cache prefix at offset 0")
+    void gate27_1_sendsExplicitMaxTokensAndRespectsSetting() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        HttpClient mockHttpClient = mock(HttpClient.class);
+        @SuppressWarnings("unchecked")
+        HttpResponse<String> mockResponse = mock(HttpResponse.class);
+        SystemSettingsService mockSettings = mock(SystemSettingsService.class);
+
+        when(mockSettings.effectiveValue("deepseek_base_url")).thenReturn("https://api.deepseek.com");
+        when(mockSettings.effectiveValue("deepseek_api_key")).thenReturn("sk-wo27-key");
+        when(mockResponse.statusCode()).thenReturn(200);
+        when(mockResponse.body()).thenReturn(VALID_RESPONSE_JSON);
+        doReturn(mockResponse).when(mockHttpClient).send(any(HttpRequest.class), any());
+
+        DeepSeekApiClient client = new DeepSeekApiClient(
+                mapper, new DeepSeekPatchParser(mapper), mockSettings, mockHttpClient);
+
+        TaskEntity task = new TaskEntity();
+        task.setTitle("Gate 27-1 task");
+        task.setCynefinDomain("clear");
+
+        // 1. Default max_tokens = 8192
+        when(mockSettings.effectiveValue("deepseek_max_tokens")).thenReturn(null);
+        client.generateSolution(task, "", null, null);
+
+        // 2. Invalid/non-positive setting falls back to 8192
+        when(mockSettings.effectiveValue("deepseek_max_tokens")).thenReturn("-100");
+        client.generateSolution(task, "", null, null);
+
+        // 3. Valid custom setting = 6144
+        when(mockSettings.effectiveValue("deepseek_max_tokens")).thenReturn("6144");
+        client.generateSolution(task, "", null, null);
+
+        ArgumentCaptor<HttpRequest> requestCaptor = ArgumentCaptor.forClass(HttpRequest.class);
+        verify(mockHttpClient, times(3)).send(requestCaptor.capture(), any());
+
+        JsonNode payloadDefault = mapper.readTree(readRequestBody(requestCaptor.getAllValues().get(0)));
+        assertEquals(8192, payloadDefault.path("max_tokens").asInt());
+        String systemPrompt = payloadDefault.path("messages").path(0).path("content").asText();
+        assertTrue(systemPrompt.startsWith(DeepSeekApiClient.getOntologicalCachePrefix()),
+                "BARCAN_TAG_ONTOLOGICAL_CACHE_PREFIX must stay byte-for-byte at offset 0");
+
+        JsonNode payloadInvalid = mapper.readTree(readRequestBody(requestCaptor.getAllValues().get(1)));
+        assertEquals(8192, payloadInvalid.path("max_tokens").asInt());
+
+        JsonNode payloadCustom = mapper.readTree(readRequestBody(requestCaptor.getAllValues().get(2)));
+        assertEquals(6144, payloadCustom.path("max_tokens").asInt());
+    }
+
+    @Test
+    @DisplayName("Gate 27-2 (D003/D008): DeepSeekApiClient throws DeepSeekOutputTruncatedException on finish_reason=length and on JsonEOFException")
+    void gate27_2_detectsFinishReasonLengthAndJsonEofTruncation() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        HttpClient mockHttpClient = mock(HttpClient.class);
+        @SuppressWarnings("unchecked")
+        HttpResponse<String> mockResponse = mock(HttpResponse.class);
+        SystemSettingsService mockSettings = mock(SystemSettingsService.class);
+
+        when(mockSettings.effectiveValue("deepseek_base_url")).thenReturn("https://api.deepseek.com");
+        when(mockSettings.effectiveValue("deepseek_api_key")).thenReturn("sk-wo27-key");
+        when(mockResponse.statusCode()).thenReturn(200);
+        doReturn(mockResponse).when(mockHttpClient).send(any(HttpRequest.class), any());
+
+        DeepSeekApiClient client = new DeepSeekApiClient(
+                mapper, new DeepSeekPatchParser(mapper), mockSettings, mockHttpClient);
+
+        TaskEntity task = new TaskEntity();
+        task.setTitle("Gate 27-2 task");
+        task.setCynefinDomain("clear");
+
+        // Case A: finish_reason = "length"
+        String finishReasonLengthBody = """
+                {
+                  "id": "chatcmpl-trunc-length",
+                  "choices": [
+                    {
+                      "finish_reason": "length",
+                      "message": {
+                        "content": "{\\"summary\\": \\"ok\\", \\"files\\": [{\\"path\\": \\"A.java\\", \\"content\\": \\"cut"
+                      }
+                    }
+                  ],
+                  "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 8192
+                  }
+                }
+                """;
+        when(mockResponse.body()).thenReturn(finishReasonLengthBody);
+
+        DeepSeekOutputTruncatedException exLength = assertThrows(
+                DeepSeekOutputTruncatedException.class,
+                () -> client.generateSolution(task, "", null, null)
+        );
+        assertEquals("deepseek-chat", exLength.getModel());
+        assertEquals("length", exLength.getFinishReason());
+        assertEquals(8192, exLength.getCompletionTokens());
+
+        // Case B: finish_reason != "length" but truncated JSON triggers JsonEOFException
+        String truncatedJsonBody = """
+                {
+                  "id": "chatcmpl-trunc-eof",
+                  "choices": [
+                    {
+                      "finish_reason": "stop",
+                      "message": {
+                        "content": "{\\"summary\\": \\"ok\\", \\"files\\": [{\\"path\\": \\"A.java\\", \\"content\\": \\"unterminated"
+                      }
+                    }
+                  ],
+                  "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 4096
+                  }
+                }
+                """;
+        when(mockResponse.body()).thenReturn(truncatedJsonBody);
+
+        DeepSeekOutputTruncatedException exEof = assertThrows(
+                DeepSeekOutputTruncatedException.class,
+                () -> client.generateSolution(task, "", null, null)
+        );
+        assertEquals("deepseek-chat", exEof.getModel());
+        assertEquals(4096, exEof.getCompletionTokens());
+        assertNotNull(exEof.getCause());
+    }
+
+    private static String readRequestBody(HttpRequest request) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<>() {
+            @Override
+            public void onSubscribe(Flow.Subscription subscription) {
+                subscription.request(Long.MAX_VALUE);
+            }
+
+            @Override
+            public void onNext(ByteBuffer item) {
+                byte[] bytes = new byte[item.remaining()];
+                item.get(bytes);
+                out.writeBytes(bytes);
+            }
+
+            @Override
+            public void onError(Throwable throwable) {
+                throw new RuntimeException(throwable);
+            }
+
+            @Override
+            public void onComplete() {
+            }
+        });
+        return out.toString(StandardCharsets.UTF_8);
     }
 }

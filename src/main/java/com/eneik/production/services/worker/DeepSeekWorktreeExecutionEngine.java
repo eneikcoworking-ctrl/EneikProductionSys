@@ -7,6 +7,7 @@ import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
 import com.eneik.production.services.github.GitHubPullRequestService;
 import com.eneik.production.services.worker.deepseek.DeepSeekApiClient;
+import com.eneik.production.services.worker.deepseek.DeepSeekOutputTruncatedException;
 import com.eneik.production.services.worker.deepseek.DeepSeekQuotaExhaustedException;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
 import com.eneik.production.services.worker.deepseek.ScopeStatus;
@@ -209,6 +210,19 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                 } catch (DeepSeekQuotaExhaustedException e) {
                     log.error("DeepSeek quota exhausted during draft #{}: {}", attempt, e.getMessage());
                     throw e; // Caught upstream by WorkerExecutionRouter for Cranes homeostasis
+                } catch (DeepSeekOutputTruncatedException e) {
+                    if (attempt < maxAttempts) {
+                        log.warn("Task {}: DeepSeek output truncated on draft #{}/{} (model={}, finish_reason={}, completionTokens={}); retrying with compact patch directive",
+                                taskId, attempt, maxAttempts, e.getModel(), e.getFinishReason(), e.getCompletionTokens());
+                        reflectionFeedback = "Previous JSON response was truncated at the token limit. "
+                                + "Prefer compact search_replace patch blocks (mode=\"PATCH_BLOCKS\") instead of rewriting full files, "
+                                + "and keep rationale concise.";
+                        session.setLastProgressAt(Instant.now());
+                        continue;
+                    }
+                    log.warn("Task {}: DeepSeek output truncated on final draft #{}/{}; propagating failure",
+                            taskId, attempt, maxAttempts);
+                    throw e;
                 }
 
                 // Update token accounting

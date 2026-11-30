@@ -4,6 +4,7 @@ import com.eneik.production.models.persistence.AccountEntity;
 import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.services.settings.SystemSettingsService;
 import com.eneik.production.services.worker.WorkerExecutionRouter;
+import com.fasterxml.jackson.core.io.JsonEOFException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -32,6 +33,7 @@ public class DeepSeekApiClient {
     public static final String DEFAULT_BASE_URL = "https://api.deepseek.com";
     public static final String CHAT_MODEL = "deepseek-chat";
     public static final String REASONER_MODEL = "deepseek-reasoner";
+    public static final int DEFAULT_MAX_TOKENS = 8192;
 
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper;
@@ -137,6 +139,7 @@ public class DeepSeekApiClient {
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model", model);
+        payload.put("max_tokens", resolveMaxTokens());
         payload.put("temperature", REASONER_MODEL.equalsIgnoreCase(model) ? 0.6 : 0.2);
         payload.put("response_format", Map.of("type", "json_object"));
 
@@ -182,6 +185,7 @@ public class DeepSeekApiClient {
 
         JsonNode root = objectMapper.readTree(responseBody);
         JsonNode choiceNode = root.path("choices").path(0);
+        String finishReason = choiceNode.path("finish_reason").asText("");
         String content = choiceNode.path("message").path("content").asText();
 
         JsonNode usageNode = root.path("usage");
@@ -195,7 +199,59 @@ public class DeepSeekApiClient {
             cachedTokens = usageNode.path("prompt_tokens_details").path("cached_tokens").asInt(0);
         }
 
-        return patchParser.parse(content, cachedTokens, promptTokens, completionTokens, model);
+        if ("length".equalsIgnoreCase(finishReason)) {
+            log.warn("DeepSeek output truncated: model={}, finish_reason={}, completionTokens={}",
+                    model, finishReason, completionTokens);
+            throw new DeepSeekOutputTruncatedException(
+                    "DeepSeek output truncated (model=" + model + ", finish_reason=" + finishReason
+                            + ", completionTokens=" + completionTokens + ")",
+                    model, finishReason, completionTokens);
+        }
+
+        try {
+            return patchParser.parse(content, cachedTokens, promptTokens, completionTokens, model);
+        } catch (Exception e) {
+            if (hasJsonEofCause(e)) {
+                log.warn("DeepSeek output truncated (JsonEOFException): model={}, finish_reason={}, completionTokens={}",
+                        model, finishReason, completionTokens);
+                throw new DeepSeekOutputTruncatedException(
+                        "DeepSeek output truncated with JsonEOFException (model=" + model
+                                + ", finish_reason=" + finishReason + ", completionTokens=" + completionTokens + ")",
+                        model, finishReason, completionTokens, e);
+            }
+            throw e;
+        }
+    }
+
+    int resolveMaxTokens() {
+        if (settingsService != null) {
+            String configured = settingsService.effectiveValue("deepseek_max_tokens");
+            if (configured != null && !configured.isBlank()) {
+                try {
+                    int parsed = Integer.parseInt(configured.trim());
+                    if (parsed > 0) {
+                        return parsed;
+                    }
+                    log.warn("Ignoring non-positive deepseek_max_tokens setting '{}'; using default {}",
+                            configured, DEFAULT_MAX_TOKENS);
+                } catch (NumberFormatException e) {
+                    log.warn("Ignoring invalid deepseek_max_tokens setting '{}'; using default {}",
+                            configured, DEFAULT_MAX_TOKENS);
+                }
+            }
+        }
+        return DEFAULT_MAX_TOKENS;
+    }
+
+    private static boolean hasJsonEofCause(Throwable t) {
+        Throwable cur = t;
+        while (cur != null) {
+            if (cur instanceof JsonEOFException) {
+                return true;
+            }
+            cur = cur.getCause();
+        }
+        return false;
     }
 
     private boolean isFallbackEligible(Throwable t) {

@@ -8,6 +8,7 @@ import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
 import com.eneik.production.services.github.GitHubPullRequestService;
 import com.eneik.production.services.worker.deepseek.DeepSeekApiClient;
+import com.eneik.production.services.worker.deepseek.DeepSeekOutputTruncatedException;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
 import com.eneik.production.services.worker.deepseek.PatchOperation;
 import com.eneik.production.services.worker.deepseek.ScopeStatus;
@@ -495,5 +496,118 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertEquals("scope_insufficient", lastSaved.getStatus());
         assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
         assertTrue(lastSaved.getClosureReason().startsWith("POISONED_CROSS_STACK_SCOPE_INSUFFICIENT"));
+    }
+
+    @Test
+    @DisplayName("Gate 27-3a (D003/D013): Retries with compact search_replace reflectionFeedback when draft #1 throws DeepSeekOutputTruncatedException and completes on valid draft #2")
+    void gate27_3a_retriesWithCompactDirectiveOnDraft1TruncationAndSucceedsOnDraft2(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of("pom.xml", "src/main/java/App.java"));
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("src/main/java/App.java"));
+
+        DeepSeekResponse validDraft2 = new DeepSeekResponse(
+                "Compact patch", "BARCAN-02", ScopeStatus.SUFFICIENT, List.of(),
+                List.of(new PatchOperation("src/main/java/App.java", "MODIFY", "PATCH_BLOCKS", null, List.of())),
+                100, 50, 120, "deepseek-chat", "{}"
+        );
+        ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
+        when(mockClient.generateSolution(any(), any(), any(), feedbackCaptor.capture()))
+                .thenThrow(new DeepSeekOutputTruncatedException(
+                        "DeepSeek output truncated (finish_reason=length)", "deepseek-chat", "length", 8192))
+                .thenReturn(validDraft2);
+
+        when(mockVerifier.runVerification(any(), any())).thenReturn(VerificationResult.success("BUILD SUCCESS"));
+        when(mockPrService.createPullRequest(any(), any(), any(), any(), any())).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/27", 27, "feat", "worker/t", "bot", false, "main", false, null)));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Compact retry on truncation");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertTrue(result.success(), "Draft #2 must recover after draft #1 truncation; got: " + result.errorMessage());
+        assertEquals("https://github.com/eneikdru/eneik-factory-v2/pull/27", result.prUrl());
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+
+        List<String> feedbacks = feedbackCaptor.getAllValues();
+        assertNull(feedbacks.get(0), "Draft #1 must have null reflectionFeedback");
+        assertNotNull(feedbacks.get(1), "Draft #2 must carry compact reflectionFeedback");
+        assertTrue(feedbacks.get(1).contains("search_replace"), "Feedback must advise compact search_replace");
+        assertTrue(feedbacks.get(1).contains("rationale"), "Feedback must advise concise rationale");
+    }
+
+    @Test
+    @DisplayName("Gate 27-3b (D008): Propagates DeepSeekOutputTruncatedException failure on final draft without expanding maxAttempts")
+    void gate27_3b_propagatesFailureWhenFinalDraftAlsoTruncates(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        List<JulesSessionEntity> savedStates = new ArrayList<>();
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            savedStates.add(s);
+            return s;
+        });
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(List.of("pom.xml"));
+
+        when(mockClient.generateSolution(any(), any(), any(), any()))
+                .thenThrow(new DeepSeekOutputTruncatedException(
+                        "DeepSeek output truncated (finish_reason=length)", "deepseek-chat", "length", 8192));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Repeated truncation task");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(BelnapStatus.FALSE, result.belnapStatus());
+        assertTrue(result.errorMessage().contains("truncated"));
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, never()).applyPatches(any(), any());
+        verify(mockPrService, never()).createPullRequest(any(), any(), any(), any(), any());
+
+        JulesSessionEntity lastSaved = savedStates.get(savedStates.size() - 1);
+        assertEquals("closed_no_code", lastSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
+        assertTrue(lastSaved.getClosureReason().contains("truncated"));
     }
 }
