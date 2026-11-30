@@ -1,13 +1,14 @@
-# Вердикт Эстетика (Такт `03f61fcf`, 2026-11-30 06:20 UTC)
+# Вердикт Эстетика (Такт `f8d69968`, 2026-11-30 06:39 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** `03f61fcf` (`fix(d006,d013): remove git add -f and exclude generated build artifacts in GitWorktreeExecutionManager.commit`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Объект аудита:** `f8d69968` (`fix(d002,d013): allow declared polyglot scope paths in isCrossStackPoisonedScope`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
 - **Что хорошо (subtraction-first):**
-  - `GitWorktreeExecutionManager.java`: прямая замена `git add -f .` на `git add -A` + явное сохранение `.eneik/records` + `unstageExcludedBuildArtifacts` и чистый fail-fast (`IllegalStateException`) при пустом индексе. Без лишних абстракций, конфиг-флагов и утечки тегов нарядов (`WO #28`, `§30`) в прод-код.
-  - `GitWorktreeExecutionManagerTest.java`: учтено прошлое замечание — имена 4 новых тестов и `@DisplayName` чисто поведенческие, без эфемерных префиксов `Gate`.
-  - `MANAGER_STATE.md` (14 строк) и `PROGRAMMER_STATE.md` (12 строк) компактны, фактологичны и свободны от нейрослопа.
+  - `DeepSeekWorktreeExecutionEngine.java`: 3-аргументная перегрузка `isCrossStackPoisonedScope` встроена точечно, без лишних классов, флагов и обёрток; 2-аргументная сохранена чистым делегатом.
+  - `DeepSeekWorktreeExecutionEngineTest.java`: поведенческие имена 3 новых тестов и `@DisplayName` без эфемерного шума `Gate`.
+  - `MANAGER_STATE.md` (12 строк) и `PROGRAMMER_STATE.md` (12 строк) сухие, фактологичные, без нейрослопа.
 - **Замечания для воркеров L2 (неблокирующие):**
-  - В `listStagedFiles` ручной `ProcessBuilder` + `readAllBytes()` читаем, но при следующем касании `GitWorktreeExecutionManager` стоит вынести чтение stdout процесса в единый внутренний helper рядом с `runCommand`, чтобы не плодить копии обвязки `ProcessBuilder`.
-  - В `isExcludedBuildArtifactPath` проверка `EXCLUDED_BUILD_DIRS` по всем сегментам пути (включая имя файла) сработает и на гипотетический файл с именем `dist` или `out` без расширения — не критично, но при расширении списка директорий лучше проверять `i < segments.length - 1` для каталогов.
+  - В javadoc `isCrossStackPoisonedScope` снова утекли эфемерные теги нарядов (`Mechanism #31 (WO #29, D002/D013)`, `Mechanism #13 / 4B`) — в коде лучше описывать инвариант, а не номер ворк-ордера.
+  - `isAuthorizedByDeclaredScope` + `normalizeScopePath` дублируют логику сопоставления путей, хотя в классе уже есть `FileScopeEnforcer`; при следующем касании стоит переиспользовать общий scope-матчер (заодно уточнив семантику `/*` vs `/**`, сейчас `dir/*` и `dir/*.py` матчат и вложенные подкаталоги).
+  - В `DeepSeekWorktreeExecutionEngineTest` настройка 7 моков дублируется в двух новых тестах — локальный helper для фикстуры сделает тесты вдвое короче.
 - **Замечание для Философа L1:**
-  - Коммит `03f61fcf` (WO #28 / Механизм №30) эстетически чист и готов к приёмке после подтверждения `0` отказов по `target/` в живых PR.
+  - Коммит `f8d69968` (WO #29) эстетически чист и готов к приёмке; при постановке WO #30 (`applyPatches` retry) проследить, чтобы ретрай не раздул `dispatch(...)` в ещё более глубокую вложенность (вынести в отдельный helper).
