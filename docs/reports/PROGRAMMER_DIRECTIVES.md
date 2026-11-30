@@ -991,3 +991,28 @@ rounded-2xl, чистая микро-граница, естественная м
      - Выполнить `docker compose up -d --build backend` (проверить диск `/` и при необходимости очистить Docker-кэш/образы).
      - Подтвердить `:8080/actuator/health = UP` и `0` повторяющихся ошибок `has NOT passed the quality gate; a reviewer verdict alone cannot approve it. Leaving pending_review` в живых логах `eneikproductionsys-backend-1` после старта.
   5. **Фиксация:** семантический коммит `fix(d002,d013): guard pending_review entry and evict unverified tasks before sovereign PR review` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Статус приёмки WO #32 (§34):** **ПРИНЯТО L1 (`c06fe55d`, `AESTHETIC_PASS` `5b2eef72`, 2026-11-30 07:56 UTC)** — заслон входа в `pending_review` и эвакуация до GitHub/LLM внедрены (`113/113 green`, `DennettAutonomyFalsificationTest` `6/6 green`), `eneikproductionsys-backend-1` пересобран и `UP`. **Живое подтверждение в рантайме:** `0` ошибок `Leaving pending_review` (против `8x` за 7 сек до фикса) и `46` эвакуаций непроверенных задач до LLM.
+
+---
+
+## §35. P1 Work Order #33 (Механизм №35, `D002`/`D008`/`D013` — Закрытие отклонённых `pr_opened`-сессий при провале quality gate в `JulesDispatchService`, 2026-11-30 07:56 UTC)
+- **Эмпирический дефект (живые логи `eneikproductionsys-backend-1` за 7 мин после WO #32, `Replaying_stranded_pr_opened = 64x`, трасса `05935b73-e755-486c-9db7-720ab01e6db7`):**
+  - В `07:47:40Z` WO #32 эвакуировал `05935b73` в `queued (retryCount=1)`, но старая сессия `52e684cc` (`deepseek-a49fe98b`, PR `#199`) осталась в БД со статусом `"pr_opened"`.
+  - В `07:49:14Z` и `07:51:03Z` `ClaimService` заново выдал задачу воркерам (`remotecli9`, `deepseek-worker-5`), но `JulesDispatchService` отклонил реальный диспатч (`already dispatched (status: pr_opened), skipping duplicate`), а `replayStrandedPrOpenedWorkflows` (`:2312-2339`) в `07:49:38Z`, `07:51:38Z`, `07:52:38Z`, `07:53:38Z`, `07:54:38Z` переиграл тот же старый PR `#199`, вхолостую сжёг все 3 ретрая и перевёл задачу в `blocked` без единой реальной повторной попытки.
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — запрет на сохранение живого статуса `"pr_opened"` у отклонённой quality gate сессии), `D013` (`RUNTIME_DRIFT` — устранение зомби-реплея и ложного `skipping duplicate` для перепоставленных задач), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `JulesDispatchService`, точечно без лишних обёрток и без эфемерных тегов `WO #33` в javadoc, без ручных правок продуктов и `LOCKED_AUTONOMY`):**
+  1. **Закрытие отклонённых `pr_opened`-сессий (`JulesDispatchService.java`):**
+     - В `handlePrOpenedWorkflow(session)` (`:2458-2468`) на ветке `!task.isQualityGatePassed()`: переводить текущую сессию в терминальный статус `"failed"` (`session.setStatus("failed"); julesSessionRepository.save(session);`) до `return;`, чтобы `replayStrandedPrOpenedWorkflows` не переигрывал её повторно.
+     - В `requeueOrBlockUnverifiedTask(UUID taskId)` (`:4443-4464`): вместе с переводом задачи в `queued`/`blocked` закрывать все её открытые `"pr_opened"` сессии (`julesSessionRepository.findByTaskId(taskId)` → для `"pr_opened".equals(s.getStatus())` выставлять `"failed"` и сохранять), чтобы перепоставленная задача могла быть реально диспатчена новому воркеру.
+     - Попутно (неблокирующее замечание Эстетика `5b2eef72`): в затронутых строках заменить FQN `com.eneik.production.models.persistence.TaskStatus` на короткий импорт `TaskStatus`.
+  2. **Попперовские тесты-заслоны (`JulesDispatchServiceTest.java` + `DennettAutonomyFalsificationTest`, поведенческие имена без `Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1: `handlePrOpenedWorkflow` при `!task.isQualityGatePassed()` переводит `session.status` из `"pr_opened"` в `"failed"` и сохраняет сессию.
+     - Тест 2: `requeueOrBlockUnverifiedTask(taskId)` переводит открытые `"pr_opened"` сессии задачи в `"failed"` (оставляя уже терминальные/другие статусы нетронутыми) и переводит задачу в `queued`/`blocked`.
+     - Тест 3: `JulesDispatchServiceTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  3. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` и `docker builder prune -f && docker image prune -f` (удерживать диск `/` строго `< 70%`).
+     - Подтвердить `:8080/actuator/health = UP` и отсутствие повторяющихся циклов `Replaying stranded pr_opened workflow` / `already dispatched (status: pr_opened), skipping duplicate` для отклонённых unverified задач в живых логах `eneikproductionsys-backend-1`.
+  4. **Фиксация:** семантический коммит `fix(d002,d013): retire pr_opened sessions when task fails quality gate` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Кандидаты в очередь после WO #33 (НЕ трогать в этом такте):**
+  1. `DeepSeekWorktreeExecutionEngine`: обработка `DeepSeek output truncated (finish_reason=length, completionTokens=8192)` (`14x` за 7 мин) через рефлексивный ретрай с компактным форматом патча.
+  2. `TocAnomalyDetector`: троттлинг спама `STALL_DETECTED` (`898x` за 7 мин, каждые 250мс на `AUTOMERGE_PROCESSING`).
