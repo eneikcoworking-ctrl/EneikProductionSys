@@ -588,4 +588,81 @@ class OpsAuditorServiceTest {
             assertTrue(parsed.isEmpty(), "expected empty decisions for input: " + raw);
         }
     }
+
+    @Test
+    void deduplicatesRepeatedRecoveryPrefixesCaseInsensitively() {
+        assertEquals(
+                "Recovery: Data Schema (3e433e)",
+                OpsAuditorService.buildRecoveryTitle("Recovery: Recovery: Recovery: Data Schema (3e433e)")
+        );
+        assertEquals(
+                "Recovery: Data Schema",
+                OpsAuditorService.buildRecoveryTitle("  recovery:   RECOVERY:Data Schema  ")
+        );
+        assertEquals(
+                "Recovery: Unnamed task",
+                OpsAuditorService.buildRecoveryTitle(null)
+        );
+        assertEquals(
+                "Recovery: Unnamed task",
+                OpsAuditorService.buildRecoveryTitle("   ")
+        );
+        assertEquals(
+                "Recovery: Unnamed task",
+                OpsAuditorService.buildRecoveryTitle("Recovery: recovery:   ")
+        );
+    }
+
+    @Test
+    void capsRecoveryTitleToDatabaseColumnLimit() {
+        String longPlainTitle = "Data Schema Migration and Verification Pipeline for Multi-Region Analytics Cluster v2";
+        String cappedPlain = OpsAuditorService.buildRecoveryTitle(longPlainTitle);
+        assertTrue(cappedPlain.startsWith(OpsAuditorService.RECOVERY_TITLE_PREFIX));
+        assertTrue(cappedPlain.length() <= OpsAuditorService.MAX_TASK_TITLE_LENGTH);
+        assertTrue(!cappedPlain.substring(OpsAuditorService.RECOVERY_TITLE_PREFIX.length())
+                .toLowerCase().startsWith("recovery:"));
+
+        String longPrefixedTitle = "Recovery: Recovery: Recovery: Recovery: Recovery: Recovery: " + longPlainTitle;
+        String cappedPrefixed = OpsAuditorService.buildRecoveryTitle(longPrefixedTitle);
+        assertEquals(cappedPlain, cappedPrefixed);
+        assertTrue(cappedPrefixed.length() <= OpsAuditorService.MAX_TASK_TITLE_LENGTH);
+    }
+
+    @Test
+    void createsTargetedRecoveryTaskWithDeduplicatedAndBoundedTitle() {
+        setUp();
+        ProjectEntity project = project();
+        UUID featureId = UUID.randomUUID();
+        com.eneik.production.models.persistence.RoleEntity failedRole = role("BARCAN-TAG-08");
+
+        TaskEntity failedTask = new TaskEntity();
+        failedTask.setId(UUID.randomUUID());
+        failedTask.setStatus(TaskStatus.failed);
+        failedTask.setRole(failedRole);
+        failedTask.setFeatureId(featureId);
+        failedTask.setTitle("Recovery: Recovery: Recovery: Recovery: Recovery: Recovery: Data Schema (3e433e12-4567-89ab-cdef-0123456789ab)");
+        failedTask.setDescription("Original brief");
+
+        when(settingsService.effectiveBoolean("ops_auditor_enabled")).thenReturn(true);
+        when(projectRepository.findAll()).thenReturn(List.of(project));
+        when(wishlistRepository.findByProjectId(project.getId())).thenReturn(List.of());
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(failedTask));
+        when(readinessService.isAuxiliaryTask(failedTask)).thenReturn(false);
+        when(readinessService.isDependencySatisfied(failedTask)).thenReturn(false);
+        when(taskRepository.findById(failedTask.getId())).thenReturn(java.util.Optional.of(failedTask));
+        when(mlPredictionServiceClient.chatCritical(anyString(), anyString())).thenReturn("""
+                {"decisions": [{"tool": "createTargetedRecoveryTask", "args": {"subjectId": "%s", "reasoning": "retry failed recovery"}}]}
+                """.formatted(failedTask.getId()));
+        ArgumentCaptor<TaskEntity> savedCaptor = ArgumentCaptor.forClass(TaskEntity.class);
+        when(taskRepository.save(savedCaptor.capture())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.runAuditCycle();
+
+        TaskEntity saved = savedCaptor.getValue();
+        assertEquals("Recovery: Data Schema (3e433e12-4567-89ab-cdef-0123456789ab)", saved.getTitle());
+        assertTrue(saved.getTitle().length() <= OpsAuditorService.MAX_TASK_TITLE_LENGTH);
+        assertTrue(saved.getTitle().startsWith(OpsAuditorService.RECOVERY_TITLE_PREFIX));
+        assertTrue(!saved.getTitle().substring(OpsAuditorService.RECOVERY_TITLE_PREFIX.length())
+                .toLowerCase().startsWith("recovery:"));
+    }
 }

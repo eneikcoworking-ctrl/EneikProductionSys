@@ -25,6 +25,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * Embedded ops auditor (2026-07-25, operator directive: "too few systemic decisions... embed an
@@ -59,6 +60,9 @@ import java.util.UUID;
 public class OpsAuditorService {
     private static final Logger log = LoggerFactory.getLogger(OpsAuditorService.class);
     static final int MAX_EVIDENCE_PER_BATCH = 5;
+    static final String RECOVERY_TITLE_PREFIX = "Recovery: ";
+    static final int MAX_TASK_TITLE_LENGTH = 80;
+    private static final Pattern LEADING_RECOVERY_PREFIX = Pattern.compile("(?i)^(?:recovery:\\s*)+");
 
     private final ProjectRepository projectRepository;
     private final WishlistRepository wishlistRepository;
@@ -715,7 +719,7 @@ public class OpsAuditorService {
         recovery.setTargetContext(failedTask.getTargetContext());
         recovery.setRole(failedTask.getRole());
         recovery.setFeatureId(failedTask.getFeatureId());
-        recovery.setTitle("Recovery: " + failedTask.getTitle());
+        recovery.setTitle(buildRecoveryTitle(failedTask.getTitle()));
         recovery.initializeStatus(TaskStatus.queued);
         recovery.setDescription("This is a recovery attempt for a previous task that failed and was retired "
                 + "without a replacement, leaving dependent work stuck.\n\n"
@@ -742,5 +746,18 @@ public class OpsAuditorService {
                         + "- Gemini's reasoning: {}",
                 recovery.getId(), failedTask.getRole().getTag(), failedTask.getFeatureId(), failedTaskId,
                 project.getName(), decision.reasoning());
+    }
+
+    static String buildRecoveryTitle(String originalTitle) {
+        String base = originalTitle == null ? "" : originalTitle.trim();
+        base = LEADING_RECOVERY_PREFIX.matcher(base).replaceFirst("").trim();
+        if (base.isEmpty()) {
+            base = "Unnamed task";
+        }
+        String title = RECOVERY_TITLE_PREFIX + base;
+        if (title.length() > MAX_TASK_TITLE_LENGTH) {
+            return title.substring(0, MAX_TASK_TITLE_LENGTH).trim();
+        }
+        return title;
     }
 }
