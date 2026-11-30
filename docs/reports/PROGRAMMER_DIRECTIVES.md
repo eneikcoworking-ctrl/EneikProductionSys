@@ -847,4 +847,18 @@ rounded-2xl, чистая микро-граница, естественная м
      - Выполнить `docker compose up -d --build backend` (проверить диск `/` `< 70%`, при необходимости `docker builder prune -f && docker image prune -f`).
      - Подтвердить `:8080/actuator/health = UP` и `0` необработанных `JsonEOFException` в живых логах `eneikproductionsys-backend-1`.
   5. **Фиксация:** семантический коммит `fix(d003,d013): set DeepSeek max_tokens and handle finish_reason=length truncation with bounded retry` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
-- **После приёмки WO #27:** при отсутствии новых P0/P1/P2 сбоев в живом рантайме перевод контура в `AUDIT_READY`.
+- **Статус приёмки WO #27 (`5bdbbcee`, `AESTHETIC_PASS` `81ed18cb`, 2026-11-30 04:29 UTC): НЕ ПРИНЯТО L1 (P0-регрессия в живом рантайме).**
+  - Живые логи `eneikproductionsys-backend-1` (`04:21:24Z–04:27:14Z`) зафиксировали `12+` подряд `ERROR` на всех задачах `DeepSeekWorktreeExecutionEngine`: `Unknown setting key: deepseek_max_tokens` (`SystemSettingsService.requireDefinition:461`). Ключ `deepseek_max_tokens` не зарегистрирован в `SystemSettingsService.DEFINITIONS`, а `DeepSeekApiClientTest` мокировал `SystemSettingsService`, из-за чего дефект прошёл мимо юнит-тестов и обрушил 100% задач DeepSeek в exponential backoff.
+
+### §29.1. P0 Work Order #27-HOTFIX (Завершение Механизма №29, `D003`/`D013`/`D008` — Регистрация `deepseek_max_tokens` и заслон реального реестра `SystemSettingsService`, 2026-11-30 04:29 UTC)
+- **Обязательные изменения L2 (строго 1 механизм — закрыть P0-регрессию `5bdbbcee`, без ручных правок продуктов и `LOCKED_AUTONOMY`):**
+  1. **Регистрация ключа в `SystemSettingsService.java`:**
+     - В `SystemSettingsService.DEFINITIONS` (блок `deepseek_*`, строки 596–606) добавить `definitions.put("deepseek_max_tokens", plain("deepseek_max_tokens", "DEEPSEEK_MAX_TOKENS", "deepseek.max-tokens"));`.
+  2. **Попперовские тесты-заслоны без мока реестра (`Gate 27-5..27-6`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 27-5 (Real Registry Contract)`: проверить `DeepSeekApiClient.resolveMaxTokens()` с **реальным** экземпляром `SystemSettingsService` (без `Mockito.mock` на `effectiveValue`), подтвердив отсутствие `Unknown setting key: deepseek_max_tokens` и возврат `8192` по умолчанию.
+     - `Gate 27-6 (DeepSeek Settings Registry Guard + Regression + Autonomy)`: проверить, что все ключи `deepseek_*`, читаемые `DeepSeekApiClient` (`deepseek_api_key`, `deepseek_base_url`, `deepseek_fallback_url`, `deepseek_fallback_api_key`, `deepseek_chat_model`, `deepseek_reasoner_model`, `deepseek_max_tokens`), зарегистрированы в реальном `SystemSettingsService`, плюс `DeepSeekApiClientTest`, `DeepSeekWorktreeExecutionEngineTest`, `DeepSeekPatchParserTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  3. **Пересборка бэкенда и живая верификация (анти-зеркало Витгенштейна):**
+     - Выполнить `docker compose up -d --build backend` (диск `/` `< 70%`, при необходимости `docker builder prune -f && docker image prune -f`).
+     - После старта проверить `:8080/actuator/health = UP` и живые логи на реальном цикле оркестрации: **`0` ошибок `Unknown setting key: deepseek_max_tokens`** и **`0` необработанных `JsonEOFException`**.
+  4. **Фиксация:** семантический коммит `fix(d003,d013): register deepseek_max_tokens in SystemSettingsService and add real-registry contract test` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **После приёмки WO #27-HOTFIX:** при отсутствии новых P0/P1/P2 сбоев в живом рантайме перевод контура в `AUDIT_READY`.
