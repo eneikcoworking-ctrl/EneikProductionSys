@@ -823,3 +823,28 @@ rounded-2xl, чистая микро-граница, естественная м
      - Подтвердить `:8080/actuator/health = UP` и в живых логах `OpsAuditorService` — `0` сбоев `failed to parse Gemini response as structured decisions` на цикле аудита.
   5. **Фиксация:** семантический коммит `fix(d003,d013): batch OpsAuditorService evidence and salvage complete decisions from truncated JSON` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **Кандидат в очередь после WO #26 (НЕ трогать в этом такте):** `DeepSeekPatchParser` `JsonEOFException` (`Unexpected end-of-input: was expecting closing quote for a string value`, зафиксировано `03:43:39Z` на `task 7d6c1e38`, попытка `6/32`).
+- **Статус приёмки WO #26 (§28):** **ПРИНЯТО L1 (`bb80cedf`, `AESTHETIC_PASS` `451b2434`, 2026-11-30 04:08 UTC)** — `Gate 26-1..26-4` (`21/21 green`, `DennettAutonomyFalsificationTest` `6/6 green`) и живой рантайм (`eneikproductionsys-backend-1` `UP`, `0` ошибок `failed to parse Gemini`, `15` осиротевших вишлистов закрыто + созданы recovery-задачи) подтверждены. (Долг вычитания Эстетика `451b2434`: при следующем касании `OpsAuditorService` заменить ручной посимвольный сканер на потоковый `JsonParser`.)
+
+---
+
+## §29. P2 Work Order #27 (Механизм №29, `D003`/`D013`/`D008` — Явный `max_tokens`, детекция `finish_reason=length` и ограниченный ретрай усечённого вывода в `DeepSeekApiClient` / `DeepSeekWorktreeExecutionEngine`, 2026-11-30 04:08 UTC)
+- **Эмпирический дефект (`03:43:39Z`, `task 7d6c1e38`, `attempt 6/32`):**
+  - `DeepSeekApiClient.executeCall(...)` не передаёт `"max_tokens"` в JSON-payload (DeepSeek V3 `deepseek-chat` режется по умолчанию на `4096` выходных токенах вместо `8192`) и игнорирует `choiceNode.path("finish_reason")` (`"length"`).
+  - При обрыве ответа по лимиту токенов `DeepSeekPatchParser.parse(...)` бросает необработанный `JsonEOFException` (`Unexpected end-of-input: was expecting closing quote for a string value`), который мгновенно валит всю сессию `DeepSeekWorktreeExecutionEngine` без рефлексивного сжатия (`search_replace` вместо полной перезаписи файлов).
+- **Философское основание (RAG):** `D003` (`RIGID_API_REFERENT` — явный контракт выходного бюджета и `finish_reason`), `D013` (`RUNTIME_DRIFT` — предсказуемое восстановление без срыва сессии), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — защита от усечения вывода DeepSeek, без ручных правок продуктов и `LOCKED_AUTONOMY`):**
+  1. **Явный `max_tokens` и детекция `finish_reason=length` (`DeepSeekApiClient.java`):**
+     - В `executeCall(...)` передавать `"max_tokens"` (дефолт `8192`, с возможностью переопределения через `SystemSettingsService` ключ `deepseek_max_tokens`, валидированный `> 0`), сохраняя `BARCAN_TAG_ONTOLOGICAL_CACHE_PREFIX` byte-for-byte на offset `0`.
+     - Читать `finishReason = choiceNode.path("finish_reason").asText("")`: если `"length".equalsIgnoreCase(finishReason)` или `patchParser.parse(...)` падает с `JsonEOFException`, логировать `WARN` (`model`, `finish_reason`, `completionTokens`) и бросать явное исключение `DeepSeekOutputTruncatedException` (новый компактный класс в пакете `services.worker.deepseek`, без лишних абстракций).
+  2. **Ограниченный ретрай сжатия в `DeepSeekWorktreeExecutionEngine.java`:**
+     - В цикле `Multiple Drafts` (`attempt < maxAttempts`) перехватывать `DeepSeekOutputTruncatedException`: передавать в `reflectionFeedback` краткую директиву («предыдущий JSON-ответ был усечён по лимиту токенов — используй компактные `search_replace`-патчи вместо полной перезаписи файлов и лаконичный `rationale`») и выполнять следующий draft в рамках уже существующего лимита `maxAttempts` (на финальной попытке пробрасывать исключение наружу, без расширения `maxAttempts`).
+  3. **Попперовские тесты-заслоны (`Gate 27-1..27-4`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `Gate 27-1 (Explicit max_tokens)`: `DeepSeekApiClient` отправляет `"max_tokens": 8192` по умолчанию (и уважает настройку `deepseek_max_tokens`).
+     - `Gate 27-2 (Truncation Detection)`: ответ с `"finish_reason": "length"` (или усечённый JSON `JsonEOFException`) детерминированно вызывает `DeepSeekOutputTruncatedException`.
+     - `Gate 27-3 (Bounded Retry on Truncation)`: `DeepSeekWorktreeExecutionEngine` при `DeepSeekOutputTruncatedException` на draft #1 выполняет draft #2 с компактным `reflectionFeedback` и завершает задачу при валидном draft #2; при повторении на финальном draft пробрасывает ошибку.
+     - `Gate 27-4 (Regression + Autonomy)`: `DeepSeekApiClientTest`, `DeepSeekWorktreeExecutionEngineTest`, `DeepSeekPatchParserTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  4. **Пересборка бэкенда и живая верификация:**
+     - Выполнить `docker compose up -d --build backend` (проверить диск `/` `< 70%`, при необходимости `docker builder prune -f && docker image prune -f`).
+     - Подтвердить `:8080/actuator/health = UP` и `0` необработанных `JsonEOFException` в живых логах `eneikproductionsys-backend-1`.
+  5. **Фиксация:** семантический коммит `fix(d003,d013): set DeepSeek max_tokens and handle finish_reason=length truncation with bounded retry` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **После приёмки WO #27:** при отсутствии новых P0/P1/P2 сбоев в живом рантайме перевод контура в `AUDIT_READY`.
