@@ -915,3 +915,29 @@ rounded-2xl, чистая микро-граница, естественная м
 - **Кандидаты в очередь после WO #29 (НЕ трогать в этом такте):**
   1. `DeepSeekWorktreeExecutionEngine.dispatch:287`: обернуть `worktreeManager.applyPatches(...)` (`Search block not found`, `231x` за 2ч) в `try/catch` внутри цикла `Multiple Drafts` для рефлексивного ретрая вместо немедленного backoff.
   2. `OpsAuditorService`: дедупликация префикса `Recovery:` (предотвращение `Value too long for column TITLE VARCHAR(80)`).
+- **Статус приёмки WO #29 (§31):** **ПРИНЯТО L1 (`f8d69968`, `AESTHETIC_PASS` `d115e3cf`, 2026-11-30 06:45 UTC)** — 3-аргументная перегрузка `isCrossStackPoisonedScope(missingFiles, repoFiles, declaredScope)` внедрена и покрыта 3 поведенческими заслонами (`19/19 green`, `DennettAutonomyFalsificationTest` `6/6 green`), `eneikproductionsys-backend-1` пересобран и `UP` (`0` срабатываний `POISONED_CROSS_STACK_SCOPE_INSUFFICIENT` после старта).
+
+---
+
+## §32. P1 Work Order #30 (Механизм №32, `D002`/`D008`/`D013` — Рефлексивный ретрай `applyPatches` в `DeepSeekWorktreeExecutionEngine.dispatch` при `Search block not found`, 2026-11-30 06:45 UTC)
+- **Эмпирический дефект (живые логи `eneikproductionsys-backend-1`, `231x` за 2ч и `2x` сразу после рестарта `06:39:44Z`/`06:39:55Z` на задачах `ec54bdda` и `85fc812b`):**
+  - В `DeepSeekWorktreeExecutionEngine.java:287` вызов `worktreeManager.applyPatches(worktreePath, response.files())` не обёрнут в `try/catch` внутри цикла `Multiple Drafts`.
+  - При `IllegalArgumentException: Search block not found in file 'pom.xml': [...]` исключение мгновенно обрывает весь `dispatch(...)` на 1-й попытке, не откатывает частично применённые патчи в worktree, не даёт модели шанса исправить search-блок на следующем драфте и отправляет задачу в 60-минутный backoff `ClaimService` (`WORKER_EXECUTION_FAILURE`).
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — откат полуприменённого worktree и перевод ошибки патча в управляемый цикл рефлексии), `D013` (`RUNTIME_DRIFT` — устранение 60-минутных холостых backoff-циклов), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `DeepSeekWorktreeExecutionEngine`, без ручных правок продуктов, `LOCKED_AUTONOMY` и без эфемерных тегов `WO #30` / `Mechanism #32` в javadoc):**
+  1. **Рефлексивная обработка ошибок `applyPatches` через отдельный helper (без усложнения вложенности `dispatch(...)`):**
+     - Вынести применение патча в компактный private helper (например, `applyPatchesWithRollback(...)`), который вызывает `worktreeManager.applyPatches(worktreePath, response.files())` и при `IllegalArgumentException` откатывает worktree (`fileScopeEnforcer.rollbackWorktree(worktreePath)`), возвращая текст ошибки патча.
+     - В цикле `Multiple Drafts`: при ошибке патча проверять `antiLoopDetector.isLoopDetected(response.rawContent(), "PATCH_APPLY_ERROR:" + truncateLogs(patchError, 200))` (при детекции цикла — фиксировать `DUHEM_QUINE_LOOP_DETECTED` и выходить `break`); иначе формировать `reflectionFeedback` с текстом ошибки патча и инструкцией скорректировать `search`-якорь по реальному содержимому файла (или использовать полную замену `content`), обновлять `session.setLastProgressAt(Instant.now())` и переходить к следующему драфту (`continue`).
+     - Если все `maxAttempts` исчерпаны ошибками патча — корректно завершать сессию честным `WorkerDispatchResult.failed(...)` с причиной ошибки патча (без необработанного `IllegalArgumentException` и с чистым worktree).
+  2. **Попперовские тесты-заслоны (`DeepSeekWorktreeExecutionEngineTest.java` + `DennettAutonomyFalsificationTest`, чисто поведенческие имена без `Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Тест 1: `applyPatches` бросает `IllegalArgumentException("Search block not found in file 'pom.xml'...")` на драфте #1 → вызывается `rollbackWorktree(worktreePath)`, ошибка попадает в `reflectionFeedback` драфта #2, драфт #2 успешно проходит верификацию и открывает PR.
+     - Тест 2: повторяющаяся идентичная ошибка `applyPatches` останавливается через `antiLoopDetector` (`DUHEM_QUINE_LOOP_DETECTED`) без выжигания оставшихся попыток.
+     - Тест 3: исчерпание всех `maxAttempts` на `applyPatches` возвращает честный `WorkerDispatchResult.failed(...)` с причиной ошибки патча и откатом worktree.
+     - Тест 4: `DeepSeekWorktreeExecutionEngineTest` и `DennettAutonomyFalsificationTest` (`6/6 green`) — `100% green`.
+  3. **Пересборка бэкенда и живая верификация:**
+     - Проверить диск `/` (`< 70%`, при необходимости очистить Docker-кэш/образы), выполнить `docker compose up -d --build backend`.
+     - Подтвердить `:8080/actuator/health = UP` и отсутствие необработанных `DeepSeekWorktreeEngine: error executing task ... Search block not found` в живых логах `eneikproductionsys-backend-1` после старта.
+  4. **Фиксация:** семантический коммит `fix(d002,d013): handle applyPatches failures via reflective retry and rollback in DeepSeekWorktreeExecutionEngine` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Кандидаты в очередь после WO #30 (НЕ трогать в этом такте):**
+  1. `OpsAuditorService`: дедупликация префикса `Recovery:` (предотвращение `Value too long for column TITLE VARCHAR(80)`).
+  2. `JulesDispatchService`: диагностика цикла `Sovereign PR review: original task ... has NOT passed the quality gate; Leaving pending_review` (`6x` в `06:39Z`).
