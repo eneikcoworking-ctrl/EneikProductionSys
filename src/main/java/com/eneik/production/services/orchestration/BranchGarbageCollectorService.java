@@ -147,11 +147,14 @@ public class BranchGarbageCollectorService {
         // other sweep in the system (all of them filter by active session status), so the real PR sat open
         // on GitHub, invisible, for hours. Scope this to only the session whose externalSessionId matches
         // the branch actually being retired - same token-substring scheme GitHubPullRequestService.
-        // matchesSessionToken and this file's own cleanOrphanedAndStagnatedPullRequests already use. If
-        // branchName is blank we have no way to know which session is ours to touch, so skip rather than
-        // guess - guessing was exactly today's bug.
-        if (branchName == null || branchName.isBlank()) {
-            log.warn("[BRANCH-GC] No branch name available while retiring task {}; skipping session cleanup (Step 3.5) "
+        // matchesSessionToken and this file's own cleanOrphanedAndStagnatedPullRequests already use, or by
+        // exact pullNumber match on session.prUrl when branchName is intentionally omitted (e.g. closing a PR
+        // while preserving its branch). Only when neither branchName nor pullNumber is available do we skip
+        // rather than guess - guessing was exactly today's bug.
+        boolean hasBranchName = branchName != null && !branchName.isBlank();
+        boolean hasPullNumber = pullNumber != null && pullNumber > 0;
+        if (!hasBranchName && !hasPullNumber) {
+            log.warn("[BRANCH-GC] Neither branch name nor pull number available while retiring task {}; skipping session cleanup (Step 3.5) "
                     + "rather than guessing which session to cancel", task.getId());
         } else {
             for (JulesSessionEntity session : julesSessionRepository.findByTaskId(task.getId())) {
@@ -480,12 +483,15 @@ public class BranchGarbageCollectorService {
     }
 
     private static boolean sessionMatchesBranchOrPullNumber(JulesSessionEntity session, String branchName, Integer pullNumber) {
-        if (session == null || branchName == null || branchName.isBlank()) {
+        if (session == null) {
             return false;
         }
         if (pullNumber != null && pullNumber > 0 && session.getPrUrl() != null
                 && session.getPrUrl().endsWith("/pull/" + pullNumber)) {
             return true;
+        }
+        if (branchName == null || branchName.isBlank()) {
+            return false;
         }
         String externalId = session.getExternalSessionId();
         if (externalId != null && !externalId.isBlank()) {

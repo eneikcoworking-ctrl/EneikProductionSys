@@ -323,6 +323,66 @@ class BranchGarbageCollectorServiceTest {
         verifyNoInteractions(sessionLifecycleService);
     }
 
+    @Test
+    void retireAbandonedBranchAndPrRetiresMatchingSessionByPullNumberWhenBranchNameIsNull() {
+        setUp();
+        ProjectEntity project = project();
+        UUID taskId = UUID.randomUUID();
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setStatus(TaskStatus.claimed);
+
+        JulesSessionEntity retiredPrSession = new JulesSessionEntity();
+        retiredPrSession.setId(UUID.randomUUID());
+        retiredPrSession.setTaskId(taskId);
+        retiredPrSession.setExternalSessionId("deepseek-9d0cb525");
+        retiredPrSession.setPrUrl("https://github.com/org/repo/pull/223");
+        retiredPrSession.setStatus("pr_opened");
+
+        JulesSessionEntity parallelPrSession = new JulesSessionEntity();
+        parallelPrSession.setId(UUID.randomUUID());
+        parallelPrSession.setTaskId(taskId);
+        parallelPrSession.setExternalSessionId("deepseek-79aa6b68");
+        parallelPrSession.setPrUrl("https://github.com/org/repo/pull/224");
+        parallelPrSession.setStatus("pr_opened");
+
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(List.of(retiredPrSession, parallelPrSession));
+        when(gitHubPullRequestService.fetchPullRequestByNumber(project, 223))
+                .thenReturn(Optional.of(pr(223, "Conflicting PR", "worker/" + taskId, Instant.now())));
+
+        boolean retired = service.retireAbandonedBranchAndPR(
+                project, task, null, 223, "Merge conflict budget exhausted (preserving branch)");
+
+        assertEquals(true, retired);
+        verify(gitHubPullRequestService).closeSinglePullRequest(eq(project), any(), anyString());
+        verify(gitHubPullRequestService, never()).deleteBranch(any(), anyString());
+        verify(sessionLifecycleService).retireSessionOnly(eq(retiredPrSession.getId()), anyString());
+        verify(sessionLifecycleService, never()).retireSessionOnly(eq(parallelPrSession.getId()), anyString());
+    }
+
+    @Test
+    void retireAbandonedBranchAndPrSkipsSessionCleanupWhenBranchNameIsBlankAndPullNumberIsNonPositive() {
+        setUp();
+        ProjectEntity project = project();
+        UUID taskId = UUID.randomUUID();
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setStatus(TaskStatus.claimed);
+
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(UUID.randomUUID());
+        session.setTaskId(taskId);
+        session.setExternalSessionId("deepseek-abc");
+        session.setPrUrl("https://github.com/org/repo/pull/223");
+        session.setStatus("pr_opened");
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(List.of(session));
+
+        boolean retired = service.retireAbandonedBranchAndPR(project, task, "   ", 0, "no identifiers");
+
+        assertEquals(true, retired);
+        verifyNoInteractions(sessionLifecycleService);
+    }
+
     /**
      * findOrphanedPrCandidates coverage: a session whose owning task's PR is still open on GitHub but whose
      * own status already ended terminal (cancelled/closed_terminal_task/failed) is a real orphan - nothing
