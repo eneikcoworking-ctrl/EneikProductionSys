@@ -295,6 +295,14 @@ def record_work_order_outcome(ws, now, ok, err_text="", stage="l2"):
         next_map = {"l2": "aesthetic", "aesthetic": "l1", "l1": "l2"}
         new_ws["pending_stage"] = next_map.get(stage, "l2")
         return "ok", 0, new_ws
+    gate_wait = quota_gate_wait_seconds(err_text, now)
+    if gate_wait is not None:
+        # BUDGET_GUARD (agy_gate) — не провал роли: дневная квота AGY исчерпана ДО вызова LLM.
+        # Раньше такие блоки сжигали попытки (3/3) и загоняли relay в вечную паузу 600с.
+        new_ws["cooldown_until"] = now + gate_wait
+        new_ws["last_gate_block"] = err_text[:200]
+        new_ws["pending_stage"] = stage
+        return "quota_wait", gate_wait, new_ws
     reset_wait = parse_quota_reset_seconds(err_text)
     if reset_wait is not None:
         new_ws["cooldown_until"] = now + reset_wait
@@ -368,21 +376,21 @@ def refresh_model_escalation():
 
 
 def select_relay_model(user, tier=None):
-    """Per-role model selection with systemic stall-to-High escalation."""
+    """Per-role weak-first model selection with systemic stall-to-stronger escalation."""
     eff_tier = tier or model_escalation.get_current_tier()
     if user == "remotecli2":
-        base = os.environ.get("ENEIK_RELAY_L1_MODEL") or os.environ.get("ENEIK_RELAY_MODEL") or "Gemini 4 Neon (Medium)"
+        base = os.environ.get("ENEIK_RELAY_L1_MODEL") or os.environ.get("ENEIK_RELAY_MODEL") or "Gemini 4 Hydrogen (Medium)"
         if eff_tier == "high":
-            return os.environ.get("ENEIK_RELAY_L1_HIGH_MODEL") or model_escalation.promote_model_to_high(base)
+            return os.environ.get("ENEIK_RELAY_L1_HIGH_MODEL") or "Gemini 4 Neon (Medium)"
         return base
     if user == "root":
-        base = os.environ.get("ENEIK_RELAY_AESTHETIC_MODEL") or "Gemini 4 Hydrogen (Medium)"
+        base = os.environ.get("ENEIK_RELAY_AESTHETIC_MODEL") or "Gemini 4 Hydrogen (Low)"
         if eff_tier == "high":
-            return os.environ.get("ENEIK_RELAY_AESTHETIC_HIGH_MODEL") or model_escalation.promote_model_to_high(base)
+            return os.environ.get("ENEIK_RELAY_AESTHETIC_HIGH_MODEL") or "Gemini 4 Hydrogen (Medium)"
         return base
-    base = os.environ.get("ENEIK_RELAY_L2_MODEL") or os.environ.get("ENEIK_RELAY_MODEL") or "Gemini 4 Neon (Medium)"
+    base = os.environ.get("ENEIK_RELAY_L2_MODEL") or os.environ.get("ENEIK_RELAY_MODEL") or "Gemini 4 Hydrogen (Medium)"
     if eff_tier == "high":
-        return os.environ.get("ENEIK_RELAY_L2_HIGH_MODEL") or model_escalation.promote_model_to_high(base)
+        return os.environ.get("ENEIK_RELAY_L2_HIGH_MODEL") or "Gemini 4 Neon (Medium)"
     return base
 
 
@@ -582,6 +590,19 @@ def run_agent_command(user, prompt, timeout_seconds=1200):
         log(f"Такт [{user}] зафиксировал коммит {head_after[:7]} (успех).")
         return True, "Commit made"
     return False, combined_err
+
+
+def quota_gate_wait_seconds(err_text, now=None, min_wait=300, max_wait=21600, buffer_sec=30):
+    """'agy_gate:*' -> секунды до сброса суточного лимита AGY (граница UTC-суток), иначе None.
+
+    Гейт бюджета срабатывает ДО вызова LLM (расход = 0), поэтому он не является ошибкой роли
+    и не должен расходовать попытки WORK_ORDER_GUARD — только ждать сброса квоты.
+    """
+    if not err_text or not str(err_text).startswith("agy_gate:"):
+        return None
+    now = time.time() if now is None else now
+    next_reset = (int(now) // 86400 + 1) * 86400
+    return max(min_wait, min(max_wait, next_reset - int(now) + buffer_sec))
 
 
 def parse_quota_reset_seconds(err_text, default_wait=900, max_wait=21600, buffer_sec=30):

@@ -166,24 +166,26 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         dec, _, detail = self.bg.check_relay_budget(now=1_800_000_000.0)
         self.assertEqual(dec, "run", f"Relay starved by ops chat: {detail}")
 
-        # 3. Frugal per-role model selection in relay
+        # 3. Frugal weak-first per-role model selection in relay
         relay = load_module("autonomous_factory_relay_test", SCRIPTS_DIR / "autonomous_factory_relay.py")
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ENEIK_RELAY_L1_MODEL", None)
             os.environ.pop("ENEIK_RELAY_AESTHETIC_MODEL", None)
             os.environ.pop("ENEIK_RELAY_L2_MODEL", None)
             os.environ.pop("ENEIK_RELAY_MODEL", None)
-            self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Neon (Medium)")
-            self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (Medium)")
-            self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (Medium)")
+            self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Hydrogen (Medium)")
+            self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (Low)")
+            self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Hydrogen (Medium)")
 
-        # 4. server.py anti-hang schedule_guard, single-account philosopher chain, Neon-first auto, no timeout retries
+        # 4. server.py anti-hang schedule_guard, single-account philosopher chain, weak-first auto + user escalation, no timeout retries
         ops_text = Path("/opt/sovereign-ops/server.py").read_text(encoding="utf-8")
         self.assertIn("ANTI-HANG", ops_text)
         self.assertIn("schedule_guard", ops_text)
         self.assertIn('if channel == "philosopher":\n        acc_chain = ["account_primary"]', ops_text)
-        self.assertIn('["Gemini 4 Neon (Medium)", "Gemini 4 Hydrogen (Medium)"]', ops_text)
-        self.assertIn("if _is_timeout_err(res):", ops_text)
+        self.assertIn('("Gemini 4 Hydrogen (Medium)", "Gemini 4 Neon (Medium)")', ops_text)
+        self.assertIn("ACCOUNT_GEMINI_MODELS_STRONG", ops_text)
+        self.assertIn("_user_requests_strong_model", ops_text)
+        self.assertIn("_is_timeout_err(res):", ops_text)
 
         # 5. Live process falsification: mock hung agy subprocess that calls schedule + answers + sleeps 60s
         fake_agy = Path(self.tmpdir.name) / "fake_agy.py"
@@ -227,11 +229,11 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
             stall_threshold_sec=7200,
         )
         self.assertEqual(st0["tier"], "medium")
-        self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Neon (Medium)")
-        self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (Medium)")
-        self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (Medium)")
+        self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Hydrogen (Medium)")
+        self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Hydrogen (Medium)")
+        self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (Low)")
 
-        # 2. No progress for >= 2h (7200s) -> automatic escalation to High
+        # 2. No progress for >= 2h (7200s) -> automatic escalation to stronger tier
         st1 = esc.evaluate_escalation(
             now=t0 + 7200,
             code_commit="aaa111",
@@ -246,11 +248,11 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
             os.environ.pop("ENEIK_RELAY_L1_HIGH_MODEL", None)
             os.environ.pop("ENEIK_RELAY_L2_HIGH_MODEL", None)
             os.environ.pop("ENEIK_RELAY_AESTHETIC_HIGH_MODEL", None)
-            self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Neon (High)")
-            self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (High)")
-            self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (High)")
+            self.assertEqual(relay.select_relay_model("remotecli2"), "Gemini 4 Neon (Medium)")
+            self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (Medium)")
+            self.assertEqual(relay.select_relay_model("root"), "Gemini 4 Hydrogen (Medium)")
 
-        # 3. Objective product progress (done+review increases) -> automatic recovery to Medium
+        # 3. Objective product progress (done+review increases) -> automatic recovery to weak base tier
         st2 = esc.evaluate_escalation(
             now=t0 + 7300,
             code_commit="aaa111",
@@ -260,7 +262,7 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
             stall_threshold_sec=7200,
         )
         self.assertEqual(st2["tier"], "medium")
-        self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Neon (Medium)")
+        self.assertEqual(relay.select_relay_model("remotecli"), "Gemini 4 Hydrogen (Medium)")
 
         # 4. Consecutive WO failures (>= 2) -> immediate escalation to High even before 2h
         st3 = esc.evaluate_escalation(
@@ -285,6 +287,36 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         )
         self.assertEqual(st4["tier"], "medium")
         self.assertEqual(st4["last_code_commit"], "bbb222")
+
+    def test_agy_gate_block_does_not_burn_work_order_attempts(self):
+        """Falsification of the 2026-12-01 death-spiral: a budget gate block (0 LLM cost)
+        must NOT count as a role failure, and must wait for the real daily reset instead
+        of looping forever on the 3/3 exhausted pause."""
+        relay = load_module("autonomous_factory_relay_gate_test", SCRIPTS_DIR / "autonomous_factory_relay.py")
+        # 18:30 UTC -> daily AGY reset at 00:00 UTC (+30s buffer)
+        now = 1_796_000_000.0 - (1_796_000_000.0 % 86400) + 18 * 3600 + 1800
+        ws = {"pending_stage": "aesthetic", "attempts": 3, "last": now - 3600, "cooldown_until": 0}
+
+        kind, wait_s, new_ws = relay.record_work_order_outcome(
+            ws, now, False, "agy_gate:agy_daily_limit(25/25)", stage="aesthetic"
+        )
+        self.assertEqual(kind, "quota_wait")
+        self.assertEqual(new_ws["attempts"], 3, "gate block must not increment work-order attempts")
+        self.assertEqual(new_ws["pending_stage"], "aesthetic")
+        self.assertGreater(wait_s, 0)
+        self.assertLessEqual(wait_s, 6 * 3600 + 30)
+        self.assertEqual(new_ws["cooldown_until"], now + wait_s)
+
+        # Quota wait wins over the exhausted latch -> relay goes to sleep instead of the 600s error loop
+        dec, ws_dec = relay.work_order_retry_decision(new_ws, now + 60, max_attempts=3)
+        self.assertEqual(dec, "wait")
+        dec_after, _ = relay.work_order_retry_decision(new_ws, now + wait_s + 1, max_attempts=3)
+        self.assertEqual(dec_after, "exhausted", "attempts still capped, reset day must clear them explicitly")
+
+        # Real role failure is still counted as before (no regression in the guard)
+        kind_f, _, ws_f = relay.record_work_order_outcome({"attempts": 0}, now, False, "сессия завершилась ошибкой", stage="l2")
+        self.assertEqual(kind_f, "failed")
+        self.assertEqual(ws_f["attempts"], 1)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
