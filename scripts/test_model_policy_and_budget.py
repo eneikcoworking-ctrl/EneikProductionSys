@@ -88,8 +88,8 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         self.assertEqual(bridge.normalize_model_name("gemini-4-neon-high"), "Gemini 4 Neon (Medium)")
         self.assertEqual(bridge.normalize_model_name("gemini-4-hydrogen-high"), "Gemini 4 Hydrogen (Medium)")
 
-    def test_deepseek_token_usage_pricing_breakdown(self):
-        # Exact usage breakdown test
+    def test_deepseek_token_usage_breakdown_is_the_only_budget_unit(self):
+        # Учёт реальных токенов по разбивке usage (директива Оператора 2026-12-01).
         usage = {
             "prompt_tokens": 10000,
             "prompt_cache_hit_tokens": 8000,
@@ -97,15 +97,82 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
             "completion_tokens": 500,
             "total_tokens": 10500,
         }
-        # 8000 * 0.07/1M + 2000 * 0.27/1M + 500 * 1.10/1M = 0.00056 + 0.00054 + 0.00055 = 0.00165 USD
-        usd = self.bg.record_deepseek_usage("deepseek-v4-pro", usage=usage)
-        self.assertAlmostEqual(usd, 0.00165, places=5)
+        charged = self.bg.record_deepseek_usage("deepseek-v4-pro", usage=usage, source="unit-test")
+        self.assertEqual(charged, 10500)
         st = self.bg.get_status()
-        self.assertAlmostEqual(st["deepseek_usd_est"], 0.00165, places=5)
+        self.assertEqual(
+            st["deepseek_tokens"], {"cache_hit": 8000, "cache_miss": 2000, "completion": 500, "total": 10500}
+        )
+        self.assertEqual(st["deepseek_tokens_by_model"]["deepseek-v4-pro"]["total"], 10500)
+        self.assertEqual(st["deepseek_tokens_by_source"]["unit-test"], 10500)
+        self.assertEqual(self.bg.deepseek_tokens_today(st), 10500)
+        # USD — только справочное зеркало, не бюджетная единица.
+        self.assertGreater(st["deepseek_usd_ref"], 0.0)
 
-        # Legacy total_tokens call without artificial 500-token inflation
-        usd2 = self.bg.record_deepseek_usage("deepseek-flash", total_tokens=100)
-        self.assertAlmostEqual(usd2, 0.00002, places=6)
+        # Legacy total_tokens без разбивки: классифицируется как uncached prompt (без занижения).
+        charged2 = self.bg.record_deepseek_usage("deepseek-flash", total_tokens=100)
+        self.assertEqual(charged2, 100)
+        st2 = self.bg.get_status()
+        self.assertEqual(st2["deepseek_tokens"]["total"], 10600)
+        self.assertEqual(st2["deepseek_tokens"]["cache_miss"], 2100)
+
+    def test_token_daily_limit_blocks_and_usd_env_has_no_power(self):
+        """Фальсификация: поднятие USD-лимита не даёт ни одного лишнего токена."""
+        os.environ["ENEIK_DEEPSEEK_DAILY_TOKENS"] = "1000"
+        self.addCleanup(os.environ.pop, "ENEIK_DEEPSEEK_DAILY_TOKENS", None)
+        try:
+            self.bg.record_deepseek_usage("deepseek-flash", total_tokens=900)
+            ok, reason = self.bg.can_use_deepseek(estimated_tokens=200, check_remote_balance=False)
+            self.assertFalse(ok, "токенный гейт обязан блокировать до лимита")
+            self.assertIn("deepseek_daily_tokens_limit", reason)
+
+            # Даже «щедрый» долларовый лимит в state/ENV не открывает гейт.
+            def _legacy_usd(s):
+                s["limits"]["deepseek_daily_usd"] = 10_000.0
+                s["deepseek_usd_est"] = 0.0
+                s["deepseek_usd_ref"] = 0.0
+                return None, True
+            self.bg._with_lock(_legacy_usd)
+            ok2, reason2 = self.bg.can_use_deepseek(estimated_tokens=200, check_remote_balance=False)
+            self.assertFalse(ok2, "USD-поле не должно влиять на гейт бюджета")
+            self.assertIn("deepseek_daily_tokens_limit", reason2)
+        finally:
+            pass
+
+    def test_daily_token_hard_cap_cannot_be_raised_by_env(self):
+        """Стоп-кран Класса C: ENV может снижать лимит токенов, но не поднимать сверх потолка."""
+        os.environ["ENEIK_DEEPSEEK_DAILY_TOKENS"] = "999999999999"
+        self.addCleanup(os.environ.pop, "ENEIK_DEEPSEEK_DAILY_TOKENS", None)
+        self.bg.record_deepseek_usage("deepseek-flash", total_tokens=10)
+        st = self.bg.get_status()
+        self.assertLessEqual(
+            int(st["limits"]["deepseek_daily_tokens"]), self.bg.DEEPSEEK_DAILY_TOKENS_HARD_CAP
+        )
+
+    def test_turn_token_cap_in_ops_budget_module(self):
+        """Per-message cap считается в токенах, а не в USD."""
+        ops_path = Path("/opt/sovereign-ops/ops_llm_budget.py")
+        ops_budget = load_module("ops_llm_budget_test", ops_path) if ops_path.exists() else None
+        if ops_budget is None:
+            self.skipTest("sovereign-ops/ops_llm_budget.py недоступен")
+        payload = b"x" * 5_000
+        self.assertEqual(ops_budget.estimate_deepseek_tokens(payload, 8_000), 5_000 + 2048 + 8_000)
+        self.assertEqual(
+            ops_budget._usage_tokens({"prompt_tokens": 1000, "prompt_cache_hit_tokens": 800, "completion_tokens": 50}),
+            (800, 200, 50, 1050),
+        )
+        with mock.patch.object(self.bg, "read_deepseek_api_key", return_value="sk-test"), \
+             mock.patch.object(self.bg, "get_status", return_value=self.bg.get_status()):
+            day = ops_budget.reserve_deepseek(self.bg, 1_000, turn_tokens=0)
+            self.assertIsInstance(day, str)
+            charged = ops_budget.settle_deepseek(
+                self.bg, day, "deepseek-flash", 1_000,
+                usage={"prompt_tokens": 300, "prompt_cache_hit_tokens": 200, "completion_tokens": 100},
+            )
+            self.assertEqual(charged, 400)
+        st = self.bg.get_status()
+        self.assertEqual(st["deepseek_tokens"]["total"], 400)
+        self.assertEqual(st["deepseek_tokens_by_source"]["ops_console"], 400)
 
     def test_agy_account_limit_marking_and_status(self):
         self.bg.mark_agy_limit("account_primary", "429 RESOURCE_EXHAUSTED", cooldown_sec=1800)

@@ -36,16 +36,25 @@ DEFAULT_LIMITS = {
     # Emergency-кредиты: суточный лимит тиков релея не должен «молча» блокировать
     # прорыв подтверждённого простоя >= 5ч (директива Оператора 2026-11-30).
     "relay_emergency_credits_daily": int(os.environ.get("ENEIK_RELAY_EMERGENCY_CREDITS_DAILY", "8")),
-    "deepseek_daily_usd": float(os.environ.get("ENEIK_DEEPSEEK_DAILY_USD", "1.50")),
+    # ДИРЕКТИВА ОПЕРАТОРА 2026-12-01: учёт и гейты — ТОЛЬКО в токенах.
+    # USD больше не является бюджетной единицей: остались лишь физический стоп-кран
+    # баланса аккаунта (deepseek_balance_*_usd) и справочное зеркало deepseek_usd_ref.
+    "deepseek_daily_tokens": int(os.environ.get("ENEIK_DEEPSEEK_DAILY_TOKENS", "4000000")),
+    "deepseek_turn_max_tokens": int(os.environ.get("ENEIK_DEEPSEEK_TURN_MAX_TOKENS", "400000")),
     "deepseek_balance_floor_usd": float(os.environ.get("ENEIK_DEEPSEEK_BALANCE_FLOOR_USD", "0.20")),
     "deepseek_balance_cache_sec": 300,
     "deepseek_exhausted_cooldown_sec": 1800,
 }
 
-# Approximate blended $/1M tokens (conservative ceiling for local accounting)
-MODEL_USD_PER_1M = {
-    "deepseek-flash": 0.45,
-    "deepseek-v4-pro": 1.80,
+# Дневной лимит токенов сверх этого значения не поднимается никаким ENV: смена лимита —
+# только правка кода/директивой Оператора (стоп-краны Класса C по бюджету).
+DEEPSEEK_DAILY_TOKENS_HARD_CAP = 40_000_000
+
+# Официальные ставки DeepSeek ($/1M токенов) — ТОЛЬКО для справочного зеркала стоимости.
+# Ни один гейт бюджета не использует эти значения.
+DEEPSEEK_RATES_REF_USD_PER_1M = {
+    "deepseek-flash": (0.07, 0.27, 1.10),   # cache hit, cache miss, completion
+    "deepseek-v4-pro": (0.14, 0.54, 2.20),
 }
 
 
@@ -92,7 +101,14 @@ def _empty_state(day: str) -> dict[str, Any]:
         "relay_emergency_grants": [],
         "deepseek_calls": 0,
         "deepseek_calls_by_model": {},
-        "deepseek_usd_est": 0.0,
+        # Реальные затраты токенов (единственная бюджетная единица с 2026-12-01).
+        # cache_hit / cache_miss — классы prompt-токенов, completion — ответ модели.
+        "deepseek_tokens": {"cache_hit": 0, "cache_miss": 0, "completion": 0, "total": 0},
+        "deepseek_tokens_by_model": {},
+        "deepseek_tokens_by_source": {},
+        # Справочное зеркало ($) из официальных ставок: НЕ гейт, только для чтения глазами.
+        "deepseek_usd_ref": 0.0,
+        "deepseek_usd_est": 0.0,  # legacy-алиас deepseek_usd_ref (совместимость читателей)
         "deepseek_last_balance_usd": None,
         "deepseek_balance_checked_at": 0.0,
         "deepseek_exhausted_until": 0.0,
@@ -137,7 +153,33 @@ def _load_unlocked(now: float | None = None) -> dict[str, Any]:
                     limits["relay_daily_ticks"] = int(os.environ["ENEIK_RELAY_DAILY_TICKS"])
                 if "ENEIK_RELAY_COOLDOWN_SEC" in os.environ:
                     limits["relay_cooldown_sec"] = int(os.environ["ENEIK_RELAY_COOLDOWN_SEC"])
+                if "ENEIK_DEEPSEEK_DAILY_TOKENS" in os.environ:
+                    limits["deepseek_daily_tokens"] = int(os.environ["ENEIK_DEEPSEEK_DAILY_TOKENS"])
+                if "ENEIK_DEEPSEEK_TURN_MAX_TOKENS" in os.environ:
+                    limits["deepseek_turn_max_tokens"] = int(os.environ["ENEIK_DEEPSEEK_TURN_MAX_TOKENS"])
+                # Потолок поднять нельзя даже через ENV/файл бюджета (стоп-кран Класса C).
+                limits["deepseek_daily_tokens"] = max(
+                    1, min(int(limits.get("deepseek_daily_tokens", 4_000_000)), DEEPSEEK_DAILY_TOKENS_HARD_CAP)
+                )
+                limits["deepseek_turn_max_tokens"] = max(
+                    1, min(int(limits.get("deepseek_turn_max_tokens", 400_000)), int(limits["deepseek_daily_tokens"]))
+                )
                 merged["limits"] = limits
+                # Нормализация токенного учёта для старых state-файлов (без миграции $ -> токены:
+                # исторические значения USD не подделываются под токены).
+                tok = merged.get("deepseek_tokens")
+                if not isinstance(tok, dict):
+                    tok = {}
+                merged["deepseek_tokens"] = {
+                    "cache_hit": int(tok.get("cache_hit", 0) or 0),
+                    "cache_miss": int(tok.get("cache_miss", 0) or 0),
+                    "completion": int(tok.get("completion", 0) or 0),
+                    "total": int(tok.get("total", 0) or 0),
+                }
+                if not isinstance(merged.get("deepseek_tokens_by_model"), dict):
+                    merged["deepseek_tokens_by_model"] = {}
+                if not isinstance(merged.get("deepseek_tokens_by_source"), dict):
+                    merged["deepseek_tokens_by_source"] = {}
                 merged["agy_accounts"] = dict(data.get("agy_accounts") or {})
                 return merged
         except Exception:
@@ -220,7 +262,17 @@ def fetch_deepseek_balance_usd(api_key: str, timeout: int = 8) -> float | None:
     return None
 
 
-def can_use_deepseek(estimated_usd: float = 0.02, check_remote_balance: bool = True) -> tuple[bool, str]:
+def deepseek_tokens_today(state: dict[str, Any] | None = None) -> int:
+    """Суммарные токены за текущий бюджетный день (реальный расход)."""
+    st = state if state is not None else get_status()
+    tok = st.get("deepseek_tokens") or {}
+    total = int(tok.get("total", 0) or 0)
+    if total > 0:
+        return total
+    return int(tok.get("cache_hit", 0) or 0) + int(tok.get("cache_miss", 0) or 0) + int(tok.get("completion", 0) or 0)
+
+
+def can_use_deepseek(estimated_tokens: int = 20_000, check_remote_balance: bool = True) -> tuple[bool, str]:
     api_key = read_deepseek_api_key()
     if not api_key:
         return False, "deepseek_key_missing"
@@ -233,15 +285,11 @@ def can_use_deepseek(estimated_usd: float = 0.02, check_remote_balance: bool = T
         rem = int(float(st["deepseek_exhausted_until"]) - now)
         return False, f"deepseek_balance_exhausted_cooldown({rem}s)"
 
-    # Safety ceiling: daily spend limit
-    usd_est = float(st.get("deepseek_usd_est", 0.0))
-    daily_usd = float(limits["deepseek_daily_usd"])
-    if usd_est + estimated_usd > daily_usd:
-        # If user has healthy real balance (>= $0.50), do not hard block solely on local estimate
-        if cached_bal is not None and float(cached_bal) >= 0.50 and (usd_est + estimated_usd) <= daily_usd * 2.0:
-            pass
-        else:
-            return False, f"deepseek_daily_usd_limit({usd_est:.3f}/{daily_usd})"
+    # Бюджетный гейт — ТОЛЬКО токены (директива Оператора 2026-12-01).
+    used_tokens = deepseek_tokens_today(st)
+    daily_tokens = int(limits["deepseek_daily_tokens"])
+    if used_tokens + max(int(estimated_tokens or 0), 0) > daily_tokens:
+        return False, f"deepseek_daily_tokens_limit({used_tokens}/{daily_tokens})"
 
     if check_remote_balance:
         last_checked = float(st.get("deepseek_balance_checked_at", 0.0))
@@ -273,40 +321,82 @@ def mark_deepseek_exhausted(reason: str = "http_402") -> None:
     _with_lock(_op)
 
 
+def _token_breakdown(usage: dict[str, Any] | None, total_tokens: int = 0) -> tuple[int, int, int, int]:
+    """Возвращает (cache_hit, cache_miss, completion, total) в токенах.
+
+    Приоритет — фактические поля `usage` от API DeepSeek. Если разбивки нет,
+    единственная честная величина — total_tokens (классифицируем как uncached prompt:
+    завышение, а не занижение расхода).
+    """
+    total_fallback = max(int(total_tokens or 0), 0)
+    if usage and isinstance(usage, dict):
+        try:
+            hit = max(int(usage.get("prompt_cache_hit_tokens", 0) or 0), 0)
+            prompt = max(int(usage.get("prompt_tokens", 0) or 0), 0)
+            miss = max(int(usage.get("prompt_cache_miss_tokens", 0) or 0), 0)
+            comp = max(int(usage.get("completion_tokens", 0) or 0), 0)
+            total = max(int(usage.get("total_tokens", 0) or 0), 0)
+        except (TypeError, ValueError):
+            return 0, total_fallback, 0, total_fallback
+        if miss == 0 and prompt > hit:
+            miss = prompt - hit
+        if comp == 0 and total > prompt:
+            comp = total - prompt
+        if total == 0:
+            total = max(prompt, hit + miss) + comp
+        if total > 0:
+            return hit, miss, comp, total
+    return 0, total_fallback, 0, total_fallback
+
+
+def _usd_reference(model: str, hit: int, miss: int, comp: int) -> float:
+    """Справочное зеркало стоимости. Гейты бюджета его НЕ используют."""
+    rates = DEEPSEEK_RATES_REF_USD_PER_1M.get(model)
+    if rates is None:
+        rates = DEEPSEEK_RATES_REF_USD_PER_1M["deepseek-v4-pro"] if "pro" in (model or "") else DEEPSEEK_RATES_REF_USD_PER_1M["deepseek-flash"]
+    cache_rate, input_rate, output_rate = rates
+    usd = (hit * cache_rate + miss * input_rate + comp * output_rate) / 1_000_000.0
+    return round(max(usd, 0.0), 6)
+
+
 def record_deepseek_usage(
     model: str,
     total_tokens: int = 0,
     source: str = "generic",
     usage: dict[str, Any] | None = None,
-) -> float:
+) -> int:
     """
-    Records DeepSeek API usage with exact token breakdown when available:
-    - prompt_cache_hit_tokens: $0.07 / 1M
-    - prompt_cache_miss_tokens: $0.27 / 1M
-    - completion_tokens: $1.10 / 1M
-    When only total_tokens is provided, uses realistic blended rate ($0.35/1M pro, $0.20/1M flash).
-    """
-    if usage and isinstance(usage, dict):
-        hit = int(usage.get("prompt_cache_hit_tokens", 0))
-        miss = int(usage.get("prompt_cache_miss_tokens", 0))
-        prompt_total = int(usage.get("prompt_tokens", 0))
-        if miss == 0 and prompt_total > hit:
-            miss = prompt_total - hit
-        comp = int(usage.get("completion_tokens", 0))
-        usd = (hit * 0.07 + miss * 0.27 + comp * 1.10) / 1_000_000.0
-    else:
-        rate = 0.35 if ("pro" in model or model == "deepseek-api-fallback") else 0.20
-        usd = (max(total_tokens, 0) / 1_000_000.0) * rate
+    Учитывает реальный расход DeepSeek в ТОКЕНАХ (единственная бюджетная единица).
 
-    usd = round(max(usd, 0.0), 6)
+    Возвращает фактически списанные токены (total). Разбивка сохраняется
+    по классам (cache hit / cache miss / completion), по моделям и по источникам.
+    """
+    hit, miss, comp, total = _token_breakdown(usage, total_tokens)
+    usd_ref = _usd_reference(model, hit, miss, comp)
 
     def _op(st):
         st["deepseek_calls"] = int(st.get("deepseek_calls", 0)) + 1
         by_m = st.setdefault("deepseek_calls_by_model", {})
         by_m[model] = int(by_m.get(model, 0)) + 1
-        st["deepseek_usd_est"] = round(float(st.get("deepseek_usd_est", 0.0)) + usd, 6)
-        return usd, True
-    return _with_lock(_op)
+
+        tok = st.setdefault("deepseek_tokens", {})
+        for key, val in (("cache_hit", hit), ("cache_miss", miss), ("completion", comp), ("total", total)):
+            tok[key] = int(tok.get(key, 0) or 0) + int(val)
+
+        per_model = st.setdefault("deepseek_tokens_by_model", {}).setdefault(
+            model, {"cache_hit": 0, "cache_miss": 0, "completion": 0, "total": 0}
+        )
+        for key, val in (("cache_hit", hit), ("cache_miss", miss), ("completion", comp), ("total", total)):
+            per_model[key] = int(per_model.get(key, 0) or 0) + int(val)
+
+        per_source = st.setdefault("deepseek_tokens_by_source", {})
+        per_source[source] = int(per_source.get(source, 0) or 0) + int(total)
+
+        st["deepseek_usd_ref"] = round(float(st.get("deepseek_usd_ref", 0.0) or 0.0) + usd_ref, 6)
+        st["deepseek_usd_est"] = st["deepseek_usd_ref"]  # legacy-алиас
+        return total, True
+
+    return int(_with_lock(_op))
 
 
 def parse_reset_seconds(text: str) -> int:
@@ -516,5 +606,21 @@ if __name__ == "__main__":
         print(json.dumps(set_factory_paused(True, reason), ensure_ascii=False, indent=2))
     elif len(sys.argv) >= 2 and sys.argv[1] == "resume":
         print(json.dumps(set_factory_paused(False, ""), ensure_ascii=False, indent=2))
+    elif len(sys.argv) >= 2 and sys.argv[1] == "tokens":
+        st = get_status()
+        tok = st.get("deepseek_tokens") or {}
+        limits = st["limits"]
+        print(json.dumps({
+            "day": st.get("day"),
+            "unit": "tokens",
+            "tokens_today": deepseek_tokens_today(st),
+            "daily_limit_tokens": int(limits["deepseek_daily_tokens"]),
+            "turn_max_tokens": int(limits["deepseek_turn_max_tokens"]),
+            "breakdown": tok,
+            "by_model": st.get("deepseek_tokens_by_model", {}),
+            "by_source": st.get("deepseek_tokens_by_source", {}),
+            "calls_today": st.get("deepseek_calls", 0),
+            "usd_reference_only": st.get("deepseek_usd_ref", 0.0),
+        }, ensure_ascii=False, indent=2))
     else:
         print(json.dumps(get_status(), ensure_ascii=False, indent=2))

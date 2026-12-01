@@ -229,3 +229,15 @@
 - `sovereign-ops` (пульт/чат) оставлен живым.
 
 **Постоянное правило до отмены:** ни L1, ни L2, ни Эстетик не выдают наряды, не пробуждают релей, не создают PR и не «восстанавливают» упавшие юниты фабрики. Разморозка — только по явной команде Оператора, порядок в [FREEZE_2026-11-30.md](file:///opt/EneikProductionSys/docs/reports/FREEZE_2026-11-30.md).
+
+
+## [2026-12-01 18:35:00 UTC] ДИРЕКТИВА ОПЕРАТОРА (Дмитрий Ефремов) -> L1/L2/Эстетик
+**Тема:** Единственная бюджетная единица — реальные токены. USD как учётная величина отменён
+**Текст:** «Всё считаем только в токенах теперь. Считаем только реальные затраты токенов.»
+**Инженерная трансляция L1 (исполнено в этом же проходе):**
+1. **Учёт = факт API.** `record_deepseek_usage()` в `scripts/eneik_budget_guard.py` теперь возвращает и копит ТОКЕНЫ (`prompt_cache_hit`, `prompt_cache_miss`, `completion`, `total`), без разбивки по моделям и источникам (`deepseek_tokens_by_model`, `deepseek_tokens_by_source`). При наличии только `total_tokens` токены классифицируются как uncached prompt — завышение, а не занижение.
+2. **Гейты бюджета — только токены.** `deepseek_daily_tokens` (по умолчанию 4 000 000/сут) и `deepseek_turn_max_tokens` (400 000 на одно сообщение пульта). ENV `ENEIK_DEEPSEEK_DAILY_USD` выведен из юнита пульта и обнулён как гейт: USD-поле (`deepseek_usd_ref`) — справочное зеркало для глаз, не лимит.
+3. **Стоп-кран Класса C сохранён:** `DEEPSEEK_DAILY_TOKENS_HARD_CAP = 40 000 000` — ENV/файл бюджета могут только снижать лимит токенов, поднять сверх потолка нельзя.
+4. **Что осталось в USD (и почему это не учёт):** только физический стоп-кран реального баланса аккаунта DeepSeek (`deepseek_balance_floor_usd`) и кэш проверки баланса — это факт отказа API, а не метрика расхода.
+5. **Приборы:** `python3 scripts/eneik_budget_guard.py tokens` — сводка «токены за день / лимит / разбивка / по моделям / по источникам»; PWA-виджет DeepSeek и `relay_efficiency_ledger` переведены на токены (включая KPI «токенов на такт»).
+6. **Заслон-тесты (фальсификация):** `test_token_daily_limit_blocks_and_usd_env_has_no_power` (подъём USD-лимита не даёт ни одного лишнего токена), `test_daily_token_hard_cap_cannot_be_raised_by_env`, `test_turn_token_cap_in_ops_budget_module`, `test_deepseek_token_usage_breakdown_is_the_only_budget_unit` — 12/12 green.

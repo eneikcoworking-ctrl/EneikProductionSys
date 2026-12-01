@@ -64,7 +64,9 @@ class BridgeDeepSeekBudgetTest(unittest.TestCase):
                 with urllib.request.urlopen(rec_req) as resp:
                     self.assertEqual(resp.status, 200)
                     rec_data = json.loads(resp.read().decode("utf-8"))
-                    self.assertGreater(rec_data["recorded_usd"], 0.0)
+                    # Учёт только в токенах: 10000 prompt + 500 completion = 10500 токенов.
+                    self.assertEqual(rec_data["unit"], "tokens")
+                    self.assertEqual(rec_data["recorded_tokens"], 10500)
 
                 exh_req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/budget/deepseek/exhausted",

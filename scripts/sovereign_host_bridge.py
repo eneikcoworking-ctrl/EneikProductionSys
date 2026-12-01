@@ -214,11 +214,21 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
 
         if path == "/budget/deepseek/can-use":
             qs = urllib.parse.parse_qs(parsed.query)
-            try:
-                est_usd = float(qs.get("estimated_usd", ["0.03"])[0])
-            except (TypeError, ValueError):
-                est_usd = 0.03
-            allowed, reason = budget_guard.can_use_deepseek(estimated_usd=est_usd)
+            # Учёт ТОЛЬКО в токенах (директива Оператора 2026-12-01).
+            # Legacy-клиенты (Java-роутер Фабрики 1.0) присылают estimated_usd — конвертируем
+            # по консервативной ставке uncached-input $0.27/1M, чтобы не занизить резерв.
+            est_tokens = 0
+            if qs.get("estimated_tokens"):
+                try:
+                    est_tokens = max(0, int(float(qs["estimated_tokens"][0] or 0)))
+                except (TypeError, ValueError):
+                    est_tokens = 0
+            elif qs.get("estimated_usd"):
+                try:
+                    est_tokens = max(0, int(float(qs["estimated_usd"][0] or 0) / 0.27 * 1_000_000))
+                except (TypeError, ValueError):
+                    est_tokens = 0
+            allowed, reason = budget_guard.can_use_deepseek(estimated_tokens=est_tokens)
             self._send_json(200, {"allowed": bool(allowed), "reason": str(reason)})
             return
 
@@ -263,13 +273,13 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             "total_tokens": total_tokens,
         }
         has_breakdown = any(usage[k] > 0 for k in ("prompt_tokens", "completion_tokens", "prompt_cache_hit_tokens"))
-        recorded_usd = budget_guard.record_deepseek_usage(
+        recorded_tokens = budget_guard.record_deepseek_usage(
             model,
             total_tokens=total_tokens,
             source=source,
             usage=usage if has_breakdown else None,
         )
-        self._send_json(200, {"recorded_usd": float(recorded_usd)})
+        self._send_json(200, {"recorded_tokens": int(recorded_tokens), "unit": "tokens"})
 
     def handle_budget_deepseek_exhausted(self, payload):
         reason = str(payload.get("reason") or "http_402")
@@ -328,7 +338,7 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         # 1. DeepSeek-first cascade (deepseek-flash -> deepseek-v4-pro) with 0% AGY quota usage
         deepseek_fail_reason = ""
         if BRIDGE_PRIMARY_PROVIDER != "agy_only":
-            ds_ok, ds_reason = budget_guard.can_use_deepseek(estimated_usd=0.03)
+            ds_ok, ds_reason = budget_guard.can_use_deepseek(estimated_tokens=32_000)
             if ds_ok:
                 ds_prompt = no_tools_header + raw_prompt + "\n\nREMINDER: Output ONLY the raw JSON object now."
                 for ds_model in select_deepseek_models(raw_model, payload):
@@ -350,7 +360,7 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                     except Exception as ds_exc:
                         deepseek_fail_reason = str(ds_exc)
                         sys.stderr.write(f"[SovereignBridge] DeepSeek ({ds_model}) failed: {deepseek_fail_reason[:200]}\n")
-                        still_ok, _ = budget_guard.can_use_deepseek(estimated_usd=0.03, check_remote_balance=False)
+                        still_ok, _ = budget_guard.can_use_deepseek(estimated_tokens=32_000, check_remote_balance=False)
                         if not still_ok:
                             break
             else:

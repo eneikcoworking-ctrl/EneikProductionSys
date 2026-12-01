@@ -130,7 +130,13 @@ def build(day: str) -> dict:
     self_events = sum(v["commits_main"] for v in self_.values())
 
     agy_calls = int(b.get("agy_calls", 0)) if b.get("day") == day else None
-    ds_usd = float(b.get("deepseek_usd_est", 0.0)) if b.get("day") == day else None
+    ds_tokens_bd = (b.get("deepseek_tokens") or {}) if b.get("day") == day else {}
+    ds_tokens = int(ds_tokens_bd.get("total", 0) or 0) or (
+        int(ds_tokens_bd.get("cache_hit", 0) or 0)
+        + int(ds_tokens_bd.get("cache_miss", 0) or 0)
+        + int(ds_tokens_bd.get("completion", 0) or 0)
+    )
+    ds_tokens = ds_tokens if b.get("day") == day else None
     n_ticks = ticks["ticks_started"] or None
 
     return {
@@ -138,7 +144,8 @@ def build(day: str) -> dict:
         "ticks": ticks,
         "agy_calls_budget": agy_calls,
         "agy_calls_by_source": b.get("agy_calls_by_source", {}) if b.get("day") == day else {},
-        "deepseek_usd_est": ds_usd,
+        "deepseek_tokens_budget": ds_tokens,
+        "deepseek_tokens_by_model": b.get("deepseek_tokens_by_model", {}) if b.get("day") == day else {},
         "payload_by_role": roles,
         "est_input_tokens_total": tokens_total,
         "value_events": {"product": value, "total": value_events},
@@ -147,7 +154,7 @@ def build(day: str) -> dict:
             "est_input_tokens_per_tick": int(tokens_total / n_ticks) if n_ticks else None,
             "est_input_tokens_per_value_event": int(tokens_total / value_events) if value_events else "INF",
             "value_ratio": round(value_events / (value_events + self_events), 3) if (value_events + self_events) else None,
-            "usd_per_tick": round(ds_usd / n_ticks, 4) if (ds_usd and n_ticks) else None,
+            "deepseek_tokens_per_tick": int(ds_tokens / n_ticks) if (ds_tokens and n_ticks) else None,
         },
     }
 
@@ -163,7 +170,8 @@ def render_md(rep: dict) -> str:
         f"| Тактов запущено (лог) | {rep['ticks']['ticks_started']} |",
         f"| 429-блокировок / пауз по daily_cap | {rep['ticks']['agy_429']} / {rep['ticks']['daily_cap_pauses']} |",
         f"| Вызовов agy (бюджет-файл) | {rep['agy_calls_budget']} |",
-        f"| DeepSeek, $ (оценка) | {rep['deepseek_usd_est']} |",
+        f"| DeepSeek, токенов за день (факт API) | {rep['deepseek_tokens_budget']} |",
+        f"| DeepSeek, токенов на такт | {k['deepseek_tokens_per_tick']} |",
         f"| Оценка входных токенов за день | {rep['est_input_tokens_total']:,} |",
         f"| **Токенов на такт** | **{k['est_input_tokens_per_tick']}** |",
         f"| **Токенов на событие клиентской ценности** | **{k['est_input_tokens_per_value_event']}** |",
