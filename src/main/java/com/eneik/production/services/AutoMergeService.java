@@ -97,6 +97,13 @@ public class AutoMergeService {
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker;
+
+    public void setMainHealthCircuitBreaker(com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker) {
+        this.mainHealthCircuitBreaker = mainHealthCircuitBreaker;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.eneik.production.toc.service.TocSentinelService tocSentinelService;
 
     public void setTocSentinelService(com.eneik.production.toc.service.TocSentinelService tocSentinelService) {
@@ -1138,6 +1145,7 @@ public class AutoMergeService {
 
         boolean mergeSuccess = false;
         boolean alreadyMergedExternally = false;
+        com.eneik.production.models.persistence.ProjectEntity mainRepairProject = null;
         boolean isConflictSimulated = review.getPrUrl() != null && (review.getPrUrl().contains("conflict") || review.getPrUrl().contains("dirty"));
 
         // Local review approval is necessary but not sufficient. GitHub's real checks are the merge
@@ -1246,9 +1254,15 @@ public class AutoMergeService {
             review.setCiStatus(checks.status());
             prReviewRepository.save(review);
             if (!checks.available() || !checks.successful()) {
-                log.warn("AutoMergeService: Refusing to merge PR {} because GitHub CI is {}: {}",
-                        review.getPrUrl(), checks.status(), checks.detail());
-                return;
+                if (canMergeMainRepairPr(reviewTask, githubPr, checks)) {
+                    mainRepairProject = reviewTask.getProject();
+                    log.warn("MAIN_REPAIR_MERGE: Merging repair PR {} despite inherited main CI failures: {}",
+                            review.getPrUrl(), checks.detail());
+                } else {
+                    log.warn("AutoMergeService: Refusing to merge PR {} because GitHub CI is {}: {}",
+                            review.getPrUrl(), checks.status(), checks.detail());
+                    return;
+                }
             }
             }
         }
@@ -1315,8 +1329,40 @@ public class AutoMergeService {
         }
 
         if (mergeSuccess) {
+            if (mainHealthCircuitBreaker != null && mainRepairProject != null) {
+                mainHealthCircuitBreaker.invalidate(mainRepairProject);
+            }
             recordSuccessfulMerge(review, pullRequestTarget);
         }
+    }
+
+    private boolean canMergeMainRepairPr(TaskEntity reviewTask,
+                                         GitHubPullRequestService.GitHubPullRequest githubPr,
+                                         GitHubPullRequestService.PullRequestChecks checks) {
+        if (mainHealthCircuitBreaker == null || reviewTask == null || reviewTask.getProject() == null) {
+            return false;
+        }
+        if (!isMainRepairPr(githubPr, reviewTask)) {
+            return false;
+        }
+        return mainHealthCircuitBreaker.isInheritedFailure(reviewTask.getProject(), checks);
+    }
+
+    static boolean isMainRepairPr(GitHubPullRequestService.GitHubPullRequest githubPr, TaskEntity reviewTask) {
+        if (githubPr != null && githubPr.title() != null) {
+            String lower = githubPr.title().trim().toLowerCase(java.util.Locale.ROOT);
+            if (lower.startsWith("fix(main-ci)") || lower.contains("main-repair")) {
+                return true;
+            }
+        }
+        if (reviewTask != null && reviewTask.getTitle() != null) {
+            String lower = reviewTask.getTitle().trim().toLowerCase(java.util.Locale.ROOT);
+            if (lower.startsWith("fix(main-ci)") || lower.contains("main-repair")
+                    || lower.contains("main_ci_recovery") || lower.equals("recovery: main ci green")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2992,7 +3038,7 @@ public class AutoMergeService {
         return "";
     }
 
-    private HttpResponse<String> sendGitHub(HttpClient client, HttpRequest request)
+    HttpResponse<String> sendGitHub(HttpClient client, HttpRequest request)
             throws java.io.IOException, InterruptedException {
         String operation = request.method() + " " + request.uri().getRawPath();
         if (request.uri().getRawQuery() != null) {

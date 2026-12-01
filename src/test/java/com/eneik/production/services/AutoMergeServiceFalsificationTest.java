@@ -765,4 +765,77 @@ class AutoMergeServiceFalsificationTest {
         verify(prReviews).save(validReview);
         verify(prReviews, never()).save(spoofedReview);
     }
+
+    @Test
+    @DisplayName("MainHealthCircuitBreaker: blocks PR with own failure when main is red, merges repair PR with inherited failure")
+    @SuppressWarnings("unchecked")
+    void allowsRepairPrWithInheritedFailureButBlocksPrWithOwnFailure() throws Exception {
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("eneik-factory-v2");
+        project.setStatus(ProjectStatus.active);
+        UUID taskId = UUID.randomUUID();
+
+        TaskEntity task = new TaskEntity();
+        task.setId(taskId);
+        task.setProject(project);
+        task.setTitle("Recovery: main CI green");
+        task.setStatus(TaskStatus.review);
+
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(UUID.randomUUID());
+        session.setTaskId(taskId);
+        session.setExternalSessionId("deepseek-repair-1");
+        session.setPrUrl("https://github.com/eneikdru/eneik-factory-v2/pull/99");
+
+        PrReviewEntity review = new PrReviewEntity();
+        review.setId(UUID.randomUUID());
+        review.setJulesSessionId(session.getId());
+        review.setPrUrl(session.getPrUrl());
+        review.setPrNumber(99);
+        review.setMerged(false);
+
+        var breaker = new com.eneik.production.services.quality.MainHealthCircuitBreaker(gitHub);
+        AutoMergeService spyService = org.mockito.Mockito.spy(service);
+        spyService.setMainHealthCircuitBreaker(breaker);
+
+        when(settings.effectiveBoolean("github_enabled")).thenReturn(true);
+        when(settings.effectiveValue("github_token")).thenReturn("ghp_test");
+        when(operationalPolicyService.authorize(project.getId(), OperationalAction.MERGE_PR))
+                .thenReturn(new OperationalPolicyService.OperationalDecision(
+                        project.getId(), OperationalAction.MERGE_PR, true, "ACTIVE", "PERMITTED", "ok", List.of(), null));
+        when(julesSessions.findById(session.getId())).thenReturn(Optional.of(session));
+        when(tasks.findById(taskId)).thenReturn(Optional.of(task));
+        when(gitHub.mergeableState(project, 99)).thenReturn(Optional.empty());
+        when(gitHub.branchChecks(project, "main")).thenReturn(
+                new GitHubPullRequestService.PullRequestChecks(
+                        true, false, "failure", "MeasurementStorageMigrationTest=failure"));
+
+        java.net.http.HttpResponse<String> okResponse = mock(java.net.http.HttpResponse.class);
+        when(okResponse.statusCode()).thenReturn(200);
+        when(okResponse.body()).thenReturn("{\"merged\":true}");
+        org.mockito.Mockito.doReturn(okResponse).when(spyService).sendGitHub(any(), any());
+
+        // Case 1: PR introduces its own failure -> MUST NOT merge even though main is red and title is fix(main-ci)
+        var repairPr = new GitHubPullRequestService.GitHubPullRequest(
+                session.getPrUrl(), 99, "fix(main-ci): repair migration test", "worker/" + taskId,
+                "eneik-bot", false, "main", false, Instant.now());
+        when(gitHub.fetchPullRequestByNumber("eneikdru", "eneik-factory-v2", 99)).thenReturn(Optional.of(repairPr));
+        when(gitHub.pullRequestChecks(project, 99)).thenReturn(
+                new GitHubPullRequestService.PullRequestChecks(
+                        true, false, "failure", "MeasurementStorageMigrationTest=failure, NewOwnTest=failure"));
+
+        spyService.executeMerge(review);
+        assertFalse(review.getMerged(), "PR with its own failure must never merge");
+        verify(spyService, never()).sendGitHub(any(), org.mockito.ArgumentMatchers.argThat(req -> "PUT".equals(req.method())));
+
+        // Case 2: PR fails ONLY on inherited main failure and is a repair PR -> MUST merge
+        when(gitHub.pullRequestChecks(project, 99)).thenReturn(
+                new GitHubPullRequestService.PullRequestChecks(
+                        true, false, "failure", "MeasurementStorageMigrationTest=failure"));
+
+        spyService.executeMerge(review);
+        assertTrue(review.getMerged(), "Repair PR with purely inherited main failure must merge");
+        verify(spyService).sendGitHub(any(), org.mockito.ArgumentMatchers.argThat(req -> "PUT".equals(req.method())));
+    }
 }

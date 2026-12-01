@@ -1,16 +1,21 @@
-# STATUS: ⛔ PROJECT FROZEN BY OPERATOR (2026-11-30 21:05 UTC) — ниже сохранён исторический статус на момент заморозки
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER (RELAY ONLY UNFROZEN 2026-12-01 UTC)
 
-**Директива Оператора:** «Останови пока фабрику. Проект заморозить» (`2026-11-30 ~20:57 UTC`).
+**Директива Оператора (2026-12-01):** «Только релей» — разморожен **только** контур L1↔L2↔Эстетик (`eneik-autonomous-factory.service` на `Gemini 4 Hydrogen Medium/Low`).
+`eneikproductionsys-backend-1`, `eneik-l1-patrol.timer`, `eneik-factory-watchdog.timer` и продукт `eneik-factory-v2` (`status=frozen`, `/etc/eneik/FACTORY_FROZEN`) **остаются замороженными** до отдельной команды Оператора.
 
-Исполнено (проверено живыми данными, не декларацией):
-1. `eneik-autonomous-factory.service` — **stopped + disabled** (релей L1↔L2 больше не тикает).
-2. `eneik-l1-patrol.timer` — **stopped + disabled** (2-часовой надфабричный патруль выключен).
-3. `eneik-factory-watchdog.timer` — **stopped + disabled** (авто-восстановление фабричного backend выключено).
-4. Продукт `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) — **`status=frozen` (FROZEN)** через канонический `POST /api/projects/{id}/pause`; оркестратор `ContinuousOrchestrationService` тикает только по `active`+`stalled`, поэтому проект выпал из конвейера. Открытые WIP-PR закрыты движком с причиной `Project paused by operator` (**open PR: 34 → 0**), ветки на GitHub сохранены (100 веток, `main = 3584affc` не тронут).
-5. **Латч заморозки:** `/etc/eneik/FACTORY_FROZEN` + systemd drop-in `ExecStartPre` у релея и патруля — случайный `systemctl start` падает с `FACTORY FROZEN by operator`, а не запускает станок.
-6. `sovereign-ops.service` (пульт/чат Оператора) **не тронут** — управление и диалог доступны. Интерактивная ttyd-сессия `agy` (порт 8766) оставлена живой.
+- **Диагностика L1 (`2026-12-01 12:06 UTC`, ветка `fix/red-main-test-contract-wo13` @ `12d80084`):**
+  - **Ресурсы хоста:** диск `/` = `72%` (`11G` свободно, `docker builder/image prune` = `0B`), RAM avail `1.8Gi`.
+  - **Обход `budget_guard` по DeepSeek (`D003`/`D005`/`D006`):** `sovereign_host_bridge.py` (`:8095`) проверяет `eneik_budget_guard.can_use_deepseek()` и пишет расход, но Java `WorkerExecutionRouter` (`HYBRID` и `DEEPSEEK_WORKTREE`) вызывает `DeepSeekWorktreeExecutionEngine` → `DeepSeekApiClient` напрямую в `api.deepseek.com`, минуя `eneik_budget_guard.py`. Также в `eneik_budget_guard.py:241` найден латентный `UnboundLocalError` (`cached_bal` до присваивания при превышении `daily_usd`).
+  - **Состояние WO #37 и `main`:** `MainHealthCircuitBreaker` в `src/` ещё отсутствует; ветка `fix/red-main-test-contract-wo13` (`12d80084`) содержит фиксы 31 теста под контракт без Jules.
+- **Активная очередь L2 (строго 1 механизм за такт, без разморозки `backend`/продукта):**
+  1. [ ] **Такт 1 — P0 WO #38 (Механизм №40, `docs/reports/PROGRAMMER_DIRECTIVES.md §40`):** закрыть обход `eneik_budget_guard.py` по DeepSeek в `WorkerExecutionRouter` + добавить HTTP-контракт `/budget/deepseek/*` в `sovereign_host_bridge.py` + починить `cached_bal` в `eneik_budget_guard.py:241` + попперовские тесты (Docker Maven `-m 2g` и Python unit tests).
+  2. [ ] **Такт 2 — P0 WO #37 (Механизм №39, `docs/reports/PROGRAMMER_DIRECTIVES.md §39`):** `MainHealthCircuitBreaker` (`OpsAuditorService` + `AutoMergeService`).
+  3. [ ] **Такт 3:** приведение `main` в зелёное состояние (проверка/интеграция `fix/red-main-test-contract-wo13`).
 
-Порядок разморозки описан в [FREEZE_2026-11-30.md](file:///opt/EneikProductionSys/docs/reports/FREEZE_2026-11-30.md). Никакие наряды L2 не выдавать, пока Оператор не снимет заморозку.
+---
+
+> Историческая запись заморозки от 2026-11-30 21:05 UTC:
+> `eneik-l1-patrol.timer` и `eneik-factory-watchdog.timer` — stopped + disabled; продукт `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) — `status=frozen`, open PR=0; `/etc/eneik/FACTORY_FROZEN` активен для всего, кроме релея.
 
 ---
 

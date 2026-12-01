@@ -99,6 +99,13 @@ public class ContinuousOrchestrationService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ProjectAuditPipelineService projectAuditPipelineService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker;
+
+    public void setMainHealthCircuitBreaker(com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker) {
+        this.mainHealthCircuitBreaker = mainHealthCircuitBreaker;
+    }
+
     private DefectJournalService defectJournalService;
     private DefectJournalRepository defectJournalRepository;
 
@@ -419,11 +426,16 @@ public class ContinuousOrchestrationService {
                 }
                 plannedWorkRecoveryService.cleanoutOrphanedMetaTasksWhenProductComplete(project);
 
+                boolean mainBroken = mainHealthCircuitBreaker != null && mainHealthCircuitBreaker.isMainBroken(project);
+                if (mainBroken) {
+                    log.warn("Continuous Orchestration: skipping work expansion for project {} - reason=main_ci_red", project.getName());
+                }
+
                 // ENDI_KLARK_01_PERCEPTION_ACTION_LOOP [D011] & RUT_MILLIKEN_06_TELEOSEMANTIC_FEEDBACK [D011]:
                 // When a project is starving with unfinished product scope, attempt bounded homeostatic epoch
                 // recovery first; if all epochs are cooling down or exhausted, trigger immediate Multiple Drafts
                 // delivery-gap wishlist generation before ORCHESTRATE runs in this very tick.
-                if (!unchangedFailureInCooldown && isProjectStarvingForAutonomy(flowSnapshot)) {
+                if (!mainBroken && !unchangedFailureInCooldown && isProjectStarvingForAutonomy(flowSnapshot)) {
                     try {
                         int epochResumed = plannedWorkRecoveryService.recoverStarvingFrontierForAutonomy(project);
                         if (epochResumed > 0) {
@@ -442,7 +454,7 @@ public class ContinuousOrchestrationService {
                 // When there is no active work in flight, the factory never stops in a passive standby:
                 // it audits and triggers evolutionary hardening for institutional purity (D010),
                 // temporal session continuity (D002), and dynamic document generation (D003/D007).
-                if (isPerpetualAutopoiesisEvolutionNeeded(project, flowSnapshot)) {
+                if (!mainBroken && isPerpetualAutopoiesisEvolutionNeeded(project, flowSnapshot)) {
                     try {
                         AutopoiesisEvolutionResult evolution = triggerPerpetualAutopoiesisEvolution(project, flowSnapshot);
                         if (evolution.evolutionTriggered()) {
@@ -515,7 +527,7 @@ public class ContinuousOrchestrationService {
                 }
 
                 try {
-                    if (isAllowed(project, flowSnapshot, OperationalAction.CHECK_COVERAGE_AUDITS)) {
+                    if (!mainBroken && isAllowed(project, flowSnapshot, OperationalAction.CHECK_COVERAGE_AUDITS)) {
                         projectFlowService.checkAndDispatchCoverageAudits(project.getId());
                     }
                     if (projectAuditPipelineService != null && isAllowed(project, flowSnapshot, OperationalAction.RUN_PROJECT_AUDIT_PIPELINE)) {

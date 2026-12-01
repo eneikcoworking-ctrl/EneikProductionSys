@@ -1121,3 +1121,34 @@ rounded-2xl, чистая микро-граница, естественная м
   5. **Пересборка и живая верификация:** `docker compose up -d --build backend`, `docker builder prune -f && docker image prune -f` (диск `< 70%`), `:8080/actuator/health = UP`; в логах — `MAIN_HEALTH_BREAKER state=broken source=failure` и **ноль** новых `Recovery: Test Coverage` задач за 10 минут.
   6. **Восстановление штатного режима:** после деплоя включить `ops_auditor_enabled=true` (L1-аварийный тормоз снимается только вместе с брейкером) и убедиться, что аудитор работает, но не плодит дубли.
   7. **Фиксация:** семантический коммит `fix(d008,d013): brake recovery flood and allow repair merge while main CI is red` + отчёт `<= 20` строк в `docs/reports/PROGRAMMER_STATE.md`.
+
+---
+
+## §40. P0 Work Order #38 (Механизм №40, `D003`/`D005`/`D006`/`D008` — Закрытие обхода `eneik_budget_guard.py` по DeepSeek в Java `WorkerExecutionRouter` и `sovereign_host_bridge.py`, 2026-12-01 12:06 UTC)
+
+- **Эмпирический дефект (диагностика L1 `2026-12-01`):**
+  - Python-контур (`scripts/sovereign_host_bridge.py:286,171,180`) проверяет `eneik_budget_guard.can_use_deepseek()`, учитывает токены через `record_deepseek_usage()` и ставит cooldown через `mark_deepseek_exhausted()`.
+  - Java `WorkerExecutionRouter.java` (`DEEPSEEK_WORKTREE` `:124-127`, `HYBRID` `:130-151`, `hasAvailableDeepSeekAccountOrKey()` `:221-232`) направляет задачи в `DeepSeekWorktreeExecutionEngine` → `DeepSeekApiClient` (`https://api.deepseek.com/chat/completions`) **в обход** `eneik_budget_guard.py`: нет pre-flight проверки лимита/баланса, нет учёта потраченных токенов в `budget_guard`, и при `402/429` не вызывается `mark_deepseek_exhausted()`.
+  - Попутно в `scripts/eneik_budget_guard.py:239-241` переменная `cached_bal` читается до присваивания (оно происходит на строке `:248`), что при `usd_est + estimated_usd > daily_usd` вызывает `UnboundLocalError`.
+- **Философское основание (RAG):** `D003` (`RIGID_API_REFERENT` — единый контракт учёта бюджета между Python-сторожем и Java-роутером), `D005` (`BUCHAK_REU_TAIL_RISK` — запрет неконтролируемого расхода DeepSeek), `D006` (`RAZ_DEONTIC_GATE`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — контракт `budget_guard` ↔ `WorkerExecutionRouter`, без тегов `WO #38` в javadoc, БЕЗ разморозки `eneik-factory-v2` / `backend` / `patrol`):**
+  1. **Исправление `cached_bal` и HTTP-контракт на `scripts/sovereign_host_bridge.py:8095`:**
+     - В `scripts/eneik_budget_guard.py:237-249`: читать `cached_bal = st.get("deepseek_last_balance_usd")` до проверки `usd_est + estimated_usd > daily_usd`.
+     - В `scripts/sovereign_host_bridge.py`: добавить три компактных эндпоинта:
+       - `GET /budget/deepseek/can-use` (query `estimated_usd`, default `0.03`) → `budget_guard.can_use_deepseek(...)` → `200 {"allowed": bool, "reason": str}`.
+       - `POST /budget/deepseek/record` (JSON `{model, total_tokens, prompt_tokens, completion_tokens, prompt_cache_hit_tokens, source}`) → `budget_guard.record_deepseek_usage(...)` → `200 {"recorded_usd": float}`.
+       - `POST /budget/deepseek/exhausted` (JSON `{reason}`) → `budget_guard.mark_deepseek_exhausted(reason)` → `200 {"marked": true}`.
+  2. **Java-шлюз и заслон в `WorkerExecutionRouter.java` (и при необходимости компактный `DeepSeekBudgetGuardClient`):**
+     - Использовать единый список URL `sovereign_host_bridge` (как в `LocalAgyCliClient.java:61-63`: `SOVEREIGN_HOST_BRIDGE_URL` / `http://host.docker.internal:8095` / `http://172.17.0.1:8095` / `http://127.0.0.1:8095`) с коротким таймаутом (например, 3 с).
+     - Перед вызовом `deepSeekEngine.dispatch(...)` в `HYBRID` и `DEEPSEEK_WORKTREE` (и в `resolveEngine` / `hasAvailableDeepSeekAccountOrKey` или явном pre-flight методе): запрашивать `/budget/deepseek/can-use`:
+       - При явном отказе (`allowed == false`): в `HYBRID` не вызывать `deepSeekEngine.dispatch(...)`, а переходить в `dispatchLocalAgyOnly(..., "DeepSeek budget_guard blocked: " + reason)`; в `DEEPSEEK_WORKTREE` возвращать `WorkerDispatchResult.failed("DEEPSEEK_BUDGET_GUARD_BLOCKED: " + reason, WorkerEngineType.DEEPSEEK_WORKTREE)`.
+       - При сетевой недоступности моста (например, в unit-тестах без bridge-клиента или при временном рестарте моста) — поведение должно быть явно определено и протестировано (fail-open только при явном отсутствии/недоступности моста, но **строгий блок** при `allowed == false`).
+     - При `DeepSeekQuotaExhaustedException` (HTTP `401/402/429`) вызывать `/budget/deepseek/exhausted` перед failover на `LOCAL_AGY`.
+     - После успешного ответа `DeepSeekApiClient` / `DeepSeekWorktreeExecutionEngine` отправлять usage в `/budget/deepseek/record` (best-effort, не ломая успешный результат задачи).
+  3. **Попперовские тесты-заслоны (поведенческие имена, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g` + Python unit test):**
+     - Java: `WorkerExecutionRouterTest` — (a) при `budget_guard` `allowed=false` в `HYBRID` `deepSeekEngine.dispatch` вызывается `0` раз и происходит failover в `LOCAL_AGY`; (b) при `allowed=false` в `DEEPSEEK_WORKTREE` `deepSeekEngine.dispatch` вызывается `0` раз и возвращается `DEEPSEEK_BUDGET_GUARD_BLOCKED`; (c) при `DeepSeekQuotaExhaustedException` вызывается `markExhausted`; (d) `DennettAutonomyFalsificationTest` (`100% green`).
+     - Python: `scripts/test_model_policy_and_budget.py` — (a) тест на `can_use_deepseek` при `usd_est > daily_usd` без `UnboundLocalError`; (b) тест на HTTP-обработчики `/budget/deepseek/can-use`, `/budget/deepseek/record`, `/budget/deepseek/exhausted` в `sovereign_host_bridge.py`.
+  4. **Режим заморозки (`RELAY ONLY UNFROZEN`):**
+     - **НЕ** снимать `/etc/eneik/FACTORY_FROZEN`, **НЕ** запускать `eneikproductionsys-backend-1`, `eneik-l1-patrol.timer`, `eneik-factory-watchdog.timer` и **НЕ** размораживать `eneik-factory-v2`. Верификация строго тестами (Docker Maven `-m 2g` и Python).
+  5. **Фиксация:** семантический коммит `fix(d003,d005): enforce eneik_budget_guard DeepSeek limits in WorkerExecutionRouter and sovereign_host_bridge` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Следующий такт после WO #38 (НЕ трогать в этом такте):** `P0 WO #37` (`MainHealthCircuitBreaker`, §39).

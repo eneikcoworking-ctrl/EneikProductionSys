@@ -7,6 +7,7 @@ import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
 import com.eneik.production.services.github.GitHubPullRequestService;
 import com.eneik.production.services.worker.deepseek.DeepSeekApiClient;
+import com.eneik.production.services.worker.deepseek.DeepSeekBudgetGuardClient;
 import com.eneik.production.services.worker.deepseek.DeepSeekOutputTruncatedException;
 import com.eneik.production.services.worker.deepseek.DeepSeekQuotaExhaustedException;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
@@ -60,6 +61,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
     private final AccountRepository accountRepository;
     private final GitHubPullRequestService githubPrService;
     private final SovereignWorkerContextAssembler workerContextAssembler;
+    private final DeepSeekBudgetGuardClient budgetGuardClient;
 
     public DeepSeekWorktreeExecutionEngine(
             DeepSeekApiClient deepSeekClient,
@@ -70,7 +72,20 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             AccountRepository accountRepository,
             GitHubPullRequestService githubPrService) {
         this(deepSeekClient, worktreeManager, fileScopeEnforcer, verificationRunner,
-                sessionRepository, accountRepository, githubPrService, null);
+                sessionRepository, accountRepository, githubPrService, null, null);
+    }
+
+    public DeepSeekWorktreeExecutionEngine(
+            DeepSeekApiClient deepSeekClient,
+            GitWorktreeExecutionManager worktreeManager,
+            FileScopeEnforcer fileScopeEnforcer,
+            LocalVerificationRunner verificationRunner,
+            JulesSessionRepository sessionRepository,
+            AccountRepository accountRepository,
+            GitHubPullRequestService githubPrService,
+            SovereignWorkerContextAssembler workerContextAssembler) {
+        this(deepSeekClient, worktreeManager, fileScopeEnforcer, verificationRunner,
+                sessionRepository, accountRepository, githubPrService, workerContextAssembler, null);
     }
 
     @Autowired
@@ -82,7 +97,8 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             JulesSessionRepository sessionRepository,
             AccountRepository accountRepository,
             GitHubPullRequestService githubPrService,
-            @Autowired(required = false) SovereignWorkerContextAssembler workerContextAssembler) {
+            @Autowired(required = false) SovereignWorkerContextAssembler workerContextAssembler,
+            @Autowired(required = false) DeepSeekBudgetGuardClient budgetGuardClient) {
         this.deepSeekClient = deepSeekClient;
         this.worktreeManager = worktreeManager;
         this.fileScopeEnforcer = fileScopeEnforcer;
@@ -91,6 +107,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
         this.accountRepository = accountRepository;
         this.githubPrService = githubPrService;
         this.workerContextAssembler = workerContextAssembler;
+        this.budgetGuardClient = budgetGuardClient;
     }
 
     @Override
@@ -518,6 +535,14 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             long totalTokens = response.promptTokens() + response.completionTokens();
             account.setTokensUsedToday(account.getTokensUsedToday() + totalTokens);
             accountRepository.save(account);
+        }
+        if (budgetGuardClient != null) {
+            budgetGuardClient.recordUsage(
+                    response.modelName(),
+                    response.promptTokens(),
+                    response.completionTokens(),
+                    response.cachedTokens(),
+                    "java_deepseek_worktree");
         }
     }
 

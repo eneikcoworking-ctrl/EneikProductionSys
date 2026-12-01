@@ -15,6 +15,7 @@ import base64
 import subprocess
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -111,12 +112,14 @@ def normalize_model_name(model_str):
     if not model_str:
         return "Gemini 4 Hydrogen (Medium)"
     m = model_str.lower()
+    if "carbon" in m or "opus" in m:
+        return "Gemini 4 Carbon (Medium)"
     if "argon" in m or "pro" in m or "neon" in m or "vision" in m or "compiler" in m:
         return "Gemini 4 Neon (Medium)"
     if "hydrogen" in m:
         return "Gemini 4 Hydrogen (Medium)"
-    if "flash" in m:
-        return "Gemini 3.8 Flash (Medium)"
+    if "flash" in m or "low" in m:
+        return "Gemini 4 Hydrogen (Low)"
     return "Gemini 4 Hydrogen (Medium)"
 
 
@@ -196,7 +199,10 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(response_bytes)
 
     def do_GET(self):
-        if self.path in ("/health", "/api/health", "/"):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path in ("/health", "/api/health", "/"):
             workers = sorted([u for u in ALLOWED_WORKER_USERS if u != "root"], key=lambda x: int(x.replace("remotecli", "")))
             self._send_json(200, {
                 "status": "ok",
@@ -204,6 +210,16 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                 "playwright": "ready",
                 "workers": workers
             })
+            return
+
+        if path == "/budget/deepseek/can-use":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                est_usd = float(qs.get("estimated_usd", ["0.03"])[0])
+            except (TypeError, ValueError):
+                est_usd = 0.03
+            allowed, reason = budget_guard.can_use_deepseek(estimated_usd=est_usd)
+            self._send_json(200, {"allowed": bool(allowed), "reason": str(reason)})
             return
 
         self._send_json(404, {"error": "Not Found", "path": self.path})
@@ -226,8 +242,39 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             self.handle_render_viewports(payload)
         elif path in ("/verify-worktree", "/api/worker/verify"):
             self.handle_verify_worktree(payload)
+        elif path == "/budget/deepseek/record":
+            self.handle_budget_deepseek_record(payload)
+        elif path == "/budget/deepseek/exhausted":
+            self.handle_budget_deepseek_exhausted(payload)
         else:
             self._send_json(404, {"error": "Endpoint not found", "path": path})
+
+    def handle_budget_deepseek_record(self, payload):
+        model = str(payload.get("model") or "deepseek-chat")
+        try:
+            total_tokens = int(payload.get("total_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            total_tokens = 0
+        source = str(payload.get("source") or "java_router")
+        usage = {
+            "prompt_tokens": int(payload.get("prompt_tokens", 0) or 0),
+            "completion_tokens": int(payload.get("completion_tokens", 0) or 0),
+            "prompt_cache_hit_tokens": int(payload.get("prompt_cache_hit_tokens", 0) or 0),
+            "total_tokens": total_tokens,
+        }
+        has_breakdown = any(usage[k] > 0 for k in ("prompt_tokens", "completion_tokens", "prompt_cache_hit_tokens"))
+        recorded_usd = budget_guard.record_deepseek_usage(
+            model,
+            total_tokens=total_tokens,
+            source=source,
+            usage=usage if has_breakdown else None,
+        )
+        self._send_json(200, {"recorded_usd": float(recorded_usd)})
+
+    def handle_budget_deepseek_exhausted(self, payload):
+        reason = str(payload.get("reason") or "http_402")
+        budget_guard.mark_deepseek_exhausted(reason)
+        self._send_json(200, {"marked": True})
 
     def handle_execute_agy(self, payload):
         import glob, signal

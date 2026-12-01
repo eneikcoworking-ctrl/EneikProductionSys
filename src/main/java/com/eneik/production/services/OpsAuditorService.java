@@ -81,6 +81,13 @@ public class OpsAuditorService {
     // @Lazy breaks the constructor circular dependency this would otherwise create.
     private final OpsAuditorService self;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker;
+
+    public void setMainHealthCircuitBreaker(com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker) {
+        this.mainHealthCircuitBreaker = mainHealthCircuitBreaker;
+    }
+
     public OpsAuditorService(ProjectRepository projectRepository,
                               WishlistRepository wishlistRepository,
                               TaskRepository taskRepository,
@@ -683,35 +690,40 @@ public class OpsAuditorService {
      * there's no separate "network call must happen outside the lock" concern here to split out.
      */
     @Transactional
-    public void createTargetedRecoveryTask(ProjectEntity project, AuditorDecision decision) {
+    public boolean createTargetedRecoveryTask(ProjectEntity project, AuditorDecision decision) {
+        if (mainHealthCircuitBreaker != null && mainHealthCircuitBreaker.isMainBroken(project)) {
+            log.warn("OpsAuditorService: skipped createTargetedRecoveryTask for {} in project {} - reason=main_ci_red",
+                    decision.subjectId(), project == null ? "<null>" : project.getName());
+            return false;
+        }
         UUID failedTaskId;
         try {
             failedTaskId = UUID.fromString(decision.subjectId());
         } catch (Exception e) {
             log.warn("OpsAuditorService: createTargetedRecoveryTask called with invalid subjectId '{}', ignored", decision.subjectId());
-            return;
+            return false;
         }
         projectRepository.lockProjectForUpdate(project.getId());
         TaskEntity failedTask = taskRepository.findById(failedTaskId).orElse(null);
         if (failedTask == null || failedTask.getStatus() != TaskStatus.failed) {
             log.info("OpsAuditorService: skipped createTargetedRecoveryTask for {} - precondition no longer holds "
                     + "(task not found or no longer failed)", failedTaskId);
-            return;
+            return false;
         }
         if (failedTask.getRole() == null || failedTask.getFeatureId() == null) {
             log.warn("OpsAuditorService: cannot create a recognizable recovery task for {} - original task is "
                     + "missing role or featureId, so no replacement could ever match it anyway", failedTaskId);
-            return;
+            return false;
         }
         if (readinessService.isDependencySatisfied(failedTask)) {
             log.info("OpsAuditorService: skipped createTargetedRecoveryTask for {} - a live replacement already exists "
                     + "(re-verified at execution time, not just at evidence-gathering time)", failedTaskId);
-            return;
+            return false;
         }
         List<TaskEntity> projectTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
         if (hasOpenRecoveryTaskFor(projectTasks, failedTaskId)) {
             log.info("OpsAuditorService: skipped createTargetedRecoveryTask for {} - a recovery task is already in flight", failedTaskId);
-            return;
+            return false;
         }
 
         TaskEntity recovery = new TaskEntity();
@@ -746,6 +758,7 @@ public class OpsAuditorService {
                         + "- Gemini's reasoning: {}",
                 recovery.getId(), failedTask.getRole().getTag(), failedTask.getFeatureId(), failedTaskId,
                 project.getName(), decision.reasoning());
+        return true;
     }
 
     static String buildRecoveryTitle(String originalTitle) {

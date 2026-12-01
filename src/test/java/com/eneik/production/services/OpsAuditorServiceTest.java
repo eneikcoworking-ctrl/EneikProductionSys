@@ -665,4 +665,41 @@ class OpsAuditorServiceTest {
         assertTrue(!saved.getTitle().substring(OpsAuditorService.RECOVERY_TITLE_PREFIX.length())
                 .toLowerCase().startsWith("recovery:"));
     }
+
+    @Test
+    void skipsTargetedRecoveryTaskWhenMainBranchIsBrokenAndAllowsWhenGreen() {
+        setUp();
+        ProjectEntity project = project();
+        UUID featureId = UUID.randomUUID();
+        com.eneik.production.models.persistence.RoleEntity failedRole = role("BARCAN-TAG-06");
+
+        TaskEntity failedTask = new TaskEntity();
+        failedTask.setId(UUID.randomUUID());
+        failedTask.setStatus(TaskStatus.failed);
+        failedTask.setRole(failedRole);
+        failedTask.setFeatureId(featureId);
+        failedTask.setTitle("Test Coverage");
+        failedTask.setDescription("Original brief");
+
+        var breaker = mock(com.eneik.production.services.quality.MainHealthCircuitBreaker.class);
+        service.setMainHealthCircuitBreaker(breaker);
+
+        when(taskRepository.findById(failedTask.getId())).thenReturn(java.util.Optional.of(failedTask));
+        when(readinessService.isDependencySatisfied(failedTask)).thenReturn(false);
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(failedTask));
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        var decision = new OpsAuditorService.AuditorDecision(
+                "createTargetedRecoveryTask", failedTask.getId().toString(), "retry test coverage");
+
+        when(breaker.isMainBroken(project)).thenReturn(true);
+        boolean createdWhenRed = service.createTargetedRecoveryTask(project, decision);
+        assertTrue(!createdWhenRed);
+        verify(taskRepository, never()).save(any(TaskEntity.class));
+
+        when(breaker.isMainBroken(project)).thenReturn(false);
+        boolean createdWhenGreen = service.createTargetedRecoveryTask(project, decision);
+        assertTrue(createdWhenGreen);
+        verify(taskRepository).save(any(TaskEntity.class));
+    }
 }

@@ -7,6 +7,7 @@ import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
 import com.eneik.production.services.settings.SystemSettingsService;
 import com.eneik.production.services.worker.agy.LocalAgyWorktreeExecutionEngine;
+import com.eneik.production.services.worker.deepseek.DeepSeekBudgetGuardClient;
 import com.eneik.production.services.worker.deepseek.DeepSeekQuotaExhaustedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -334,5 +335,105 @@ class WorkerExecutionRouterTest {
         AccountEntity deepSeekLower = new AccountEntity();
         deepSeekLower.setProvider("deepseek");
         assertTrue(WorkerExecutionRouter.isDeepSeekAccount(deepSeekLower));
+    }
+
+    @Test
+    @DisplayName("HYBRID skips DeepSeek and fails over to LOCAL_AGY when budget guard denies")
+    void hybridFailsOverToLocalAgyWhenBudgetGuardBlocksDeepSeek() {
+        DeepSeekBudgetGuardClient mockBudgetGuard = mock(DeepSeekBudgetGuardClient.class);
+        WorkerExecutionRouter guardedRouter = new WorkerExecutionRouter(
+                mockDeepSeek,
+                mockJules,
+                mockLocalAgy,
+                mockSettings,
+                mockAccountRepo,
+                mockSessionRepo,
+                mockBudgetGuard
+        );
+
+        when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("HYBRID");
+        when(mockSettings.effectiveValue("deepseek_api_key")).thenReturn("sk-global-deepseek-key");
+        when(mockBudgetGuard.canUseDeepSeek(0.03))
+                .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(false, "deepseek_daily_usd_limit(1.500/1.5)"));
+
+        AccountEntity localAgyAccount = new AccountEntity();
+        localAgyAccount.setId(UUID.randomUUID());
+        localAgyAccount.setName("remotecli4");
+        localAgyAccount.setProvider("LOCAL_AGY");
+        localAgyAccount.setStatus(AccountStatus.idle);
+        localAgyAccount.setEnabled(true);
+
+        when(mockLocalAgy.dispatch(task, localAgyAccount, "IMPLEMENTER"))
+                .thenReturn(WorkerDispatchResult.ok(UUID.randomUUID(), "agy-budget-failover", WorkerEngineType.LOCAL_AGY, null));
+
+        WorkerDispatchResult result = guardedRouter.dispatch(task, localAgyAccount, "IMPLEMENTER");
+
+        assertTrue(result.success());
+        assertEquals(WorkerEngineType.LOCAL_AGY, result.engineType());
+        verify(mockDeepSeek, never()).dispatch(any(), any(), any());
+        verify(mockLocalAgy).dispatch(task, localAgyAccount, "IMPLEMENTER");
+    }
+
+    @Test
+    @DisplayName("DEEPSEEK_WORKTREE returns DEEPSEEK_BUDGET_GUARD_BLOCKED without dispatching when budget guard denies")
+    void deepseekWorktreeReturnsBlockedWhenBudgetGuardDenies() {
+        DeepSeekBudgetGuardClient mockBudgetGuard = mock(DeepSeekBudgetGuardClient.class);
+        WorkerExecutionRouter guardedRouter = new WorkerExecutionRouter(
+                mockDeepSeek,
+                mockJules,
+                mockLocalAgy,
+                mockSettings,
+                mockAccountRepo,
+                mockSessionRepo,
+                mockBudgetGuard
+        );
+
+        when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("DEEPSEEK_WORKTREE");
+        when(mockBudgetGuard.canUseDeepSeek(0.03))
+                .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(false, "deepseek_balance_exhausted_cooldown(600s)"));
+
+        WorkerDispatchResult result = guardedRouter.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(WorkerEngineType.DEEPSEEK_WORKTREE, result.engineType());
+        assertTrue(result.errorMessage().startsWith("DEEPSEEK_BUDGET_GUARD_BLOCKED:"));
+        verify(mockDeepSeek, never()).dispatch(any(), any(), any());
+    }
+
+    @Test
+    @DisplayName("HYBRID notifies budget guard markExhausted on DeepSeekQuotaExhaustedException before LOCAL_AGY failover")
+    void hybridMarksBudgetGuardExhaustedOnDeepSeekQuotaError() {
+        DeepSeekBudgetGuardClient mockBudgetGuard = mock(DeepSeekBudgetGuardClient.class);
+        WorkerExecutionRouter guardedRouter = new WorkerExecutionRouter(
+                mockDeepSeek,
+                mockJules,
+                mockLocalAgy,
+                mockSettings,
+                mockAccountRepo,
+                mockSessionRepo,
+                mockBudgetGuard
+        );
+
+        when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("HYBRID");
+        when(mockSettings.effectiveValue("deepseek_api_key")).thenReturn("sk-global-deepseek-key");
+        when(mockBudgetGuard.canUseDeepSeek(0.03))
+                .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(true, "ok"));
+        when(mockDeepSeek.dispatch(eq(task), any(), eq("IMPLEMENTER")))
+                .thenThrow(new DeepSeekQuotaExhaustedException("Insufficient Balance", 402));
+
+        AccountEntity localAgyAccount = new AccountEntity();
+        localAgyAccount.setName("remotecli3");
+        localAgyAccount.setProvider("LOCAL_AGY");
+        localAgyAccount.setStatus(AccountStatus.idle);
+        localAgyAccount.setEnabled(true);
+
+        when(mockLocalAgy.dispatch(task, localAgyAccount, "IMPLEMENTER"))
+                .thenReturn(WorkerDispatchResult.ok(UUID.randomUUID(), "agy-fallback", WorkerEngineType.LOCAL_AGY, null));
+
+        WorkerDispatchResult result = guardedRouter.dispatch(task, localAgyAccount, "IMPLEMENTER");
+
+        assertTrue(result.success());
+        verify(mockBudgetGuard).markExhausted(contains("HTTP 402"));
+        verify(mockLocalAgy).dispatch(task, localAgyAccount, "IMPLEMENTER");
     }
 }

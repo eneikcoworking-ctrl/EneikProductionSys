@@ -8,6 +8,7 @@ import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
 import com.eneik.production.services.settings.SystemSettingsService;
 import com.eneik.production.services.worker.agy.LocalAgyWorktreeExecutionEngine;
+import com.eneik.production.services.worker.deepseek.DeepSeekBudgetGuardClient;
 import com.eneik.production.services.worker.deepseek.DeepSeekQuotaExhaustedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +36,7 @@ public class WorkerExecutionRouter {
     private final SystemSettingsService settingsService;
     private final AccountRepository accountRepository;
     private final JulesSessionRepository sessionRepository;
+    private final DeepSeekBudgetGuardClient budgetGuardClient;
 
     @Autowired
     public WorkerExecutionRouter(
@@ -43,13 +45,25 @@ public class WorkerExecutionRouter {
             @Autowired(required = false) LocalAgyWorktreeExecutionEngine localAgyEngine,
             SystemSettingsService settingsService,
             AccountRepository accountRepository,
-            JulesSessionRepository sessionRepository) {
+            JulesSessionRepository sessionRepository,
+            @Autowired(required = false) DeepSeekBudgetGuardClient budgetGuardClient) {
         this.deepSeekEngine = deepSeekEngine;
         this.julesEngine = julesEngine;
         this.localAgyEngine = localAgyEngine;
         this.settingsService = settingsService;
         this.accountRepository = accountRepository;
         this.sessionRepository = sessionRepository;
+        this.budgetGuardClient = budgetGuardClient;
+    }
+
+    public WorkerExecutionRouter(
+            DeepSeekWorktreeExecutionEngine deepSeekEngine,
+            JulesExecutionEngine julesEngine,
+            LocalAgyWorktreeExecutionEngine localAgyEngine,
+            SystemSettingsService settingsService,
+            AccountRepository accountRepository,
+            JulesSessionRepository sessionRepository) {
+        this(deepSeekEngine, julesEngine, localAgyEngine, settingsService, accountRepository, sessionRepository, null);
     }
 
     public WorkerExecutionRouter(
@@ -58,7 +72,7 @@ public class WorkerExecutionRouter {
             SystemSettingsService settingsService,
             AccountRepository accountRepository,
             JulesSessionRepository sessionRepository) {
-        this(deepSeekEngine, julesEngine, null, settingsService, accountRepository, sessionRepository);
+        this(deepSeekEngine, julesEngine, null, settingsService, accountRepository, sessionRepository, null);
     }
 
     public WorkerEngineType resolveEngineMode() {
@@ -83,7 +97,7 @@ public class WorkerExecutionRouter {
             case LOCAL_AGY, LOCAL_AGY_CLI -> localAgyEngine;
             case HYBRID -> {
                 // Sovereign Cranes (WO #13): Strictly DeepSeek -> LOCAL_AGY (Google Jules removed).
-                if (hasAvailableDeepSeekAccountOrKey()) {
+                if (hasAvailableDeepSeekAccountOrKey() && checkDeepSeekBudgetGuard().allowed()) {
                     yield deepSeekEngine;
                 } else if (localAgyEngine != null) {
                     yield localAgyEngine;
@@ -122,12 +136,30 @@ public class WorkerExecutionRouter {
         }
 
         if (engineMode == WorkerEngineType.DEEPSEEK_WORKTREE) {
+            DeepSeekBudgetGuardClient.BudgetDecision budget = checkDeepSeekBudgetGuard();
+            if (!budget.allowed()) {
+                log.warn("WorkerExecutionRouter (DEEPSEEK_WORKTREE): blocked by eneik_budget_guard ({})", budget.reason());
+                return WorkerDispatchResult.failed(
+                        "DEEPSEEK_BUDGET_GUARD_BLOCKED: " + budget.reason(),
+                        WorkerEngineType.DEEPSEEK_WORKTREE);
+            }
             AccountEntity targetAccount = resolveDeepSeekTargetAccount(account);
-            return deepSeekEngine.dispatch(task, targetAccount, mode);
+            try {
+                return deepSeekEngine.dispatch(task, targetAccount, mode);
+            } catch (DeepSeekQuotaExhaustedException e) {
+                notifyBudgetGuardExhausted(e);
+                throw e;
+            }
         }
 
         // HYBRID MODE with sovereign Cranes Homeostasis: DeepSeek -> LOCAL_AGY (never Google Jules)
         if (hasAvailableDeepSeekAccountOrKey()) {
+            DeepSeekBudgetGuardClient.BudgetDecision budget = checkDeepSeekBudgetGuard();
+            if (!budget.allowed()) {
+                log.warn("WorkerExecutionRouter (HYBRID): DeepSeek blocked by eneik_budget_guard ({}). Failing over to LOCAL_AGY...",
+                        budget.reason());
+                return dispatchLocalAgyOnly(task, account, mode, "DeepSeek budget_guard blocked: " + budget.reason());
+            }
             AccountEntity targetAccount = resolveDeepSeekTargetAccount(account);
             try {
                 log.info("WorkerExecutionRouter (HYBRID): Attempting dispatch via sovereign DeepSeek Worktree...");
@@ -135,6 +167,7 @@ public class WorkerExecutionRouter {
             } catch (DeepSeekQuotaExhaustedException e) {
                 log.warn("Cranes Homeostasis triggered! DeepSeek account {} quota/rate limit error ({}): {}. Falling back to LOCAL_AGY...",
                         targetAccount != null ? targetAccount.getName() : "default", e.getStatusCode(), e.getMessage());
+                notifyBudgetGuardExhausted(e);
 
                 if (isDeepSeekAccount(targetAccount)) {
                     targetAccount.setStatus(AccountStatus.api_blocked);
@@ -152,6 +185,19 @@ public class WorkerExecutionRouter {
 
         // No DeepSeek keys -> directly engage zero-cost sovereign LOCAL_AGY
         return dispatchLocalAgyOnly(task, account, mode, "DeepSeek unavailable");
+    }
+
+    private DeepSeekBudgetGuardClient.BudgetDecision checkDeepSeekBudgetGuard() {
+        if (budgetGuardClient == null) {
+            return new DeepSeekBudgetGuardClient.BudgetDecision(true, "budget_guard_client_absent");
+        }
+        return budgetGuardClient.canUseDeepSeek(0.03);
+    }
+
+    private void notifyBudgetGuardExhausted(DeepSeekQuotaExhaustedException e) {
+        if (budgetGuardClient != null) {
+            budgetGuardClient.markExhausted("HTTP " + e.getStatusCode() + ": " + e.getMessage());
+        }
     }
 
     private WorkerDispatchResult dispatchLocalAgyOnly(TaskEntity task, AccountEntity account, String mode, String priorReason) {
