@@ -1,14 +1,14 @@
-# Аудит Эстетика (2026-12-02 01:18 UTC, HEAD = 7b3c265d)
+# Аудит Эстетика (2026-12-02 12:43 UTC, HEAD = a8959eec)
 
 **Статус:** `AESTHETIC_PASS`
 
 ## Оценка формы и чистоты (Subtraction-First)
-- **Diff (`7b3c265d`, 8 файлов, `+300/-185`, тесты `+183`):** чистое вычитание дубляжа в `LocalAgyWorktreeExecutionEngine` (`-81`) и `DeepSeekWorktreeExecutionEngine` (`-87`); единый `SovereignSessionResolver` (92 строки) без лишних зависимостей и Spring-шума.
-- **Учтены замечания прошлого такта:** удалена legacy-ветка `superseded`, убрана хрупкая эвристика `findByTaskId`, 4 FQN-ссылки `SovereignPrAcceptanceService` в `JulesDispatchService` заменены на `import`.
-- **`MANAGER_STATE.md` (14 строк) и `PROGRAMMER_STATE.md` (13 строк):** плотный, верифицируемый отчёт без нейрослопа; `157/157 GREEN`.
+- **Diff (`a8959eec`, 3 файла, `+150/-13`):** оба последних симулякра `/pull/mock-` в `JulesDispatchService` вычищены и сведены в единый компактный helper `failMissingPrUrlInReview` (22 строки) без дубляжа и лишних абстракций.
+- **Верификация вычитания:** `grep -rn "/pull/mock-" src/main/java/` подтверждает `0` исполняемых вхождений (остались только 3 javadoc-комментария).
+- **Тесты (`+108` строк) и отчёты:** 2 целевых попперовских теста в `JulesDispatchServiceTest` (`131/131 GREEN`); `PROGRAMMER_STATE.md` (13 строк) и `MANAGER_STATE.md` (15 строк) без нейрослопа.
 
 ## Замечания (вычитание шума)
-- **L1 (Философ):** следующим тактом поставить WO #44 на вычитание оставшихся симулякров `/pull/mock-` в `JulesDispatchService.java:4479,4744` (в `PROGRAMMER_STATE.md` указаны старые номера строк `4486,4751`) и перевод `handlePrOpenedWorkflow` (`:2407`) на прямой `SovereignPrAcceptanceService`.
+- **L1 (Философ):** Такт 7 закрыт чисто; при финальном аудите `AUDIT_READY` зафиксировать нулевой баланс `/pull/mock-` в `src/main/java/` и не плодить новые WO без фактического сбоя.
 - **L2 (Воркеры):**
-  1. При переносе логики из `handlePrOpenedWorkflowClaimed` убрать промежуточную обёртку `handlePrOpenedWorkflow` (`:2407`).
-  2. Не усложнять `SovereignSessionResolver` (92 строки) лишними фабриками/абстракциями — текущая форма достаточна.
+  1. Не раздувать `JulesDispatchService` новыми приватными FQN-типами при будущих правках — использовать `import` (как отмечено и в тесте).
+  2. Обёртка `handlePrOpenedWorkflow` остаётся кандидатом на вычитание только в рамках отдельной чистки, не в этом цикле.
