@@ -1410,3 +1410,21 @@ rounded-2xl, чистая микро-граница, естественная м
   3. Штатно через API (`PATCH /api/wishlist/363a8612-403c-4b6e-b7e1-414e194223ef/dismiss` с `X-API-Key` из `.env`) перевести застрявший `363a8612` в `dismissed`, пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP` и убедиться в логах, что новый `MAIN_CI_RECOVERY` создан и ушёл в компиляцию/диспатч.
   4. Коммит `fix(d002,d008): ignore decompositionRefused and terminal converted_to_task wishlists in recovery guards` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 
+
+---
+
+## §52. P0 Work Order #51 (`D001`/`D003`/`D008` — Устранение вымышленного референта `MainBranchTestSuite` в `ContinuousOrchestrationService`, 2026-12-02 19:54 UTC)
+
+- **Основание (живые логи `eneikproductionsys-backend-1` и GitHub tree `eneikdru/eneik-factory-v2`, `19:40–19:52 UTC`):**
+  - Хотя тупик `idle_no_actionable_work` снят и часть PR (#1193–#1199) мёржится (часть как `no-code`), `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) остаётся в `BLOCKED_BY_MAIN_CI` (`28 requirement(s) not yet on main`).
+  - Практически все 28 требований носят имена `Build falsification harness and repair MainBranchTestSuite failures`, `Patch MainBranchTestSuite assertions and underlying services`, и воркеры `DeepSeekWorktreeExecutionEngine` массово терпят крах (`SCOPE_INSUFFICIENT: missing [src/test/java/com/eneik/factory/MainBranchTestSuite.java, ...]` → `ClaimService Mechanism #13 (4B): terminated from queue into blocked (NEEDS_RECOMPILATION)` — 12+ задач за 11 минут, плюс `COMPILATION ERROR` в попытках сгенерировать `MainBranchTestSuite.java` с нуля).
+  - **Корневая причина:** в [ContinuousOrchestrationService.java:1115](file:///opt/EneikProductionSys/src/main/java/com/eneik/production/services/ContinuousOrchestrationService.java#L1115) при пустом списке `failingTests` (`extractFailingMainCiTests` не находит `*Test` в `blockingReason` или локальном `target/surefire-reports`) подставляется **вымышленное имя класса `"MainBranchTestSuite"`**, которого физически нет в репозитории `eneik-factory-v2` (проверено по `git/trees/main`: 226 файлов, `MainBranchTestSuite.java` отсутствует).
+- **Философское основание (RAG):** `D001 Semantic drift` / `D003 Contract drift` (`GARET_EVANS_01_RIGID_API_REFERENT`: запрет подстановки вымышленного имени класса вместо реального референта CI), `D010 Data lineage loss` (`SABINA_LEONELLI` / `ANGELA_POTOCHNIK`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `ContinuousOrchestrationService`):**
+  1. В `ContinuousOrchestrationService.recoverFailingMainCi()` (`:1114-1115`) убрать вымышленный фолбэк `"MainBranchTestSuite"`. Когда `failingTests.isEmpty()`, использовать реальный контекст сбоя (`flowSnapshot.snapshot().blockingReason()` или нейтральное описание `"main branch CI verification (mvn test)"` без фабрикации несуществующего `.java`-класса).
+  2. Обогатить `extractFailingMainCiTests` / описание `MAIN_CI_RECOVERY` wishlist так, чтобы в постановке явно требовалась диагностика и починка **существующих** тестов/сборки (`mvn test`) без требования несуществующего `MainBranchTestSuite.java`.
+  3. Попперовский тест-заслон (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `ContinuousOrchestrationServiceTest`): воспроизвести `recoverFailingMainCi()` при `isRed=true` и пустом `failingTests` и подтвердить, что созданный `MAIN_CI_RECOVERY` wishlist **не содержит** строку `"MainBranchTestSuite"` ни в `title`, ни в `description`.
+  4. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP`, коммит `fix(d001,d003,d008): remove fictional MainBranchTestSuite referent from ContinuousOrchestrationService` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Следующий кандидат после WO #51:** `WO #52` (`DeepSeekWorktreeExecutionEngine` — обработка смешанного `SCOPE_INSUFFICIENT` с existing + greenfield файлами, если останется актуальным после снятия `MainBranchTestSuite`).
+
+
