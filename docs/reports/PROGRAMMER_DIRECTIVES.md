@@ -1263,5 +1263,30 @@ rounded-2xl, чистая микро-граница, естественная м
   4. **Фиксация:** семантический коммит `feat(d010,d003): extract SovereignPrAcceptanceService and eliminate mock PR URL simulacrum` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **После закрытия WO #42 (в следующем такте L1):** проверить чистоту контура и запланировать вычитание legacy-ветки `superseded` / эвристики `findByTaskId` (замечание Эстетика `0b5aba9a`).
 
+---
+
+## §45. P0 Work Order #43 (Механизм №45, `D002`/`D010`/`D003`/`D008` — Subtraction-First: `SovereignSessionResolver`, вычитание эвристики `findByTaskId` и legacy-ветки `superseded`, 2026-12-02 01:05 UTC)
+
+- **Основание:** Поручение Оператора `2026-12-01` (*«Убери все призраки и баги!!»*) и аудит Эстетика (`0b5aba9a`, `5434f816`) после принятия WO #41 (`6603df71`) и WO #42 (`d24a44c3`).
+- **Эмпирический дефект (аудит L1 `2026-12-02 01:05 UTC`, `main = 5434f816`):**
+  - В `LocalAgyWorktreeExecutionEngine.java:115-160,572` и `DeepSeekWorktreeExecutionEngine.java:136-180,899` продублированы логика инициализации/сброса `JulesSessionEntity`, метод `extractWorktreeToken(...)` и хрупкая эвристика `sessionRepository.findByTaskId(taskId)` (`worktreePath == null`) при `existingSessionId == null`.
+  - В `JulesDispatchService.java:811-819` сохраняется legacy-ветка `finished.setStatus("superseded")`, а в строках `545, 575, 579, 581` оставлены 4 FQN-ссылки `com.eneik.production.services.worker.SovereignPrAcceptanceService`.
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — запрет на неявный эвристический захват чужой сессии по `findByTaskId` и создание `superseded`-призраков), `D010` (`ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK`), `D003` (`RIGID_API_REFERENT`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — единая резолюция суверенной сессии + вычитание legacy-шума, БЕЗ снятия `/etc/eneik/FACTORY_FROZEN` и без запуска `backend`/`patrol`/`watchdog`):**
+  1. **Единый helper `src/main/java/com/eneik/production/services/worker/SovereignSessionResolver.java` (0 зависимостей на `JulesApiClient`):**
+     - `extractWorktreeToken(String externalSessionId)` (извлечение UUID-суффикса для `local-agy-` / `deepseek-wt-`, иначе новый UUID).
+     - `resolveOrCreateSession(...)`: при `existingSessionId != null` загружает сессию по `findById(existingSessionId)` и сбрасывает поля in-place (`workerEngine`, `externalSessionId`, `status`, `closedAt = null`, `updatedAt`, `lastProgressAt`); при `existingSessionId == null` (или ненайденном ID) создаёт новую чистую `JulesSessionEntity` **без** вызова `sessionRepository.findByTaskId(...)`.
+  2. **Делегирование и вычитание в `LocalAgyWorktreeExecutionEngine.java` и `DeepSeekWorktreeExecutionEngine.java`:**
+     - Заменить дублированные блоки резолюции сессии и `extractWorktreeToken` на вызов `SovereignSessionResolver`; полностью удалить эвристику `sessionRepository.findByTaskId(taskId)`.
+  3. **Вычитание `superseded` и FQN-шума в `JulesDispatchService.java`:**
+     - Удалить legacy-ветку `finished.setStatus("superseded")` (`:811-819`): `preSavedId` является единственной канонической сессией (если `asyncResult.sessionId()` неожиданно отличается от `preSavedId` — только диагностический `log.error`, без создания `"superseded"`-статуса; при необходимости выровнять моки в `JulesDispatchServiceTest`, чтобы они возвращали переданный `existingSessionId`).
+     - Заменить 4 FQN-ссылки `com.eneik.production.services.worker.SovereignPrAcceptanceService` (`:545, :575, :579, :581`) на обычный `import`.
+  4. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `SovereignSessionResolverTest`: (a) `existingSessionId != null` переиспользует и сбрасывает сессию in-place с сохранением `worktreeToken`; (b) `existingSessionId == null` создаёт новую сессию и `verify(sessionRepository, never()).findByTaskId(any())`; (c) `extractWorktreeToken` парсит валидный токен и безопасно генерирует UUID на невалидный.
+     - Зелёный прогон `SovereignSessionLifecycleFalsificationTest`, `LocalAgyWorktreeExecutionEngineTest`, `SovereignPrAcceptanceServiceTest`, `JulesDispatchServiceTest` и `DennettAutonomyFalsificationTest` (`100% green`).
+  5. **Фиксация:** семантический коммит `refactor(d002,d010): unify SovereignSessionResolver and remove findByTaskId heuristic and superseded legacy branch` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **После закрытия WO #43 (в следующем такте L1):** проверить оставшиеся `/pull/mock-` в `JulesDispatchService.java:4486,4751` (review-dispatch ветка) и решить, закрывать ли их отдельным тактом WO #44 или переводить контур в `AUDIT_READY`.
+
+
 
 
