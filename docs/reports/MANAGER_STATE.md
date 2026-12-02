@@ -1,15 +1,17 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #53 (2026-12-02 20:47 UTC)
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #53 (Такт 2) → P0 WO #54 (2026-12-02 21:03 UTC)
 
-## Диагноз L1 (по живым логам `eneikproductionsys-backend-1` и коду)
-Конвейер `eneik-factory-v2` зациклился и копит дублирующиеся PR (#1230, #1231, #1235, #1236) по двум причинам в Фабрике 1.0:
-1. **`D002/D003` (`SovereignPrAcceptanceService.java:177` + `LocalAgyWorktreeExecutionEngine`):** воркеры `LOCAL_AGY` проходят `Popper Severe Test PASSED`, пушат PR, но не проставляют `task.setQualityGatePassed(true)` (или `SovereignPrAcceptanceService` проверяет `isQualityGatePassed()` до его установки). В итоге `SovereignPrAcceptanceService` логирует `did not pass the quality gate (status=queued); skipping pending_review`, переводит сессию в `failed`, а задача остаётся `queued` и тут же берётся другим воркером повторно!
-2. **`D008/D013` (`ContinuousOrchestrationService.java:1126`):** проверка `MAIN_CI_RECOVERY ... already in flight` проверяет только `queued/in_progress/review` (пропуская `claimed` и `pending_review`) и ищет строку только в `task.getTitle()`, хотя скомпилированные задачи имеют продуктовые заголовки (`Test Coverage` и др.). В результате `D008` штампует новые `MAIN_CI_RECOVERY`-вишлисты и дубли.
+> **STANDBY СНЯТ.** Запрещено выставлять `STATUS: AUDIT_READY` до закрытия WO #53 (Такт 2) и WO #54 и подтверждения реального движения задач `eneik-factory-v2` в `pending_review`/`done` без циклов дублей.
 
-## Наряд L2 — P0 WO #53 (строго 1 механизм за такт, заслон-тест обязателен)
-- **Такт 1 (P0-A — Разблокировка PR `LOCAL_AGY`):**
-  - В `LocalAgyWorktreeExecutionEngine` / `SovereignPrAcceptanceService`: обеспечить установку `qualityGatePassed=true` при успешном `Popper Severe Test` + открытом PR (либо корректный переход `queued/claimed -> pending_review` без сброса сессии в `failed`).
-  - Заслон-тест: модульный тест в Docker Maven (`SovereignPrAcceptanceServiceTest` / `LocalAgyWorktreeExecutionEngineTest`), воспроизводящий `pr_opened` после `Popper Severe Test PASSED` и проверяющий переход в `pending_review` (а не `failed` + `queued`).
-  - Выкат: пересобрать backend (`docker compose up -d --build backend`) и проверить в логах, что новые PR переходят в `pending_review`.
-- **Такт 2 (P0-B — Анти-дубликат `MAIN_CI_RECOVERY`):**
-  - В `ContinuousOrchestrationService.java:1125+`: учитывать `claimed`, `pending_review` и наличие нетерминальных задач по `wishlistId`/`tocConstraintRef = "MAIN_CI_RECOVERY"`, а также не создавать новый `MAIN_CI_RECOVERY`, если уже есть открытый/ожидающий ревью recovery-PR.
-  - Заслон-тест в `ContinuousOrchestrationServiceTest`: воспроизвести задачу в статусе `claimed` / `pending_review` от `MAIN_CI_RECOVERY` и убедиться, что дубль не создаётся.
+## Диагностика L1 (живые логи `eneikproductionsys-backend-1`, БД и скрипты надфабричного контура)
+1. **WO #53 P0-A (`a85e0afe`) — ВЕРИФИЦИРОВАН В ЖИВОМ РАНТАЙМЕ:** `SovereignPrAcceptanceService` промоутит `qualityGatePassed=true` и переводит PR `eneik-factory-v2` (`#1221`, `#1225`, `#1235`) в `pending_review`.
+2. **WO #53 P0-B — ТРЕБУЕТ НЕМЕДЛЕННОГО ЗАКРЫТИЯ:** в `21:02:44Z` `ContinuousOrchestrationService` создал очередной дубль `MAIN_CI_RECOVERY` (`1fffda69-b23f-4f48-b8ef-1002c51d6b92`), пока recovery-задачи уже находятся в `claimed`/`pending_review`/`review`/`queued`.
+3. **Новая директива Оператора (`20:54 UTC`) — открыт P0 WO #54 (`PROGRAMMER_DIRECTIVES.md` §55):**
+   - `scripts/autonomous_factory_relay.py` (`mark_audit_ready_if_needed()`): содержит хардкод `dmitryefremov-site` и допускает ложный `AUDIT_READY` без проверки прогресса `eneik-factory-v2` и чистоты логов.
+   - `scripts/eneik_model_escalation.py`: сбрасывает таймер застоя в `medium` от коммитов `src/`/`scripts/` при `last_product_progress_count=0` (подтверждено в `/var/lib/eneik_model_escalation.json`).
+   - `InternalTaskController.statusCounts` (`/internal/tasks/status-counts`): выполняет 9 последовательных `countByProjectIdAndStatus` вместо одного `GROUP BY`, деградируя под нагрузкой >8s (`flow-core` также >8s при `AUTOMERGE_PROCESSING`).
+
+## Наряд L2 (строго 1 механизм за такт, заслон-тест обязателен; детали в `docs/reports/PROGRAMMER_DIRECTIVES.md` §54–§55)
+1. **Текущий такт — P0 WO #53 (Такт 2 / P0-B):** анти-дубликат `MAIN_CI_RECOVERY` в `ContinuousOrchestrationService.java:1125+` (учитывать `claimed`, `pending_review`, `wishlistId`/`tocConstraintRef = "MAIN_CI_RECOVERY"` и открытые recovery-PR) + заслон-тест + пересборка `backend`.
+2. **Следующий такт — P0 WO #54 (`§55`):**
+   - **WO #54-A (`autonomous_factory_relay.py` + `eneik_model_escalation.py`):** убрать хардкод `dmitryefremov-site`, запретить `AUDIT_READY` без роста/живого прогресса `eneik-factory-v2` и при циклах ошибок в логах; убрать сброс таймера эскалации от `src/`/`scripts/` коммитов без роста `(done + pending_review)`; покрыть `scripts/test_model_policy_and_budget.py`.
+   - **WO #54-B (`InternalTaskController` + `TaskRepository`):** заменить 9 последовательных `COUNT(*)` в `/internal/tasks/status-counts` на один `GROUP BY status` запрос под `@Transactional(readOnly = true)`, покрыть тестом, пересобрать `backend` и замерить latency `< 500ms`.

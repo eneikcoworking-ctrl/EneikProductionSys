@@ -1444,4 +1444,44 @@ rounded-2xl, чистая микро-граница, естественная м
   5. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP`, коммит `fix(d002,d008,d013): handle mixed existing and greenfield paths in SCOPE_INSUFFICIENT retry` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 
 
+---
+
+## §54. P0 Work Order #53 (`D002`/`D003`/`D008`/`D013` — Разблокировка PR `LOCAL_AGY` и анти-дубликат `MAIN_CI_RECOVERY`, 2026-12-02 20:47 UTC)
+
+- **Статус:**
+  - [x] **Такт 1 (P0-A):** закрыт (`a85e0afe`, `22/22 GREEN`, проверено в живом рантайме: PR `#1221`, `#1225`, `#1235` переходят в `pending_review`).
+  - [ ] **Такт 2 (P0-B — ТЕКУЩИЙ ТАКТ L2):** анти-дубликат `MAIN_CI_RECOVERY` в `ContinuousOrchestrationService.java:1125+`.
+- **Обязательные изменения L2 (Такт 2 / P0-B):**
+  1. В `ContinuousOrchestrationService.java:1125+`: при проверке `MAIN_CI_RECOVERY ... already in flight` учитывать `claimed` и `pending_review` (в дополнение к `queued`/`in_progress`/`review`), проверять принадлежность нетерминальных задач по `wishlistId`/`tocConstraintRef = "MAIN_CI_RECOVERY"` (а не только по `task.getTitle()`), а также не создавать новый `MAIN_CI_RECOVERY` wishlist при наличии открытого/ожидающего ревью recovery-PR.
+  2. Попперовский тест-заслон в `ContinuousOrchestrationServiceTest` (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`): воспроизвести задачу в статусе `claimed` / `pending_review`, рождённую от `MAIN_CI_RECOVERY` (в том числе с продуктовым заголовком), и подтвердить, что дубль `MAIN_CI_RECOVERY` не создаётся.
+  3. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP`, коммит `fix(d008,d013): deduplicate in-flight MAIN_CI_RECOVERY tasks across claimed and pending_review` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+
+---
+
+## §55. P0 Work Order #54 (`D002`/`D003`/`D008`/`D013` — Запрет ложного `AUDIT_READY`, честная эскалация моделей и устранение таймаута `/internal/tasks/status-counts`, 2026-12-02 21:03 UTC)
+
+- **Основание:** Срочная директива Оператора `2026-12-02 20:54 UTC` ([OPERATOR_DIRECTIVES.md](file:///opt/EneikProductionSys/docs/reports/OPERATOR_DIRECTIVES.md)) и диагностика L1 ([INCIDENT_DIAGNOSIS_2026-12-02_WO54_FALSE_AUDIT_READY_ESCALATION_LATENCY.md](file:///opt/EneikProductionSys/docs/reports/INCIDENT_DIAGNOSIS_2026-12-02_WO54_FALSE_AUDIT_READY_ESCALATION_LATENCY.md)).
+- **Порядок выполнения:** строго **после** закрытия `WO #53 (Такт 2 / P0-B)`, по одному механизму за такт.
+
+### §55.1. Такт 1 (WO #54-A — Контур `AUDIT_READY` и эскалации моделей в `scripts/`)
+1. **`scripts/autonomous_factory_relay.py` (`should_mark_audit_ready`, `mark_audit_ready_if_needed`, строки `256–264`, `319–343`):**
+   - Удалить хардкод старого продукта `dmitryefremov-site` из `mark_audit_ready_if_needed()`.
+   - Запретить авто-перевод `MANAGER_STATE.md` в `STATUS: AUDIT_READY`, если по активному продукту `eneik-factory-v2` (`model_escalation.get_active_project_id()`) отсутствует реальный прогресс (`done + pending_review` не подтверждён / `<= 0` или нет недавнего движения) либо в свежих логах `eneikproductionsys-backend-1` присутствуют активные зацикливания (`did not pass the quality gate`, повторяющиеся создания `MAIN_CI_RECOVERY`).
+2. **`scripts/eneik_model_escalation.py` (`evaluate_escalation`, строки `172–186`):**
+   - Убрать сброс `last_progress_ts` и понижение `high -> medium` от одного факта коммита в `src/`/`scripts/` (`code_progressed`), если продуктовый счётчик `(done + pending_review)` по `eneik-factory-v2` **не вырос** (`product_progressed == False`).
+   - Обновлять `last_code_commit` только информационно, не сбрасывая таймер застоя без `product_progressed`.
+3. **Попперовские тесты-заслоны (`python3 -m unittest scripts/test_model_policy_and_budget.py`):**
+   - Обновить/добавить тесты: (a) коммит в `src/`/`scripts/` при неизменном `product_progress_count` НЕ сбрасывает таймер застоя и при достижении порога переводит в `high`; (b) `mark_audit_ready_if_needed()` / `should_mark_audit_ready()` блокирует `AUDIT_READY` при отсутствии продуктового прогресса `eneik-factory-v2` или наличии циклов ошибок.
+4. **Фиксация:** коммит `fix(d008,d013): require active product progress for AUDIT_READY and model escalation reset` + отчёт в `docs/reports/PROGRAMMER_STATE.md`.
+
+### §55.2. Такт 2 (WO #54-B — Оптимизация `GET /internal/tasks/status-counts`)
+1. **`src/main/java/com/eneik/production/repositories/TaskRepository.java` + `src/main/java/com/eneik/production/controllers/InternalTaskController.java` (`:94-104`):**
+   - Заменить цикл из 9 последовательных `taskRepository.countByProjectIdAndStatus(projectId, status)` на единый агрегирующий запрос `SELECT t.status, COUNT(t) FROM TaskEntity t WHERE t.projectId = :projectId GROUP BY t.status` под `@Transactional(readOnly = true)` с сохранением прежнего формата ответа `Map<String, Long>` (ненулевые статусы).
+2. **Попперовский тест-заслон (`InternalTaskControllerTest`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+   - Проверить возврат корректных счётчиков за один вызов агрегирующего метода репозитория (а не 9 последовательных запросов) и зелёный прогон `InternalTaskControllerTest` + `DennettAutonomyFalsificationTest`.
+3. **Выкат и живая проверка:** пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP` и фактическое время ответа `GET /internal/tasks/status-counts?projectId=a5e92846-907c-4f8a-ae55-f7f85403e7ab` (`< 500ms`), убедиться в логах, что `eneik-factory-v2` стабильно двигает задачи в `pending_review`/`done` без дублей.
+4. **Фиксация:** коммит `perf(d013): aggregate /internal/tasks/status-counts in single GROUP BY query` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+
 
