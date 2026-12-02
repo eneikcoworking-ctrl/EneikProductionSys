@@ -1,16 +1,12 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 15:21 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 16:15 UTC)
 
-- **Закрыто — P0 WO #45 (`§47`, `D003`/`D008` Pre-Unfreeze Gate, коммит `3e440f05`):**
-  - В `src/test/java/com/eneik/production/services/jules/JulesDispatchServiceFalsificationTest.java` (`gate19_1_activeFallbackLocalAgySessionIsNotFalselyKilledByPollStatus`) обновлён `@Override dispatch(TaskEntity, AccountEntity, String, UUID)` под 4-аргументный контракт `WorkerExecutionRouter` без ослабления проверок.
-  - В `src/test/java/com/eneik/production/services/OrchestrationStatusTest.java` (`testFullTaskLifecycleWithReview`) обновлён Mockito-стаб `localAgyWorktreeExecutionEngine.dispatch(any(), any(), any(), any())` с возвратом `existingSessionId` (при наличии).
-- **Полный прогон тестов (`100% GREEN`):**
-  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `mvn test -B`): **`2668/2668 GREEN`** (`Failures: 0`, `Errors: 0`, `Skipped: 0`, `03:54 min`), включая `DennettAutonomyFalsificationTest` (`6/6`), `JulesDispatchServiceFalsificationTest` (`11/11`) и `OrchestrationStatusTest` (`1/1`).
-- **Пересборка и префлайт `backend` (заморозка сохранена):**
-  - Выполнен `docker compose up -d --build backend`; `Started EneikProductionApplication in 26.688s` (`0` ошибок `ERROR` в логах запуска).
-  - `GET http://127.0.0.1:8080/actuator/health` → `{"springBootStatus":"UP","status":"ok"}`.
-  - `GET /api/projects` подтверждает `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`): `status=frozen`, `repositoryUrl=https://github.com/eneikdru/eneik-factory-v2`.
-  - `/etc/eneik/FACTORY_FROZEN` сохранён; `patrol`/`watchdog` не запускались; `docker builder prune -f && docker image prune -f` выполнен (`df -h /`: `71%`, `11G` свободно).
+- **Закрыто — P0 WO #46 (`§48`, `D002`/`D008`/`D013`):**
+  - В `ProjectFlowService.groupSimilarWishlistItems` и `areWishlistItemsSimilar` исключены вишлисты с `decompositionRefused()`, а также запрещено слияние `MAIN_CI_RECOVERY` (`tocConstraintRef`) и `WishlistSource.self_falsification` с обычными вишлистами (`pending` не сливается в мёртвого `survivor` и не помечается `dismissed`).
+  - В `ContinuousOrchestrationService.recoverFailingMainCi` (через `dispatchQueuedTasksIfAny`) вызов `projectFlowService.dispatchQueuedTasks(projectId)` выполняется только при `taskRepository.countByProjectIdAndStatus(projectId, TaskStatus.queued) > 0`, устраняя спам `ERROR` при пустой очереди.
+- **Тесты-заслоны (`100% GREEN`):**
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `mvn test -B -Dtest=WishlistSimilarityTest,ProjectFlowServiceFalsificationTest,ContinuousOrchestrationServiceTest,DennettAutonomyFalsificationTest`): **`44/44 GREEN`** (`Failures: 0`, `Errors: 0`, `Skipped: 0`), включая `DennettAutonomyFalsificationTest` (`6/6`), `ProjectFlowServiceFalsificationTest` (`7/7`), `WishlistSimilarityTest` (`8/8`) и `ContinuousOrchestrationServiceTest` (`23/23`).
+- **Пересборка и живой рантайм `backend`:**
+  - Выполнен `docker compose up -d --build backend`; `GET http://127.0.0.1:8080/actuator/health` → `UP`; в логах `eneikproductionsys-backend-1` прекращён цикл `Dismissed duplicate wishlist item ...` / `Failed to orchestrate MAIN_CI_RECOVERY wishlist`.
 - **Очередь:**
-  - [x] **WO #39–#44** — закрыты и приняты L1.
-  - [x] **P0 WO #45 (`§47`):** синхронизация 4-аргументного `dispatch` в тестах (`2668/2668 GREEN`) + пересборка и префлайт `backend`.
-  - [ ] **Следующий шаг:** аудит L1 и решение Оператора/L1 по разморозке контура.
+  - [x] **P0 WO #46 (`§48`):** защита `groupSimilarWishlistItems` и `dispatchQueuedTasks` при `MAIN_CI_RECOVERY`.
+  - [ ] **Следующий такт:** **P0 WO #47 (`§49`)** — удаление хардкода `TelemetryMetricsServiceTest`/`InternalServiceTest` из `ContinuousOrchestrationService.extractFailingMainCiTests` и штатный `dismiss` вишлистов `7b50460f`, `e72db828`.

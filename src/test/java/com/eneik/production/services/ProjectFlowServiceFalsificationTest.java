@@ -304,4 +304,40 @@ class ProjectFlowServiceFalsificationTest {
 
         verify(projectRepository).findAllByOrderByCreatedAtDesc();
     }
+
+    @Test
+    @DisplayName("Popper D002/D008: new MAIN_CI_RECOVERY pending wishlist is never merged into decompositionRefused survivor or dismissed")
+    void gateMainCiRecoveryWishlistIsNeverMergedIntoDecompositionRefusedSurvivor() {
+        UUID projectId = UUID.randomUUID();
+        String content = "KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing due to tests: MainBranchTestSuite.";
+
+        WishlistEntity refusedSurvivor = new WishlistEntity();
+        refusedSurvivor.setId(UUID.randomUUID());
+        refusedSurvivor.setProjectId(projectId);
+        refusedSurvivor.setStatus(WishlistStatus.pending);
+        refusedSurvivor.setSource(WishlistSource.self_falsification);
+        refusedSurvivor.setTocConstraintRef("MAIN_CI_RECOVERY");
+        refusedSurvivor.setCompileAttempts(3);
+        refusedSurvivor.setLastCompileReachedAt(Instant.now().minusSeconds(300));
+        refusedSurvivor.setContent(content);
+
+        WishlistEntity freshMainCi = new WishlistEntity();
+        freshMainCi.setId(UUID.randomUUID());
+        freshMainCi.setProjectId(projectId);
+        freshMainCi.setStatus(WishlistStatus.pending);
+        freshMainCi.setSource(WishlistSource.self_falsification);
+        freshMainCi.setTocConstraintRef("MAIN_CI_RECOVERY");
+        freshMainCi.setCompileAttempts(0);
+        freshMainCi.setContent(content);
+
+        assertThat(refusedSurvivor.decompositionRefused()).isTrue();
+        when(wishlistRepository.findByProjectIdAndStatus(projectId, WishlistStatus.pending))
+                .thenReturn(List.of(refusedSurvivor, freshMainCi));
+
+        ReflectionTestUtils.invokeMethod(service, "groupSimilarWishlistItems", projectId);
+
+        assertThat(freshMainCi.getStatus()).isEqualTo(WishlistStatus.pending);
+        assertThat(refusedSurvivor.getStatus()).isEqualTo(WishlistStatus.pending);
+        verify(wishlistRepository, never()).save(any());
+    }
 }

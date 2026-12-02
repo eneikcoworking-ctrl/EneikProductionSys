@@ -1141,7 +1141,7 @@ public class ContinuousOrchestrationService {
             if (projectFlowService != null) {
                 try {
                     projectFlowService.orchestrate(project.getId());
-                    projectFlowService.dispatchQueuedTasks(project.getId());
+                    dispatchQueuedTasksIfAny(project.getId());
                 } catch (Exception ignored) {
                 }
             }
@@ -1178,13 +1178,19 @@ public class ContinuousOrchestrationService {
         if (projectFlowService != null) {
             try {
                 projectFlowService.orchestrate(project.getId());
-                projectFlowService.dispatchQueuedTasks(project.getId());
+                dispatchQueuedTasksIfAny(project.getId());
             } catch (Exception e) {
                 log.error("Continuous Orchestration: Failed to orchestrate MAIN_CI_RECOVERY wishlist: {}", e.getMessage());
             }
         }
 
         return MainCiRecoveryResult.triggered(wishlist.getId(), failingTests, "Created MAIN_CI_RECOVERY wishlist: " + wishlist.getId());
+    }
+
+    private void dispatchQueuedTasksIfAny(UUID projectId) {
+        if (taskRepository != null && taskRepository.countByProjectIdAndStatus(projectId, TaskStatus.queued) > 0) {
+            projectFlowService.dispatchQueuedTasks(projectId);
+        }
     }
 
     private List<String> extractFailingMainCiTests(ProjectEntity project, com.eneik.production.dto.operational.FlowCoreDto flowSnapshot) {

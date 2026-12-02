@@ -7578,7 +7578,10 @@ public class ProjectFlowService {
 
     private void groupSimilarWishlistItems(java.util.UUID projectId) {
         java.util.List<com.eneik.production.models.persistence.WishlistEntity> pending =
-                wishlistRepository.findByProjectIdAndStatus(projectId, com.eneik.production.models.persistence.WishlistStatus.pending);
+                wishlistRepository.findByProjectIdAndStatus(projectId, com.eneik.production.models.persistence.WishlistStatus.pending)
+                        .stream()
+                        .filter(w -> !w.decompositionRefused())
+                        .toList();
         if (pending.size() <= 1) {
             return;
         }
@@ -7712,6 +7715,19 @@ public class ProjectFlowService {
         // Measured on the live circuit 2026-08-30: sixteen findings about sixteen different tasks, whose
         // texts differ only in a task title, were merged into one at 14:36:26 - fifteen of them dismissed
         // twenty minutes after the department that files them was finally able to file them at all.
+        if (item1.decompositionRefused() || item2.decompositionRefused()) {
+            return false;
+        }
+        boolean mainCi1 = "MAIN_CI_RECOVERY".equals(item1.getTocConstraintRef());
+        boolean mainCi2 = "MAIN_CI_RECOVERY".equals(item2.getTocConstraintRef());
+        if (mainCi1 != mainCi2) {
+            return false;
+        }
+        boolean selfFalsification1 = item1.getSource() == com.eneik.production.models.persistence.WishlistSource.self_falsification;
+        boolean selfFalsification2 = item2.getSource() == com.eneik.production.models.persistence.WishlistSource.self_falsification;
+        if (selfFalsification1 != selfFalsification2) {
+            return false;
+        }
         java.util.UUID subject1 = item1.getSourceTaskId();
         java.util.UUID subject2 = item2.getSourceTaskId();
         if ((subject1 != null || subject2 != null) && !java.util.Objects.equals(subject1, subject2)) {

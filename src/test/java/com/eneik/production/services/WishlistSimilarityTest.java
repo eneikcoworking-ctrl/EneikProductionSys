@@ -130,4 +130,51 @@ class WishlistSimilarityTest {
         item.setJtbd(jtbd);
         return item;
     }
+
+    @Test
+    void decompositionRefusedWishlistIsNeverSimilarToPendingWishlist() {
+        WishlistEntity refused = new WishlistEntity();
+        refused.setId(UUID.randomUUID());
+        refused.setSource(com.eneik.production.models.persistence.WishlistSource.self_falsification);
+        refused.setTocConstraintRef("MAIN_CI_RECOVERY");
+        refused.setCompileAttempts(3);
+        refused.setLastCompileReachedAt(java.time.Instant.now());
+        refused.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing due to tests: TelemetryMetricsServiceTest.");
+
+        WishlistEntity fresh = new WishlistEntity();
+        fresh.setId(UUID.randomUUID());
+        fresh.setSource(com.eneik.production.models.persistence.WishlistSource.self_falsification);
+        fresh.setTocConstraintRef("MAIN_CI_RECOVERY");
+        fresh.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing due to tests: TelemetryMetricsServiceTest.");
+
+        assertTrue(refused.decompositionRefused());
+        assertFalse(ProjectFlowService.areWishlistItemsSimilar(refused, fresh));
+        assertFalse(ProjectFlowService.areWishlistItemsSimilar(fresh, refused));
+    }
+
+    @Test
+    void mainCiRecoveryAndSelfFalsificationWishlistsNeverMergeWithOrdinaryWishlists() {
+        String sharedText = "Repair failing integration test suite and restore main branch CI to green.";
+
+        WishlistEntity mainCi = new WishlistEntity();
+        mainCi.setId(UUID.randomUUID());
+        mainCi.setSource(com.eneik.production.models.persistence.WishlistSource.self_falsification);
+        mainCi.setTocConstraintRef("MAIN_CI_RECOVERY");
+        mainCi.setContent(sharedText);
+
+        WishlistEntity ordinaryClient = new WishlistEntity();
+        ordinaryClient.setId(UUID.randomUUID());
+        ordinaryClient.setSource(com.eneik.production.models.persistence.WishlistSource.client);
+        ordinaryClient.setContent(sharedText);
+
+        WishlistEntity selfFalsificationOther = new WishlistEntity();
+        selfFalsificationOther.setId(UUID.randomUUID());
+        selfFalsificationOther.setSource(com.eneik.production.models.persistence.WishlistSource.self_falsification);
+        selfFalsificationOther.setContent(sharedText);
+
+        assertFalse(ProjectFlowService.areWishlistItemsSimilar(mainCi, ordinaryClient));
+        assertFalse(ProjectFlowService.areWishlistItemsSimilar(ordinaryClient, mainCi));
+        assertFalse(ProjectFlowService.areWishlistItemsSimilar(mainCi, selfFalsificationOther));
+        assertFalse(ProjectFlowService.areWishlistItemsSimilar(selfFalsificationOther, ordinaryClient));
+    }
 }
