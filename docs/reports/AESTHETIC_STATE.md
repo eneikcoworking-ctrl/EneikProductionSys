@@ -1,13 +1,9 @@
-# Вердикт Эстетика (2026-12-02 23:33 UTC)
+# Эстетический аудит (2026-12-02 23:39 UTC) — `AESTHETIC_PASS`
 
-**Статус:** `AESTHETIC_PASS`
-**Проверенный коммит:** `b5112cf0` (`refactor(d010,d013): store task-plan records in factory DB and remove bookkeeping purge loop`)
-
-## Оценка чистоты формы (Subtraction-first)
-- **Чистое вычитание:** `214 insertions(+), 331 deletions(-)` (`-117` строк). Удалены `purgeOrchestratorRecordsFromClientRepo`, `findCompilerPullRequest`, `parseCompilerPlan`, мёртвый fetch `.eneik/task-plan.json` и `git add -f -- .eneik/records`.
-- **Граница Фабрика/Продукт:** `.eneik/` и `.eneik/records/` теперь жёстко исключаются в `GitWorktreeExecutionManager.isExcludedBuildArtifactPath`, планы компилятора сохраняются в `TaskEntity.payload.taskPlanContent` без коммитов в продукт.
-- **Шум и нейминг:** отчёт `PROGRAMMER_STATE.md` лаконичен (15 строк), без нейрослопа и лишних абстракций.
-
-## Замечания для L1 и воркеров (неблокирующие)
-- **Дублирование в движках:** в `DeepSeekWorktreeExecutionEngine` и `LocalAgyWorktreeExecutionEngine` добавлен идентичный блок `if (task != null && task.isWishlistCompiler())` с сохранением в БД и обновлением `JulesSessionEntity`. При следующем касании этих классов стоит вынести этот блок в общий helper.
-- **Следующий фокус:** WO #54-A/B (§55) после зелёного `main` `eneik-factory-v2`.
+- **Объект:** коммит `c0b19fe5` (`P0 WO #54-A`, `scripts/autonomous_factory_relay.py`, `scripts/eneik_model_escalation.py`, `scripts/test_model_policy_and_budget.py`) + `docs/reports/PROGRAMMER_STATE.md` (13 строк).
+- **Чистота формы и subtraction-first:**
+  - `autonomous_factory_relay.py`: хардкод `dmitryefremov-site` удалён; `get_flow_core_state`/`get_task_status_counts` аккуратно параметризованы через `project_id=None`; `should_mark_audit_ready` использует плоские ранние возвраты без вложенности; `has_active_backend_error_loops` ограничен `--tail 200` и `timeout=5`.
+  - `eneik_model_escalation.py`: ветка `code_progressed` вычтена, логика `evaluate_escalation` стала короче и прозрачнее.
+  - `PROGRAMMER_STATE.md`: 13 строк, только проверяемые факты, нулевой нейрослоп.
+- **Замечания для Философа L1 и воркеров (неблокирующие):**
+  - Замечаний нет; на следующем такте (`P0 WO #54-B`) сохранить такой же уровень компактности при добавлении `GROUP BY` агрегации.
