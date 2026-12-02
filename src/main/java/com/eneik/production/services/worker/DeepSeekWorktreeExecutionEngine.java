@@ -241,10 +241,14 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                         }
                     }
 
-                    // Mechanism #24 (WO #22, D002/D008/D013): Bounded 1-step greenfield retry when non-existent
-                    // same-stack files are reported missing. Strictly forbidden when Mechanism #13 (4B) flags cross-stack poisoning.
-                    if (!poisonedCrossStack && allMissingNonExistent && !greenfieldRetryUsed) {
-                        List<String> safeGreenfieldPaths = filterSafeGreenfieldPaths(response.missingFiles());
+                    // Mechanism #24 (WO #22, D002/D008/D013) & WO #52: Bounded 1-step greenfield retry when non-existent
+                    // same-stack files are reported missing (including mixed existing + greenfield lists after
+                    // read-only context expansion). Strictly forbidden when Mechanism #13 (4B) flags cross-stack poisoning.
+                    List<String> nonExistentMissingPaths = resolveNonExistentMissingPaths(response.missingFiles(), repoFiles);
+                    boolean nonExistentPoisonedCrossStack = isCrossStackPoisonedScope(
+                            nonExistentMissingPaths, repoFiles, declaredScope);
+                    if (!poisonedCrossStack && !nonExistentPoisonedCrossStack && !greenfieldRetryUsed) {
+                        List<String> safeGreenfieldPaths = filterSafeGreenfieldPaths(nonExistentMissingPaths);
                         if (!safeGreenfieldPaths.isEmpty()) {
                             greenfieldRetryUsed = true;
                             maxAttempts = Math.min(MAX_DRAFT_ATTEMPTS, maxAttempts + 1);
@@ -268,8 +272,9 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                         }
                     }
 
+                    boolean isPoisoned = poisonedCrossStack || nonExistentPoisonedCrossStack;
                     String reason;
-                    if (poisonedCrossStack) {
+                    if (isPoisoned) {
                         reason = "POISONED_CROSS_STACK_SCOPE_INSUFFICIENT: missing foreign-stack files "
                                 + response.missingFiles() + " do not exist in repository";
                         session.setBelnapStatus(BelnapStatus.FALSE.name());
@@ -281,7 +286,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                         session.setBelnapStatus(BelnapStatus.NEITHER.name());
                     }
                     log.warn("Task {}: DeepSeek returned {}. Missing files: {}",
-                            taskId, poisonedCrossStack ? "POISONED_CROSS_STACK_SCOPE_INSUFFICIENT" : "SCOPE_INSUFFICIENT",
+                            taskId, isPoisoned ? "POISONED_CROSS_STACK_SCOPE_INSUFFICIENT" : "SCOPE_INSUFFICIENT",
                             response.missingFiles());
                     session.setStatus("scope_insufficient");
                     session.setClosureReason(reason);
@@ -741,6 +746,30 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
         return new ArrayList<>(resolved);
     }
 
+    private record RepoPathIndex(Set<String> exactPaths, Set<String> baseNames) {
+        static RepoPathIndex from(List<String> repoFiles) {
+            Set<String> exact = new HashSet<>();
+            Set<String> base = new HashSet<>();
+            if (repoFiles != null) {
+                for (String rf : repoFiles) {
+                    if (rf == null || rf.isBlank()) continue;
+                    String norm = normalizeScopePath(rf).toLowerCase(Locale.ROOT);
+                    exact.add(norm);
+                    int slash = norm.lastIndexOf('/');
+                    base.add(slash >= 0 ? norm.substring(slash + 1) : norm);
+                }
+            }
+            return new RepoPathIndex(exact, base);
+        }
+
+        boolean contains(String extractedPath) {
+            String norm = extractedPath.toLowerCase(Locale.ROOT);
+            int slash = norm.lastIndexOf('/');
+            String base = slash >= 0 ? norm.substring(slash + 1) : norm;
+            return exactPaths.contains(norm) || baseNames.contains(base);
+        }
+    }
+
     public static boolean areAllMissingFilesAbsent(List<String> missingFiles, List<String> repoFiles) {
         if (missingFiles == null || missingFiles.isEmpty()) {
             return false;
@@ -748,26 +777,33 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
         if (repoFiles == null || repoFiles.isEmpty()) {
             return true;
         }
-        Set<String> exactPaths = new HashSet<>();
-        Set<String> baseNames = new HashSet<>();
-        for (String rf : repoFiles) {
-            if (rf == null || rf.isBlank()) continue;
-            String norm = normalizeScopePath(rf).toLowerCase(Locale.ROOT);
-            exactPaths.add(norm);
-            int slash = norm.lastIndexOf('/');
-            baseNames.add(slash >= 0 ? norm.substring(slash + 1) : norm);
-        }
+        RepoPathIndex index = RepoPathIndex.from(repoFiles);
         for (String mf : missingFiles) {
             String extracted = extractRequestedRepoPath(mf);
-            if (extracted.isBlank()) continue;
-            String norm = extracted.toLowerCase(Locale.ROOT);
-            int slash = norm.lastIndexOf('/');
-            String base = slash >= 0 ? norm.substring(slash + 1) : norm;
-            if (exactPaths.contains(norm) || baseNames.contains(base)) {
+            if (!extracted.isBlank() && index.contains(extracted)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Extracts normalized paths from {@code missingFiles} that do not exist in {@code repoFiles}
+     * (neither by exact normalized path nor by basename).
+     */
+    static List<String> resolveNonExistentMissingPaths(List<String> missingFiles, List<String> repoFiles) {
+        if (missingFiles == null || missingFiles.isEmpty()) {
+            return List.of();
+        }
+        RepoPathIndex index = RepoPathIndex.from(repoFiles);
+        List<String> nonExistent = new ArrayList<>();
+        for (String mf : missingFiles) {
+            String extracted = extractRequestedRepoPath(mf);
+            if (!extracted.isBlank() && !index.contains(extracted)) {
+                nonExistent.add(extracted);
+            }
+        }
+        return nonExistent;
     }
 
     /**

@@ -1141,4 +1141,167 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertEquals("src/main/java/com/app/File1.java", resolved.get(0));
         assertEquals("src/main/java/com/app/File12.java", resolved.get(11));
     }
+
+    @Test
+    @DisplayName("Gate WO-52-1 (D002/D008/D013): Mixed SCOPE_INSUFFICIENT (existing + same-stack greenfield) expands read-only context on draft #1, admits only non-existent greenfield paths on draft #2, and succeeds on draft #3")
+    void mixedScopeInsufficientRecoversViaContextExpansionThenGreenfieldRetry(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+
+        List<String> repoFiles = List.of(
+                "pom.xml",
+                "src/main/java/com/app/EffectiveWeightCalculator.java",
+                "src/main/java/com/app/TargetService.java"
+        );
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(repoFiles);
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("src/main/java/com/app/TargetService.java"));
+        when(mockWorktreeManager.readScopedFiles(tempDir, List.of("src/main/java/com/app/TargetService.java")))
+                .thenReturn("FILE: TargetService.java\nclass TargetService {}");
+        when(mockWorktreeManager.readScopedFiles(tempDir, List.of("src/main/java/com/app/EffectiveWeightCalculator.java")))
+                .thenReturn("FILE: EffectiveWeightCalculator.java\npublic class EffectiveWeightCalculator {}");
+
+        DeepSeekResponse draft1 = new DeepSeekResponse(
+                "Need existing API and helper", "mixed missing", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of(
+                        "src/main/java/com/app/EffectiveWeightCalculator.java (readable in tree)",
+                        "src/main/java/com/app/NewHelper.java (not created yet)"
+                ),
+                List.of(), 100, 40, 15, "deepseek-chat", "{\"draft\":1}"
+        );
+        DeepSeekResponse draft2 = new DeepSeekResponse(
+                "Still need greenfield NewHelper.java", "mixed missing on retry", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of(
+                        "src/main/java/com/app/EffectiveWeightCalculator.java",
+                        "src/main/java/com/app/NewHelper.java",
+                        "../escape/Evil.java"
+                ),
+                List.of(), 110, 45, 18, "deepseek-chat", "{\"draft\":2}"
+        );
+        DeepSeekResponse draft3 = new DeepSeekResponse(
+                "Implemented TargetService and NewHelper", "sufficient after greenfield admit", ScopeStatus.SUFFICIENT,
+                List.of(),
+                List.of(
+                        new PatchOperation("src/main/java/com/app/TargetService.java", "MODIFY", "FULL_CONTENT",
+                                "class TargetService {}", List.of()),
+                        new PatchOperation("src/main/java/com/app/NewHelper.java", "CREATE", "FULL_CONTENT",
+                                "class NewHelper {}", List.of())
+                ),
+                180, 70, 25, "deepseek-chat", "{\"draft\":3}"
+        );
+
+        ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
+        when(mockClient.generateSolution(any(), any(), any(), feedbackCaptor.capture()))
+                .thenReturn(draft1, draft2, draft3);
+        when(mockVerifier.runVerification(any(), any())).thenReturn(VerificationResult.success("BUILD SUCCESS"));
+        when(mockPrService.createPullRequest(any(), any(), any(), any(), any())).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/52", 52, "feat", "worker/t", "bot", false, "main", false, null)));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Mixed existing and greenfield scope insufficient");
+        task.setFileScope("[\"src/main/java/com/app/TargetService.java\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertTrue(result.success(), "Mixed SCOPE_INSUFFICIENT should recover on draft #3; got: " + result.errorMessage());
+        assertEquals("https://github.com/eneikdru/eneik-factory-v2/pull/52", result.prUrl());
+        verify(mockClient, times(3)).generateSolution(any(), any(), any(), any());
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> expandedScopeCaptor = ArgumentCaptor.forClass(List.class);
+        verify(mockEnforcer, times(1)).enforce(eq(tempDir), eq(task), expandedScopeCaptor.capture());
+        verify(mockEnforcer, never()).enforce(tempDir, task);
+        assertEquals(
+                List.of("src/main/java/com/app/TargetService.java", "src/main/java/com/app/NewHelper.java"),
+                expandedScopeCaptor.getValue());
+
+        List<String> feedbacks = feedbackCaptor.getAllValues();
+        assertNull(feedbacks.get(0));
+        assertTrue(feedbacks.get(1).contains("Read-only context expansion"));
+        assertTrue(feedbacks.get(2).contains("Greenfield creation retry"));
+        assertTrue(feedbacks.get(2).contains("src/main/java/com/app/NewHelper.java"));
+        assertFalse(feedbacks.get(2).contains("../escape/Evil.java"));
+    }
+
+    @Test
+    @DisplayName("Gate WO-52-2 (4B invariant): Mixed SCOPE_INSUFFICIENT containing unauthorized foreign-stack path is still blocked as POISONED_CROSS_STACK_SCOPE_INSUFFICIENT with Belnap FALSE")
+    void mixedScopeInsufficientWithUnauthorizedForeignStackRemainsPoisoned(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        List<JulesSessionEntity> savedStates = new ArrayList<>();
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            savedStates.add(s);
+            return s;
+        });
+
+        List<String> repoFiles = List.of("pom.xml", "src/main/java/com/app/TargetService.java");
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(repoFiles);
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("src/main/java/com/app/TargetService.java"));
+        when(mockWorktreeManager.readScopedFiles(tempDir, List.of("src/main/java/com/app/TargetService.java")))
+                .thenReturn("FILE: TargetService.java\nclass TargetService {}");
+
+        DeepSeekResponse mixedForeign = new DeepSeekResponse(
+                "Need TargetService and python script", "missing foreign", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of("src/main/java/com/app/TargetService.java", "app/main.py"),
+                List.of(), 90, 35, 10, "deepseek-chat", "{}"
+        );
+        when(mockClient.generateSolution(any(), any(), any(), any())).thenReturn(mixedForeign);
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Mixed existing and unauthorized python file");
+        task.setFileScope("[\"src/main/java/com/app/TargetService.java\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+
+        assertFalse(result.success());
+        assertEquals(BelnapStatus.FALSE, result.belnapStatus());
+        assertTrue(result.errorMessage().startsWith("POISONED_CROSS_STACK_SCOPE_INSUFFICIENT"),
+                "Expected POISONED_CROSS_STACK_SCOPE_INSUFFICIENT, got: " + result.errorMessage());
+        verify(mockClient, times(2)).generateSolution(any(), any(), any(), any());
+        verify(mockWorktreeManager, never()).applyPatches(any(), any());
+        verify(mockVerifier, never()).runVerification(any(), any());
+
+        JulesSessionEntity lastSaved = savedStates.get(savedStates.size() - 1);
+        assertEquals("scope_insufficient", lastSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
+    }
 }
