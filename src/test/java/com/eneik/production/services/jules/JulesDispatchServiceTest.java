@@ -4197,4 +4197,167 @@ class JulesDispatchServiceTest {
         verify(julesSessionRepository).save(implementerSession);
         verify(taskRepository).save(originalTask);
     }
+
+    @Test
+    void deepseekWorktreeCompilerTaskFindsPrByTaskBranchAndBuildsTaskGraph() {
+        UUID sessionId = UUID.randomUUID();
+        UUID taskId = UUID.randomUUID();
+        UUID projectId = UUID.randomUUID();
+        UUID wishlistId = UUID.randomUUID();
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(projectId);
+        project.setRepositoryName("eneik-factory-v2");
+        project.setStatus(ProjectStatus.active);
+
+        TaskEntity compilerTask = new TaskEntity();
+        compilerTask.setId(taskId);
+        compilerTask.setProject(project);
+        var payload = objectMapper.createObjectNode();
+        payload.putArray("compilesWishlistIds").add(wishlistId.toString());
+        compilerTask.setPayload(payload);
+
+        WishlistEntity wishlist = new WishlistEntity();
+        wishlist.setId(wishlistId);
+        wishlist.setProjectId(projectId);
+        wishlist.setStatus(com.eneik.production.models.persistence.WishlistStatus.compiling);
+
+        String externalSessionId = "deepseek-" + UUID.randomUUID();
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(sessionId);
+        session.setTaskId(taskId);
+        session.setExternalSessionId(externalSessionId);
+        session.setWorkerEngine("DEEPSEEK_WORKTREE");
+        session.setStatus("pr_opened");
+
+        String taskBranch = "worker/" + taskId;
+        String planPath = "docs/task-plan-" + taskId + ".json";
+        com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest pr =
+                new com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/1170", 1170,
+                        "Compiler plan", taskBranch, "bot", false, "main", false, Instant.now());
+
+        String planJson = """
+                {
+                  "epics": [
+                    {
+                      "title": "Repair CI",
+                      "jtbd": "When main CI fails, I want MainBranchTestSuite repaired, so main is green",
+                      "kanoClass": "Must-Be",
+                      "cynefinDomain": "clear",
+                      "sixSigmaMetric": "ci_recovery",
+                      "tocConstraintRef": "main_ci_red",
+                      "sourceIndex": 0,
+                      "requirements": ["R1: repair MainBranchTestSuite"],
+                      "coverageComplete": true,
+                      "slices": [
+                        {
+                          "title": "Repair MainBranchTestSuite",
+                          "jtbd": "When repairing MainBranchTestSuite, I want clean CI, so main is green",
+                          "acceptanceCriteria": "Given failing tests, When repaired, Then mvn test passes",
+                          "roleTag": "BARCAN-TAG-02",
+                          "leanValue": "essential",
+                          "cynefinDomain": "complicated",
+                          "tocConstraintRef": "CI",
+                          "sixSigmaMetric": "all tests pass",
+                          "hasUi": false,
+                          "requirementRefs": ["R1"]
+                        }
+                      ]
+                    }
+                  ]
+                }
+                """;
+
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(compilerTask));
+        when(projectFlowService.isWishlistCompilerTask(compilerTask)).thenReturn(true);
+        when(projectFlowService.compilerPlanPath(compilerTask)).thenReturn(planPath);
+        when(wishlistRepository.findById(wishlistId)).thenReturn(Optional.of(wishlist));
+        when(wishlistRepository.compareAndSetStatusWithTimestamp(eq(wishlistId),
+                eq(com.eneik.production.models.persistence.WishlistStatus.compiling),
+                eq(com.eneik.production.models.persistence.WishlistStatus.finalizing),
+                any())).thenReturn(1);
+        when(gitHubPullRequestService.findOpenPullRequestBySession(project, externalSessionId))
+                .thenReturn(Optional.empty());
+        when(gitHubPullRequestService.findOpenPullRequestBySession(project, taskBranch))
+                .thenReturn(Optional.of(pr));
+        when(gitHubPullRequestService.fetchFileContent(project, taskBranch, planPath))
+                .thenReturn(Optional.of(planJson));
+        when(claimService.hasActiveClaim(taskId)).thenReturn(true);
+
+        julesDispatchService.handlePrOpenedWorkflow(session);
+
+        verify(projectFlowService).buildTaskGraphFromSlices(eq(project), eq(List.of(wishlist)), anyList());
+        verify(gitHubPullRequestService).mergeRecordPullRequest(eq(project), eq(pr), anyString());
+        verify(projectFlowService, never()).clampCompileCeilingOnEmptyCompilerAnswer(any());
+        verify(julesApiClient, never()).sendMessage(anyString(), anyString());
+        verify(julesApiClient, never()).sendMessage(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void deepseekWorktreeCompilerRejectionRequeuesSovereignlyWithoutCallingJulesApi() {
+        UUID sessionId = UUID.randomUUID();
+        UUID taskId = UUID.randomUUID();
+        UUID projectId = UUID.randomUUID();
+        UUID wishlistId = UUID.randomUUID();
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(projectId);
+        project.setRepositoryName("eneik-factory-v2");
+        project.setStatus(ProjectStatus.active);
+
+        TaskEntity compilerTask = new TaskEntity();
+        compilerTask.setId(taskId);
+        compilerTask.setProject(project);
+        compilerTask.setRetryCount(0);
+        var payload = objectMapper.createObjectNode();
+        payload.putArray("compilesWishlistIds").add(wishlistId.toString());
+        compilerTask.setPayload(payload);
+
+        WishlistEntity wishlist = new WishlistEntity();
+        wishlist.setId(wishlistId);
+        wishlist.setProjectId(projectId);
+        wishlist.setStatus(com.eneik.production.models.persistence.WishlistStatus.compiling);
+
+        String externalSessionId = "deepseek-" + UUID.randomUUID();
+        JulesSessionEntity session = new JulesSessionEntity();
+        session.setId(sessionId);
+        session.setTaskId(taskId);
+        session.setExternalSessionId(externalSessionId);
+        session.setWorkerEngine("DEEPSEEK_WORKTREE");
+        session.setStatus("pr_opened");
+
+        String taskBranch = "worker/" + taskId;
+        String planPath = "docs/task-plan-" + taskId + ".json";
+        com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest pr =
+                new com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/1170", 1170,
+                        "Compiler plan", taskBranch, "bot", false, "main", false, Instant.now());
+
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(compilerTask));
+        when(projectFlowService.isWishlistCompilerTask(compilerTask)).thenReturn(true);
+        when(projectFlowService.compilerPlanPath(compilerTask)).thenReturn(planPath);
+        when(wishlistRepository.findById(wishlistId)).thenReturn(Optional.of(wishlist));
+        when(wishlistRepository.compareAndSetStatusWithTimestamp(eq(wishlistId),
+                eq(com.eneik.production.models.persistence.WishlistStatus.compiling),
+                eq(com.eneik.production.models.persistence.WishlistStatus.finalizing),
+                any())).thenReturn(1);
+        when(gitHubPullRequestService.findOpenPullRequestBySession(project, externalSessionId))
+                .thenReturn(Optional.empty());
+        when(gitHubPullRequestService.findOpenPullRequestBySession(project, taskBranch))
+                .thenReturn(Optional.of(pr));
+        when(gitHubPullRequestService.fetchFileContent(project, taskBranch, planPath))
+                .thenReturn(Optional.empty());
+        when(claimService.hasActiveClaim(taskId)).thenReturn(true);
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(julesSessionRepository.save(any(JulesSessionEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        julesDispatchService.handlePrOpenedWorkflow(session);
+
+        verify(gitHubPullRequestService).closeSinglePullRequest(eq(project), eq(pr), anyString());
+        verify(claimService).releaseClaimToQueue(eq(taskId), anyString());
+        verify(julesApiClient, never()).sendMessage(anyString(), anyString());
+        verify(julesApiClient, never()).sendMessage(anyString(), anyString(), anyString());
+        assertEquals("closed_no_code", session.getStatus());
+    }
 }

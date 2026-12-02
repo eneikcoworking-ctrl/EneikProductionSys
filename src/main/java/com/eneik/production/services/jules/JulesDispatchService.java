@@ -2799,7 +2799,7 @@ public class JulesDispatchService {
             log.warn("Compiler task {}: all {} wishlist(s) in this batch are already compiled by another session - discarding this duplicate compilation instead of re-decomposing the same brief(s).",
                     compilerTask.getId(), wishlists.size());
             Optional<GitHubPullRequestService.GitHubPullRequest> duplicatePrOpt =
-                    gitHubPullRequestService.findOpenPullRequestBySession(compilerTask.getProject(), session.getExternalSessionId());
+                    findCompilerPullRequest(session, compilerTask, false);
             duplicatePrOpt.ifPresent(pr -> {
                 gitHubPullRequestService.mergeRecordPullRequest(
                         compilerTask.getProject(), pr, "duplicate wishlist compiler run discarded (wishlist(s) already compiled)");
@@ -2841,14 +2841,7 @@ public class JulesDispatchService {
         Instant finalizingStart = Instant.now();
         String planPath = projectFlowService.compilerPlanPath(compilerTask);
         Optional<GitHubPullRequestService.GitHubPullRequest> prOpt =
-                gitHubPullRequestService.findOpenPullRequestBySession(compilerTask.getProject(), session.getExternalSessionId());
-        if (prOpt.isEmpty()) {
-            // The PR may already be merged (this completion path can now be entered via
-            // honorDavidsonProgressEvidence's merged-PR evidence, not only via a fresh pr_opened webhook) -
-            // its head branch is commonly deleted on merge, so read the plan file from the PR's base ref
-            // (main), which already contains it, instead of the possibly-gone head ref.
-            prOpt = gitHubPullRequestService.findMergedPullRequestBySession(compilerTask.getProject(), session.getExternalSessionId());
-        }
+                findCompilerPullRequest(session, compilerTask, true);
         // Active renewal of finalizing lease (Prescription 17: PRINCIPLED_INTEGRITY / D012):
         // live worker executing slow PR discovery / network calls renews the lease so a sweeper never robs its claim
         self.renewFinalizingLeases(admission.claimedIds());
@@ -2934,8 +2927,7 @@ public class JulesDispatchService {
         compilerTask.setRetryCount(attempts + 1);
         taskRepository.save(compilerTask);
 
-        if ("LOCAL_AGY".equalsIgnoreCase(session.getWorkerEngine())
-                || "DEEPSEEK".equalsIgnoreCase(session.getWorkerEngine())) {
+        if (isSovereignWorkerEngine(session)) {
             prOpt.ifPresent(pr -> gitHubPullRequestService.closeSinglePullRequest(
                     compilerTask.getProject(), pr, "wishlist compiler plan rejected: " + rejection));
             closeSessionAsNoCode(session, "Compiler plan rejected (" + rejection + "); re-queuing for fresh worktree attempt.");
@@ -2973,6 +2965,45 @@ public class JulesDispatchService {
                 + compilerRetryCeiling(compilerTask) + "): " + rejection);
         log.warn("Wishlist compiler plan rejected for {} wishlist(s) (attempt {}/{}) - {}; asked Jules to retry",
                 wishlists.size(), attempts + 1, compilerRetryCeiling(compilerTask), rejection);
+    }
+
+    private static boolean isSovereignWorkerEngine(JulesSessionEntity session) {
+        if (session == null || session.getWorkerEngine() == null) {
+            return false;
+        }
+        String engine = session.getWorkerEngine();
+        return "LOCAL_AGY".equalsIgnoreCase(engine)
+                || "DEEPSEEK".equalsIgnoreCase(engine)
+                || "DEEPSEEK_WORKTREE".equalsIgnoreCase(engine);
+    }
+
+    /**
+     * Resolves the compiler PR for a session, falling back to the sovereign worktree branch
+     * {@code worker/<taskId>} when {@code externalSessionId} (e.g. {@code deepseek-<uuid>})
+     * does not match the branch naming convention used by {@code DeepSeekWorktreeExecutionEngine}.
+     */
+    private Optional<GitHubPullRequestService.GitHubPullRequest> findCompilerPullRequest(
+            JulesSessionEntity session, TaskEntity compilerTask, boolean includeMerged) {
+        Optional<GitHubPullRequestService.GitHubPullRequest> prOpt =
+                gitHubPullRequestService.findOpenPullRequestBySession(
+                        compilerTask.getProject(), session.getExternalSessionId());
+        if (prOpt.isEmpty() && isSovereignWorkerEngine(session) && compilerTask.getId() != null) {
+            prOpt = gitHubPullRequestService.findOpenPullRequestBySession(
+                    compilerTask.getProject(), "worker/" + compilerTask.getId());
+        }
+        if (includeMerged && prOpt.isEmpty()) {
+            // The PR may already be merged (this completion path can now be entered via
+            // honorDavidsonProgressEvidence's merged-PR evidence, not only via a fresh pr_opened webhook) -
+            // its head branch is commonly deleted on merge, so read the plan file from the PR's base ref
+            // (main), which already contains it, instead of the possibly-gone head ref.
+            prOpt = gitHubPullRequestService.findMergedPullRequestBySession(
+                    compilerTask.getProject(), session.getExternalSessionId());
+            if (prOpt.isEmpty() && isSovereignWorkerEngine(session) && compilerTask.getId() != null) {
+                prOpt = gitHubPullRequestService.findMergedPullRequestBySession(
+                        compilerTask.getProject(), "worker/" + compilerTask.getId());
+            }
+        }
+        return prOpt;
     }
 
     private void recordFinalizingDuration(UUID projectId, long durationMillis) {
