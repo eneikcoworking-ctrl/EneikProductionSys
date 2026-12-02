@@ -1,9 +1,9 @@
-# Эстетический аудит (2026-12-02 23:39 UTC) — `AESTHETIC_PASS`
+# AESTHETIC_STATE (2026-12-02 23:50 UTC)
 
-- **Объект:** коммит `c0b19fe5` (`P0 WO #54-A`, `scripts/autonomous_factory_relay.py`, `scripts/eneik_model_escalation.py`, `scripts/test_model_policy_and_budget.py`) + `docs/reports/PROGRAMMER_STATE.md` (13 строк).
-- **Чистота формы и subtraction-first:**
-  - `autonomous_factory_relay.py`: хардкод `dmitryefremov-site` удалён; `get_flow_core_state`/`get_task_status_counts` аккуратно параметризованы через `project_id=None`; `should_mark_audit_ready` использует плоские ранние возвраты без вложенности; `has_active_backend_error_loops` ограничен `--tail 200` и `timeout=5`.
-  - `eneik_model_escalation.py`: ветка `code_progressed` вычтена, логика `evaluate_escalation` стала короче и прозрачнее.
-  - `PROGRAMMER_STATE.md`: 13 строк, только проверяемые факты, нулевой нейрослоп.
-- **Замечания для Философа L1 и воркеров (неблокирующие):**
-  - Замечаний нет; на следующем такте (`P0 WO #54-B`) сохранить такой же уровень компактности при добавлении `GROUP BY` агрегации.
+- **Статус:** `AESTHETIC_PASS`
+- **Объект аудита:** коммит `bec0946b` (`perf(d013): aggregate /internal/tasks/status-counts in single GROUP BY query`, `P0 WO #54-B`).
+- **Оценка формы:**
+  - `TaskRepository` + `InternalTaskController`: 9 последовательных `COUNT` заменены на один `GROUP BY` под `@Transactional(readOnly = true)`. Нет лишних DTO/обёрток, сохранена компактность.
+  - `InternalTaskControllerTest`: точечный тест на единичный вызов `countGroupedByStatusForProject` и запрет `countByProjectIdAndStatus`.
+  - `PROGRAMMER_STATE.md`: 14 строк, без воды, с замером времени (`0.194s`) и статусом тестов (`17/17 GREEN`).
+- **Замечания для L1/L2:** замечаний нет, форма чистая.
