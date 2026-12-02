@@ -1513,4 +1513,269 @@ class AutoMergeServiceTest {
                 eq("epistemic_layer_invariant"), eq("AutoMergeService"), eq("core_violation"), any(), any());
     }
 
+    @Test
+    void brokenMainRefusesRegularPrMergeButAllowsMainCiRecoveryPrMerge() throws Exception {
+        var prReviews = mock(com.eneik.production.repositories.PrReviewRepository.class);
+        var sessions = mock(com.eneik.production.repositories.JulesSessionRepository.class);
+        var tasks = mock(com.eneik.production.repositories.TaskRepository.class);
+        var settings = mock(com.eneik.production.services.settings.SystemSettingsService.class);
+        var wishlists = mock(com.eneik.production.repositories.WishlistRepository.class);
+        var gitHubPullRequestService = mock(GitHubPullRequestService.class);
+        var breaker = mock(com.eneik.production.services.quality.MainHealthCircuitBreaker.class);
+
+        when(settings.effectiveBoolean("github_enabled")).thenReturn(true);
+        when(settings.effectiveValue("github_token")).thenReturn("ghp_test_token");
+
+        AutoMergeService service = new AutoMergeService(
+                prReviews, sessions, tasks, settings,
+                new com.fasterxml.jackson.databind.ObjectMapper(),
+                mock(com.eneik.production.services.advice.RoleAdviceLoopService.class),
+                mock(com.eneik.production.repositories.TaskConflictRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                mock(RoleCapabilityLoader.class),
+                wishlists,
+                mock(MLPredictionServiceClient.class),
+                gitHubPullRequestService,
+                new com.eneik.production.services.github.GitHubApiBudgetService(),
+                mock(com.eneik.production.services.video.VideoAssetService.class),
+                mock(com.eneik.production.services.dashboard.ProjectOperationalContextService.class),
+                mock(com.eneik.production.services.monitor.SystemProgressTracker.class),
+                new CodeChangeClassifier(),
+                mock(com.eneik.production.repositories.FeatureThreadRepository.class),
+                mock(ClaimService.class),
+                mock(com.eneik.production.repositories.ProjectRepository.class),
+                mock(ClientDeliverableReadinessService.class),
+                mock(com.eneik.production.services.GeminiContextService.class),
+                mock(com.eneik.production.services.ProjectFlowService.class),
+                mock(com.eneik.production.repositories.EvidenceNodeRepository.class),
+                mock(com.eneik.production.repositories.OperationalRealityFindingRepository.class));
+        service.setMainHealthCircuitBreaker(breaker);
+
+        AutoMergeService spyService = spy(service);
+        doReturn(List.of("src/main/java/App.java")).when(spyService).fetchPrFiles(any(), any(), any(), any());
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<String> okMergeResponse = mock(java.net.http.HttpResponse.class);
+        when(okMergeResponse.statusCode()).thenReturn(200);
+        when(okMergeResponse.body()).thenReturn("{\"merged\":true}");
+        doReturn(okMergeResponse).when(spyService).sendGitHub(any(), any());
+
+        var project = new com.eneik.production.models.persistence.ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("eneik-factory-v2");
+        when(breaker.isMainBroken(project)).thenReturn(true);
+
+        // (1) Regular PR must be refused when main is broken
+        UUID regularTaskId = UUID.randomUUID();
+        UUID regularSessionId = UUID.randomUUID();
+        var regularTask = new TaskEntity();
+        regularTask.setId(regularTaskId);
+        regularTask.setProject(project);
+        regularTask.setTitle("feat: regular feature");
+        regularTask.setStatus(TaskStatus.review);
+        var regularSession = new JulesSessionEntity();
+        regularSession.setId(regularSessionId);
+        regularSession.setTaskId(regularTaskId);
+        regularSession.setExternalSessionId("local-agy-1");
+        var regularReview = new PrReviewEntity();
+        regularReview.setId(UUID.randomUUID());
+        regularReview.setJulesSessionId(regularSessionId);
+        regularReview.setPrUrl("https://github.com/org/repo/pull/10");
+        regularReview.setMerged(false);
+        regularReview.setCiStatus("success");
+
+        when(sessions.findById(regularSessionId)).thenReturn(Optional.of(regularSession));
+        when(tasks.findById(regularTaskId)).thenReturn(Optional.of(regularTask));
+        when(gitHubPullRequestService.fetchPullRequestByNumber("org", "repo", 10)).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/org/repo/pull/10", 10, "feat: regular feature",
+                        "worker/" + regularTaskId, "agent", false, "main", false, java.time.Instant.now())));
+
+        spyService.executeMerge(regularReview);
+
+        assertFalse(Boolean.TRUE.equals(regularReview.getMerged()),
+                "Regular PR must NOT merge while main CI is broken");
+        assertEquals("policy_denied", regularReview.getCiStatus());
+        verify(spyService, never()).sendGitHub(any(), any());
+
+        // (2) MAIN_CI_RECOVERY PR must be allowed to merge even when main is broken
+        UUID recoveryWishlistId = UUID.randomUUID();
+        var recoveryWishlist = new com.eneik.production.models.persistence.WishlistEntity();
+        recoveryWishlist.setId(recoveryWishlistId);
+        recoveryWishlist.setTocConstraintRef("MAIN_CI_RECOVERY");
+        when(wishlists.findById(recoveryWishlistId)).thenReturn(Optional.of(recoveryWishlist));
+
+        UUID recoveryTaskId = UUID.randomUUID();
+        UUID recoverySessionId = UUID.randomUUID();
+        var recoveryTask = new TaskEntity();
+        recoveryTask.setId(recoveryTaskId);
+        recoveryTask.setProject(project);
+        recoveryTask.setSourceWishlistId(recoveryWishlistId);
+        recoveryTask.setTitle("Consolidate Flyway migration collision");
+        recoveryTask.setStatus(TaskStatus.review);
+        var recoverySession = new JulesSessionEntity();
+        recoverySession.setId(recoverySessionId);
+        recoverySession.setTaskId(recoveryTaskId);
+        recoverySession.setExternalSessionId("local-agy-2");
+        var recoveryReview = new PrReviewEntity();
+        recoveryReview.setId(UUID.randomUUID());
+        recoveryReview.setJulesSessionId(recoverySessionId);
+        recoveryReview.setPrUrl("https://github.com/org/repo/pull/11");
+        recoveryReview.setMerged(false);
+        recoveryReview.setCiStatus("failure");
+
+        when(sessions.findById(recoverySessionId)).thenReturn(Optional.of(recoverySession));
+        when(tasks.findById(recoveryTaskId)).thenReturn(Optional.of(recoveryTask));
+        when(gitHubPullRequestService.fetchPullRequestByNumber("org", "repo", 11)).thenReturn(Optional.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/org/repo/pull/11", 11, "Consolidate Flyway migration collision",
+                        "worker/" + recoveryTaskId, "agent", false, "main", false, java.time.Instant.now())));
+        when(gitHubPullRequestService.mergeableState(project, 11)).thenReturn(Optional.of(
+                new GitHubPullRequestService.MergeableState(true, "clean")));
+        var inheritedFailure = new GitHubPullRequestService.PullRequestChecks(
+                true, false, "failure", "Backend Verification (failure)");
+        when(gitHubPullRequestService.pullRequestChecks(project, 11)).thenReturn(inheritedFailure);
+        when(breaker.isInheritedFailure(project, inheritedFailure)).thenReturn(true);
+
+        spyService.executeMerge(recoveryReview);
+
+        assertTrue(Boolean.TRUE.equals(recoveryReview.getMerged()),
+                "MAIN_CI_RECOVERY PR must be allowed to merge while main CI is broken");
+        verify(spyService, times(1)).sendGitHub(any(), any());
+        verify(breaker).invalidate(project);
+    }
+
+    @Test
+    void flywayVersionOrTableCollisionAgainstMainRefusesMergeAndRoutesToRebase() throws Exception {
+        var prReviews = mock(com.eneik.production.repositories.PrReviewRepository.class);
+        var sessions = mock(com.eneik.production.repositories.JulesSessionRepository.class);
+        var tasks = mock(com.eneik.production.repositories.TaskRepository.class);
+        var settings = mock(com.eneik.production.services.settings.SystemSettingsService.class);
+        var taskConflicts = mock(com.eneik.production.repositories.TaskConflictRepository.class);
+        var breaker = mock(com.eneik.production.services.quality.MainHealthCircuitBreaker.class);
+
+        when(settings.effectiveBoolean("github_enabled")).thenReturn(true);
+        when(settings.effectiveValue("github_token")).thenReturn("ghp_test_token");
+
+        GitHubPullRequestService realGhService = new GitHubPullRequestService(
+                new com.eneik.production.config.GithubConfig(),
+                settings,
+                new com.fasterxml.jackson.databind.ObjectMapper(),
+                new com.eneik.production.services.github.GitHubApiBudgetService());
+        GitHubPullRequestService spyGhService = spy(realGhService);
+
+        AutoMergeService service = new AutoMergeService(
+                prReviews, sessions, tasks, settings,
+                new com.fasterxml.jackson.databind.ObjectMapper(),
+                mock(com.eneik.production.services.advice.RoleAdviceLoopService.class),
+                taskConflicts,
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                mock(RoleCapabilityLoader.class),
+                mock(com.eneik.production.repositories.WishlistRepository.class),
+                mock(MLPredictionServiceClient.class),
+                spyGhService,
+                new com.eneik.production.services.github.GitHubApiBudgetService(),
+                mock(com.eneik.production.services.video.VideoAssetService.class),
+                mock(com.eneik.production.services.dashboard.ProjectOperationalContextService.class),
+                mock(com.eneik.production.services.monitor.SystemProgressTracker.class),
+                new CodeChangeClassifier(),
+                mock(com.eneik.production.repositories.FeatureThreadRepository.class),
+                mock(ClaimService.class),
+                mock(com.eneik.production.repositories.ProjectRepository.class),
+                mock(ClientDeliverableReadinessService.class),
+                mock(com.eneik.production.services.GeminiContextService.class),
+                mock(com.eneik.production.services.ProjectFlowService.class),
+                mock(com.eneik.production.repositories.EvidenceNodeRepository.class),
+                mock(com.eneik.production.repositories.OperationalRealityFindingRepository.class));
+        service.setMainHealthCircuitBreaker(breaker);
+
+        AutoMergeService spyService = spy(service);
+        doNothing().when(spyService).handleMergeConflict(any(), any(), any(), any(), any());
+
+        var project = new com.eneik.production.models.persistence.ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("eneik-factory-v2");
+        when(breaker.isMainBroken(project)).thenReturn(false);
+
+        doReturn(Optional.of(java.util.Set.of("V5__init.sql", "V10__existing.sql")))
+                .when(spyGhService).listDirectoryFiles(project, "main", "src/main/resources/db/migration");
+        doReturn(Optional.of("CREATE TABLE users (id UUID PRIMARY KEY);"))
+                .when(spyGhService).fetchFileContent(project, "main", "src/main/resources/db/migration/V5__init.sql");
+        doReturn(Optional.of("CREATE TABLE orders (id UUID PRIMARY KEY);"))
+                .when(spyGhService).fetchFileContent(project, "main", "src/main/resources/db/migration/V10__existing.sql");
+
+        // Case A: Flyway V<N>__ version collision (V10__feature.sql vs V10__existing.sql on main)
+        UUID taskAId = UUID.randomUUID();
+        UUID sessionAId = UUID.randomUUID();
+        var taskA = new TaskEntity();
+        taskA.setId(taskAId);
+        taskA.setProject(project);
+        taskA.setTitle("feat: add feature migration");
+        taskA.setStatus(TaskStatus.review);
+        var sessionA = new JulesSessionEntity();
+        sessionA.setId(sessionAId);
+        sessionA.setTaskId(taskAId);
+        sessionA.setExternalSessionId("local-agy-a");
+        var reviewA = new PrReviewEntity();
+        reviewA.setId(UUID.randomUUID());
+        reviewA.setJulesSessionId(sessionAId);
+        reviewA.setPrUrl("https://github.com/org/repo/pull/20");
+        reviewA.setMerged(false);
+        reviewA.setCiStatus("success");
+
+        when(sessions.findById(sessionAId)).thenReturn(Optional.of(sessionA));
+        when(tasks.findById(taskAId)).thenReturn(Optional.of(taskA));
+        doReturn(Optional.of(new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/org/repo/pull/20", 20, "feat: add feature migration",
+                "worker/" + taskAId, "agent", false, "main", false, java.time.Instant.now())))
+                .when(spyGhService).fetchPullRequestByNumber("org", "repo", 20);
+        doReturn(List.of("src/main/resources/db/migration/V10__feature.sql"))
+                .when(spyService).fetchPrFiles(any(), eq("org"), eq("repo"), eq("20"));
+        doReturn(Optional.of("CREATE TABLE feature_flags (id UUID PRIMARY KEY);"))
+                .when(spyGhService).fetchFileContent(project, "worker/" + taskAId, "src/main/resources/db/migration/V10__feature.sql");
+
+        spyService.executeMerge(reviewA);
+
+        assertFalse(Boolean.TRUE.equals(reviewA.getMerged()));
+        assertEquals("conflict", reviewA.getCiStatus());
+        verify(spyService).handleMergeConflict(reviewA, "org", "repo", "20", "ghp_test_token");
+        verify(spyService, never()).sendGitHub(any(), any());
+
+        // Case B: CREATE TABLE collision (V11__dup_users.sql redeclares table "users" from V5__init.sql on main)
+        UUID taskBId = UUID.randomUUID();
+        UUID sessionBId = UUID.randomUUID();
+        var taskB = new TaskEntity();
+        taskB.setId(taskBId);
+        taskB.setProject(project);
+        taskB.setTitle("feat: duplicate users table");
+        taskB.setStatus(TaskStatus.review);
+        var sessionB = new JulesSessionEntity();
+        sessionB.setId(sessionBId);
+        sessionB.setTaskId(taskBId);
+        sessionB.setExternalSessionId("local-agy-b");
+        var reviewB = new PrReviewEntity();
+        reviewB.setId(UUID.randomUUID());
+        reviewB.setJulesSessionId(sessionBId);
+        reviewB.setPrUrl("https://github.com/org/repo/pull/21");
+        reviewB.setMerged(false);
+        reviewB.setCiStatus("success");
+
+        when(sessions.findById(sessionBId)).thenReturn(Optional.of(sessionB));
+        when(tasks.findById(taskBId)).thenReturn(Optional.of(taskB));
+        doReturn(Optional.of(new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/org/repo/pull/21", 21, "feat: duplicate users table",
+                "worker/" + taskBId, "agent", false, "main", false, java.time.Instant.now())))
+                .when(spyGhService).fetchPullRequestByNumber("org", "repo", 21);
+        doReturn(List.of("src/main/resources/db/migration/V11__dup_users.sql"))
+                .when(spyService).fetchPrFiles(any(), eq("org"), eq("repo"), eq("21"));
+        doReturn(Optional.of("CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY);"))
+                .when(spyGhService).fetchFileContent(project, "worker/" + taskBId, "src/main/resources/db/migration/V11__dup_users.sql");
+
+        spyService.executeMerge(reviewB);
+
+        assertFalse(Boolean.TRUE.equals(reviewB.getMerged()));
+        assertEquals("conflict", reviewB.getCiStatus());
+        verify(spyService).handleMergeConflict(reviewB, "org", "repo", "21", "ghp_test_token");
+        verify(spyService, never()).sendGitHub(any(), any());
+    }
+
 }

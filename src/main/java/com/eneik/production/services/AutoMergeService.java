@@ -1,6 +1,7 @@
 package com.eneik.production.services;
 
 import com.eneik.production.models.persistence.PrReviewEntity;
+import com.eneik.production.models.persistence.ProjectEntity;
 import com.eneik.production.models.persistence.FeatureThreadEntity;
 import com.eneik.production.repositories.PrReviewRepository;
 import com.eneik.production.repositories.TaskConflictRepository;
@@ -1217,6 +1218,9 @@ public class AutoMergeService {
                         reviewSession.getExternalSessionId(), owningTaskId);
                 return;
             }
+            if (refuseMergeByMainHealthOrMigrationCollision(review, reviewTask, githubPr, pullRequestTarget)) {
+                return;
+            }
             // A conflicted PR must reach conflict resolution BEFORE the CI gate, because the conflict is
             // exactly what makes the CI gate unsatisfiable (2026-08-15, confirmed live on test-forty-sixth
             // PR#12, and the third recurrence of this deadlock shape after the "conflict" and
@@ -1336,22 +1340,71 @@ public class AutoMergeService {
         }
     }
 
+    private boolean refuseMergeByMainHealthOrMigrationCollision(
+            PrReviewEntity review,
+            TaskEntity reviewTask,
+            GitHubPullRequestService.GitHubPullRequest githubPr,
+            PullRequestTarget pullRequestTarget) {
+        ProjectEntity project = reviewTask.getProject();
+        boolean mainCiRecovery = isMainCiRecoveryPr(githubPr, reviewTask);
+        if (mainHealthCircuitBreaker != null && mainHealthCircuitBreaker.isMainBroken(project) && !mainCiRecovery) {
+            if (!"conflict".equalsIgnoreCase(review.getCiStatus())) {
+                review.setCiStatus("policy_denied");
+                prReviewRepository.save(review);
+            }
+            log.warn("AutoMergeService: Refusing to merge PR {} while main CI is broken (only MAIN_CI_RECOVERY PRs allowed)",
+                    review.getPrUrl());
+            return true;
+        }
+        if (!mainCiRecovery) {
+            String token = settingsService.effectiveValue("github_token");
+            if (token != null && !token.isBlank()) {
+                List<String> changedFiles = fetchPrFiles(token, pullRequestTarget.owner(), pullRequestTarget.repo(),
+                        pullRequestTarget.pullNumber());
+                var collision = gitHubPullRequestService.detectFlywayOrTableCollisionAgainstMain(
+                        project, githubPr, changedFiles);
+                if (collision.isPresent()) {
+                    review.setCiStatus("conflict");
+                    prReviewRepository.save(review);
+                    log.warn("AutoMergeService: Refusing to merge PR {} due to Flyway/table collision against main ({}); routing to rebase",
+                            review.getPrUrl(), collision.get());
+                    handleMergeConflict(review, pullRequestTarget.owner(), pullRequestTarget.repo(),
+                            pullRequestTarget.pullNumber(), token);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private boolean canMergeMainRepairPr(TaskEntity reviewTask,
                                          GitHubPullRequestService.GitHubPullRequest githubPr,
                                          GitHubPullRequestService.PullRequestChecks checks) {
         if (mainHealthCircuitBreaker == null || reviewTask == null || reviewTask.getProject() == null) {
             return false;
         }
-        if (!isMainRepairPr(githubPr, reviewTask)) {
+        if (!isMainCiRecoveryPr(githubPr, reviewTask)) {
             return false;
         }
         return mainHealthCircuitBreaker.isInheritedFailure(reviewTask.getProject(), checks);
     }
 
+    private boolean isMainCiRecoveryPr(GitHubPullRequestService.GitHubPullRequest githubPr, TaskEntity reviewTask) {
+        if (isMainRepairPr(githubPr, reviewTask)) {
+            return true;
+        }
+        if (reviewTask != null && reviewTask.getSourceWishlistId() != null && wishlistRepository != null) {
+            return wishlistRepository.findById(reviewTask.getSourceWishlistId())
+                    .map(w -> "MAIN_CI_RECOVERY".equals(w.getTocConstraintRef()))
+                    .orElse(false);
+        }
+        return false;
+    }
+
     static boolean isMainRepairPr(GitHubPullRequestService.GitHubPullRequest githubPr, TaskEntity reviewTask) {
         if (githubPr != null && githubPr.title() != null) {
             String lower = githubPr.title().trim().toLowerCase(java.util.Locale.ROOT);
-            if (lower.startsWith("fix(main-ci)") || lower.contains("main-repair")) {
+            if (lower.startsWith("fix(main-ci)") || lower.contains("main-repair") || lower.contains("main_ci_recovery")) {
                 return true;
             }
         }

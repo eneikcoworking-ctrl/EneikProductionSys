@@ -807,6 +807,91 @@ public class GitHubPullRequestService {
     }
 
     /**
+     * Checks whether any migration file added or modified by a PR collides with current {@code main}
+     * on either Flyway {@code V<N>__} version prefix or {@code CREATE TABLE} table name.
+     * Returns an {@link Optional} human-readable collision reason, or empty when clean or unreadable.
+     */
+    public Optional<String> detectFlywayOrTableCollisionAgainstMain(
+            ProjectEntity project,
+            GitHubPullRequest githubPr,
+            List<String> prChangedFiles) {
+        if (project == null || githubPr == null || prChangedFiles == null || prChangedFiles.isEmpty()) {
+            return Optional.empty();
+        }
+        String headRef = githubPr.headRef();
+        if (headRef == null || headRef.isBlank()) {
+            return Optional.empty();
+        }
+        String migrationDir = "src/main/resources/db/migration/";
+        List<String> prMigrationPaths = prChangedFiles.stream()
+                .filter(p -> p != null && p.startsWith(migrationDir) && p.endsWith(".sql"))
+                .toList();
+        if (prMigrationPaths.isEmpty()) {
+            return Optional.empty();
+        }
+
+        Optional<Set<String>> mainFilesOpt = listDirectoryFiles(project, "main", "src/main/resources/db/migration");
+        if (mainFilesOpt.isEmpty() || mainFilesOpt.get().isEmpty()) {
+            return Optional.empty();
+        }
+
+        java.util.Map<String, List<String>> mainByVersion = new java.util.HashMap<>();
+        List<String> mainSqlFiles = new java.util.ArrayList<>();
+        for (String mainFile : mainFilesOpt.get()) {
+            if (mainFile == null || !mainFile.endsWith(".sql")) {
+                continue;
+            }
+            mainSqlFiles.add(mainFile);
+            java.util.regex.Matcher m = FLYWAY_VERSION_PREFIX_PATTERN.matcher(mainFile);
+            if (m.find()) {
+                mainByVersion.computeIfAbsent(m.group(1), k -> new java.util.ArrayList<>()).add(mainFile);
+            }
+        }
+
+        java.util.Map<String, java.util.Set<String>> mainTablesCache = new java.util.HashMap<>();
+        for (String prPath : prMigrationPaths) {
+            String prFileName = prPath.substring(migrationDir.length());
+            Optional<String> prSqlOpt = fetchFileContent(project, headRef, prPath);
+            if (prSqlOpt.isEmpty()) {
+                continue;
+            }
+            java.util.regex.Matcher prVerMatcher = FLYWAY_VERSION_PREFIX_PATTERN.matcher(prFileName);
+            if (prVerMatcher.find()) {
+                String prVersion = prVerMatcher.group(1);
+                for (String mainFile : mainByVersion.getOrDefault(prVersion, List.of())) {
+                    if (!mainFile.equals(prFileName)) {
+                        return Optional.of("Flyway version " + prVersion + " in " + prFileName
+                                + " collides with " + mainFile + " on main");
+                    }
+                }
+            }
+            List<String> prTables = extractCreateTableNames(prSqlOpt.get());
+            if (!prTables.isEmpty()) {
+                for (String mainFile : mainSqlFiles) {
+                    if (mainFile.equals(prFileName)) {
+                        continue;
+                    }
+                    java.util.Set<String> mainTables = mainTablesCache.computeIfAbsent(mainFile, f -> {
+                        String sql = fetchFileContent(project, "main", migrationDir + f).orElse("");
+                        java.util.Set<String> lower = new java.util.LinkedHashSet<>();
+                        for (String t : extractCreateTableNames(sql)) {
+                            lower.add(t.toLowerCase(java.util.Locale.ROOT));
+                        }
+                        return lower;
+                    });
+                    for (String prTable : prTables) {
+                        if (mainTables.contains(prTable.toLowerCase(java.util.Locale.ROOT))) {
+                            return Optional.of("CREATE TABLE " + prTable + " in " + prFileName
+                                    + " collides with " + mainFile + " on main");
+                        }
+                    }
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Parses the PR number out of a "https://github.com/{owner}/{repo}/pull/{number}" URL. Returns null
      * for a blank/malformed URL or the placeholder "/mock-..." URLs some callers substitute when no real
      * PR exists yet - never throws.
