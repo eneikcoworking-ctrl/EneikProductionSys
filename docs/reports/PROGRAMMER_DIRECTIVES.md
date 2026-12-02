@@ -1237,6 +1237,31 @@ rounded-2xl, чистая микро-граница, естественная м
      - (c) При `RejectedExecutionException` от `sovereignWorkerExecutor` `preSaved` переходит в `"failed"`, вызывается `releaseClaimToQueue`, а `activeSovereignSessionIds`/`activeSovereignTaskIds` очищаются.
      - (d) `DennettAutonomyFalsificationTest` — `100% green`.
   4. **Фиксация:** семантический коммит `fix(d002,d010): unify sovereign session lifecycle and eliminate preSaved/superseded race in JulesDispatchService` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
-- **Следующий такт (НЕ трогать в WO #41):** **WO #42** — вынос `handlePrOpenedWorkflow` и приёмки суверенных PR из legacy `JulesDispatchService`.
+- **Следующий такт (НЕ трогать в WO #41):** **WO #42** — вынос `handlePrOpenedWorkflow` и приёмки суверенных PR из legacy `JulesDispatchService` (см. §44 ниже).
+
+---
+
+## §44. P0 Work Order #42 (Механизм №44, `D010`/`D003`/`D002`/`D008` — Выделение `SovereignPrAcceptanceService` и ликвидация `/pull/mock-` симулякра при приёмке суверенных PR, 2026-12-02 00:48 UTC)
+
+- **Основание:** Поручение Оператора `2026-12-01` (*«Убери все призраки и баги!! Особенно всякие баги и артефакты, которые мешают приёмке работы воркеров!»*) и аудит L1 `JulesDispatchService.java:2399-2538`.
+- **Эмпирический дефект (аудит L1 `2026-12-02 00:48 UTC`, `main = 0b5aba9a`):**
+  - В `JulesDispatchService.java:2503-2507` при пустом/`null` `session.getPrUrl()` система фабрикует симулякр `https://github.com/<repo>/pull/mock-<taskId>` и проталкивает задачу в `pending_review` / `executeCodeReview` вместо честного отказа.
+  - Координация приёмки суверенных PR (`LOCAL_AGY`, `DEEPSEEK_WORKTREE`, `HYBRID`: атомарный 5-минутный lease `claimPrOpenedWorkflow`/`releasePrOpenedWorkflowClaim`, проверка `isQualityGatePassed()`, перевод в `pending_review` / `chaotic`-ревью) жёстко вшита в 6600-строчный legacy-монолит `JulesDispatchService`, завязанный на `JulesApiClient`.
+  - Замечание Эстетика (`0b5aba9a`): в `JulesDispatchService.dispatchInternal` очистка `activeSovereign*` продублирована в `finally` и `catch (RuntimeException)`.
+- **Философское основание (RAG):** `D010` (`ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK` — категорический запрет на `/pull/mock-` симулякры), `D003` (`RIGID_API_REFERENT` — отвязка приёмки суверенных PR от `JulesApiClient`), `D002` (`INVALID_STATE`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `SovereignPrAcceptanceService` + делегирование из `JulesDispatchService`, БЕЗ снятия `/etc/eneik/FACTORY_FROZEN` и без запуска `backend`/`patrol`/`watchdog`):**
+  1. **Новый сервис `src/main/java/com/eneik/production/services/worker/SovereignPrAcceptanceService.java` (0 зависимостей на `JulesApiClient`):**
+     - Идемпотентный 5-минутный lease (`claimPrOpenedWorkflow` / `releasePrOpenedWorkflowClaim` через `JulesSessionRepository`) с освобождением при `RuntimeException` и при сохранении `task=claimed && session=pr_opened`.
+     - **Ликвидация `/pull/mock-<taskId>` (`D010`):** если `session.getPrUrl()` `null`/blank — категорически запрещено синтезировать `/pull/mock-`; переводить сессию в `"pr_creation_failed"` (`closedAt`/`updatedAt`/`closureReason`), вызывать `claimService.releaseClaimToQueue(task.getId(), reason)` и **не** переводить задачу в `pending_review` / `executeCodeReview`.
+     - При валидном `prUrl` и `task.isQualityGatePassed()`: `systemProgressTracker.recordProgress()`, `claimService.complete(task.getId())` (если claim активен), перевод в `TaskStatus.pending_review` (или немедленный вызов переданного колбэка для `cynefinDomain == "chaotic"`). При `!task.isQualityGatePassed()`: сессия → `"failed"`, вызов `requeueOrBlockUnverifiedTask`.
+  2. **Интеграция в `JulesDispatchService.java` (обратная совместимость для `AutoMergeService` и `JulesDispatchServiceTest`):**
+     - Делегировать lease и implementer-приёмку `handlePrOpenedWorkflow(...)` в `SovereignPrAcceptanceService` (убрав ветку `/pull/mock-` полностью).
+     - Свести дублирующуюся очистку `activeSovereign*` в `dispatchInternal` (`finally` и `catch`) в единый приватный helper `clearActiveSovereignTracking(...)` (замечание Эстетика `0b5aba9a`).
+  3. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `SovereignPrAcceptanceServiceTest`: (a) валидный `prUrl` + `qualityGatePassed=true` переводит задачу в `pending_review` без дублирования; (b) `prUrl == null`/blank **не** генерирует `/pull/mock-`, переводит сессию в `"pr_creation_failed"`, освобождает claim в очередь и не переводит задачу в `pending_review`; (c) конкурентный вызов при `claimPrOpenedWorkflow == 0` является no-op; (d) `RuntimeException` освобождает lease (`releasePrOpenedWorkflowClaim`).
+     - Проверить `SovereignSessionLifecycleFalsificationTest`, затронутые тесты `JulesDispatchServiceTest` и `DennettAutonomyFalsificationTest` (`100% green`).
+  4. **Фиксация:** семантический коммит `feat(d010,d003): extract SovereignPrAcceptanceService and eliminate mock PR URL simulacrum` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **После закрытия WO #42 (в следующем такте L1):** проверить чистоту контура и запланировать вычитание legacy-ветки `superseded` / эвристики `findByTaskId` (замечание Эстетика `0b5aba9a`).
+
 
 
