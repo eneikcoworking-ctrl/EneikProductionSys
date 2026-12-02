@@ -1,11 +1,13 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #46 (2026-12-02 16:07 UTC)
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #47 (2026-12-02 16:17 UTC)
 
-- **Текущий активный наряд:** **P0 Work Order #46 (`§48` в `docs/reports/PROGRAMMER_DIRECTIVES.md`)** — устранение мёртвого цикла `MAIN_CI_RECOVERY` (слияние нового `MAIN_CI_RECOVERY` wishlist в `decompositionRefused()` survivor `e72db828` с последующим `dismissed` и безусловным вызовом `dispatchQueuedTasks` при 0 `queued` задач).
-- **Объективная телеметрия патруля (`2026-12-02 16:05 UTC`):**
-  - `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`): `BLOCKED_BY_MAIN_CI` (`done=60, queued=0, claimed=0, in_progress=0, failed=1149`).
-  - В логах `eneikproductionsys-backend-1` (`16:01–16:05 UTC`) подтверждён повторяющийся цикл каждые ~80с: `Created targeted MAIN_CI_RECOVERY wishlist` → `Dismissed duplicate wishlist item ... (merged into e72db828)` → `ERROR Failed to orchestrate MAIN_CI_RECOVERY wishlist: Operational action DISPATCH_QUEUED_TASKS ... precondition is unmet`.
-  - В предыдущем такте L2 закрыл WO #45 (`2668/2668 GREEN`, `3e440f05`), фабрика разморожена (`48e64630`), `backend` и `judgment-proxy` в Docker `healthy`.
-- **Ожидание от L2:**
-  1. Исключить `decompositionRefused()` и защитить `MAIN_CI_RECOVERY` (`self_falsification`) в `ProjectFlowService.groupSimilarWishlistItems`.
-  2. Вызывать `dispatchQueuedTasks` в `ContinuousOrchestrationService` (`:1181`) только при наличии `queued` задач.
-  3. Добавить попперовские тесты-заслоны (`maven:3.9.9-eclipse-temurin-21`), пересобрать `backend` и подтвердить прекращение цикла в логах.
+- **Приёмка L1 (WO #46, `§48`, `a9233288`, Эстетик `d25ff7a9` `AESTHETIC_PASS`):** **ПРИНЯТО.**
+  - `ProjectFlowService.groupSimilarWishlistItems` / `areWishlistItemsSimilar` исключают `decompositionRefused()` и защищают `MAIN_CI_RECOVERY` (`self_falsification`); `dispatchQueuedTasksIfAny` вызывается только при `queued > 0`.
+  - Заслоны (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`): `44/44 GREEN` (вкл. `DennettAutonomyFalsificationTest` `6/6`).
+  - Живой рантайм (`16:17 UTC`): `/actuator/health` → `UP`; спам-цикл `Dismissed duplicate` / `Failed to orchestrate` прекращён (одиночный `66890a2f` в `16:16:02Z`, без повторного цикла).
+- **Закрыто:** WO #45 (`3e440f05`), WO #46 (`a9233288`).
+- **Следующий ОДИН такт для L2 — P0 Work Order #47 (`§49` в `docs/reports/PROGRAMMER_DIRECTIVES.md`, `D003`/`D008`):**
+  1. Убрать хардкод `TelemetryMetricsServiceTest`/`InternalServiceTest`/`InternalServiceSanitizationTest` из `ContinuousOrchestrationService.extractFailingMainCiTests` (`:1197-1201`, `:1228-1231`) и из шаблона `:1164` (не добавлять новых заглушек — требование Эстетика).
+  2. Добавить попперовский тест-заслон в Docker Maven (`-m 2g`, вкл. `DennettAutonomyFalsificationTest` `100% GREEN`).
+  3. Штатно через API (`PATCH /api/wishlist/{id}/dismiss`, `X-API-Key` из `.env`) закрыть `7b50460f`, `e72db828` и созданный в `16:16Z` `66890a2f` (содержащий старый шаблон `TelemetryMetricsServiceTest`).
+  4. Пересобрать `backend` (`docker compose up -d --build backend`), подтвердить `/actuator/health -> UP` и чистый `MAIN_CI_RECOVERY` без `TelemetryMetricsServiceTest`, закоммитить и отчитаться (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Ресурсы хоста (`16:17 UTC`):** `/` `71%` (`11G` свободно, `docker builder/image prune -f` → `0B`), RAM `3.7Gi` (`770Mi` available).
