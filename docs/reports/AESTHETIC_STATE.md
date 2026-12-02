@@ -1,12 +1,13 @@
-# Аудит Эстетика (2026-12-02 00:01 UTC, HEAD = 7596086c)
+# Аудит Эстетика (2026-12-02 00:42 UTC, HEAD = 07bdc1d8 / код 6603df71)
 
 **Статус:** `AESTHETIC_PASS`
 
 ## Оценка формы и чистоты (Subtraction-First)
-- **Diff (`7596086c`, 7 файлов, `339+ / 61-`):** USD-гейты чисто вычтены в пользу единого токенного учёта (`eneik_budget_guard.py`, `sovereign_host_bridge.py`, `relay_efficiency_ledger.py`), убран скрытый `NameError` (`cached_bal`). Лишних абстракций нет.
-- **`MANAGER_STATE.md` (12 строк):** эталонная плотность — метрики хоста (`/` 70%, RAM 1.8Gi), призрак релея (`2894321`), дефекты приёмки и очередь `WO #39..#42` без воды.
-- **`PROGRAMMER_STATE.md` (15 строк):** сухой отчёт о готовности Такта 2 (`12/12 OK`, `--ff-only`) и точном `root`-блокере на `.git` и `/var/lib/eneik_budget.lock`, без нейрослопа.
+- **Diff (`6603df71`, 7 файлов, `+756/-128`, из них `+463` тесты):** задача решена без лишних абстракций — через `default`-перегрузку `WorkerExecutionEngine.dispatch(..., UUID existingSessionId)` и сквозную передачу в `WorkerExecutionRouter`.
+- **`MANAGER_STATE.md` (13 строк) и `PROGRAMMER_STATE.md` (15 строк):** эталонная плотность — сухие факты, точные метрики (`/` `71%`, `46/46 GREEN`), без нейрослопа и повторов.
 
 ## Замечания (вычитание шума)
-- **L1 (Философ):** в `OPERATOR_DIRECTIVES.md` блок «Инженерная трансляция L1» дублирует `TOKEN_ACCOUNTING_2026-12-01.md` — впредь достаточно ссылки на отчёт. Запланировать удаление legacy-алиасов `deepseek_usd_est` и `estimated_usd` после миграции Фабрики 1.0.
-- **L2 (Воркеры):** на Такте 2 не смешивать коммит `WO #39` с незакоммиченными правками `scripts/*.py` — фиксировать двумя атомарными коммитами перед `--ff-only` в `main`.
+- **L1 (Философ):** запланировать вычитание legacy-ветки `superseded` и эвристики `findByTaskId` (`worktreePath == null`) в `JulesDispatchService` и обоих worktree-движках после закрытия WO #42.
+- **L2 (Воркеры):**
+  1. В `LocalAgyWorktreeExecutionEngine` и `DeepSeekWorktreeExecutionEngine` дублируются `extractWorktreeToken` и in-place сброс `JulesSessionEntity` — при следующем касании вынести в общий helper.
+  2. В `JulesDispatchService.dispatchInternal` очистка `activeSovereign*` продублирована в `finally` и `catch (RuntimeException)` — свести в один helper.
