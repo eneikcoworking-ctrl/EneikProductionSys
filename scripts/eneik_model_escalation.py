@@ -165,27 +165,24 @@ def evaluate_escalation(
             "updated_at": now_ts,
         }
 
-    prev_commit = str(st.get("last_code_commit") or "")
     prev_prod_count = int(st.get("last_product_progress_count") or 0)
     cur_prod_count = int(product_progress_count) if product_progress_count is not None else prev_prod_count
 
     product_progressed = product_progress_count is not None and cur_prod_count > prev_prod_count
-    code_progressed = bool(code_commit) and bool(prev_commit) and code_commit != prev_commit
 
-    if product_progressed or code_progressed:
+    # Информационное обновление последнего коммита без сброса таймера застоя и без понижения high -> medium.
+    if code_commit:
+        st["last_code_commit"] = code_commit
+
+    if product_progressed:
         st["last_progress_ts"] = now_ts
-        st["last_progress_kind"] = "product_tasks" if product_progressed else "factory_code_commit"
-        if code_commit:
-            st["last_code_commit"] = code_commit
-        if product_progress_count is not None:
-            st["last_product_progress_count"] = cur_prod_count
+        st["last_progress_kind"] = "product_tasks"
+        st["last_product_progress_count"] = cur_prod_count
         st["tier"] = "medium"
-        st["reason"] = f"progress_detected({st['last_progress_kind']})"
+        st["reason"] = "progress_detected(product_tasks)"
         st["escalated_at"] = 0.0
         st["consecutive_wo_failures"] = 0
     else:
-        if code_commit and not prev_commit:
-            st["last_code_commit"] = code_commit
         if product_progress_count is not None and cur_prod_count != prev_prod_count:
             st["last_product_progress_count"] = max(prev_prod_count, cur_prod_count)
 

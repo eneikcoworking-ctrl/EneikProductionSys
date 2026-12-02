@@ -328,17 +328,126 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         self.assertEqual(st3["tier"], "high")
         self.assertIn("consecutive_failures", st3["reason"])
 
-        # 5. New factory code commit -> recovery to Medium
+        # 5. Factory code commit WITHOUT product progress MUST NOT reset stall timer or downgrade high -> medium
         st4 = esc.evaluate_escalation(
-            now=t0 + 7500,
+            now=t0 + 7300 + 3600,
             code_commit="bbb222",
-            code_commit_ts=t0 + 7500,
+            code_commit_ts=t0 + 7300 + 3600,
             product_progress_count=1,
             consecutive_failures=0,
             stall_threshold_sec=7200,
         )
-        self.assertEqual(st4["tier"], "medium")
         self.assertEqual(st4["last_code_commit"], "bbb222")
+        self.assertEqual(st4["last_progress_ts"], t0 + 7300, "code commit alone must not reset stall timer")
+        self.assertEqual(st4["tier"], "medium")
+
+        # 6. Reaching 2h since last product progress escalates to High despite recent code commit bbb222
+        st5 = esc.evaluate_escalation(
+            now=t0 + 7300 + 7200,
+            code_commit="bbb222",
+            code_commit_ts=t0 + 7300 + 3600,
+            product_progress_count=1,
+            consecutive_failures=0,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st5["tier"], "high")
+        self.assertIn("no_progress_for_", st5["reason"])
+
+        # 7. Another factory code commit while in High without product progress MUST NOT downgrade high -> medium
+        st6 = esc.evaluate_escalation(
+            now=t0 + 7300 + 7300,
+            code_commit="ccc333",
+            code_commit_ts=t0 + 7300 + 7300,
+            product_progress_count=1,
+            consecutive_failures=0,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st6["last_code_commit"], "ccc333")
+        self.assertEqual(st6["tier"], "high")
+
+        # 8. Only actual product progress resets timer and recovers High -> Medium
+        st7 = esc.evaluate_escalation(
+            now=t0 + 7300 + 7400,
+            code_commit="ccc333",
+            code_commit_ts=t0 + 7300 + 7300,
+            product_progress_count=2,
+            consecutive_failures=0,
+            stall_threshold_sec=7200,
+        )
+        self.assertEqual(st7["tier"], "medium")
+        self.assertEqual(st7["last_progress_ts"], t0 + 7300 + 7400)
+
+    def test_audit_ready_requires_active_product_progress_and_clean_backend(self):
+        relay = load_module("autonomous_factory_relay_audit_test", SCRIPTS_DIR / "autonomous_factory_relay.py")
+
+        # Hardcoded old product name must be gone from relay script
+        relay_src = (SCRIPTS_DIR / "autonomous_factory_relay.py").read_text(encoding="utf-8")
+        self.assertNotIn("dmitryefremov-site", relay_src)
+
+        # 1. Blocks AUDIT_READY when active product has no done/pending_review progress
+        self.assertFalse(relay.should_mark_audit_ready("", product_counts={"done": 0, "pending_review": 0}, backend_error_loop=False))
+        self.assertFalse(relay.should_mark_audit_ready("some text", product_counts={}, backend_error_loop=False))
+
+        # 2. Blocks AUDIT_READY when backend logs show error loops
+        self.assertFalse(relay.should_mark_audit_ready("some text", product_counts={"done": 3, "pending_review": 1}, backend_error_loop=True))
+        with mock.patch.object(
+            relay.subprocess,
+            "run",
+            return_value=mock.Mock(stdout="task did not pass the quality gate", stderr=""),
+        ):
+            self.assertTrue(relay.has_active_backend_error_loops())
+        with mock.patch.object(
+            relay.subprocess,
+            "run",
+            return_value=mock.Mock(stdout="MAIN_CI_RECOVERY\nMAIN_CI_RECOVERY", stderr=""),
+        ):
+            self.assertTrue(relay.has_active_backend_error_loops())
+
+        # 3. Blocks AUDIT_READY when ACTIVE_AUTONOMOUS_WORK_ORDER or AUDIT_READY is already set
+        self.assertFalse(
+            relay.should_mark_audit_ready(
+                "# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER",
+                product_counts={"done": 5, "pending_review": 2},
+                backend_error_loop=False,
+            )
+        )
+        self.assertFalse(
+            relay.should_mark_audit_ready(
+                "# STATUS: AUDIT_READY",
+                product_counts={"done": 5, "pending_review": 2},
+                backend_error_loop=False,
+            )
+        )
+
+        # 4. Allows AUDIT_READY only when active product has progress and backend has no error loops
+        self.assertTrue(
+            relay.should_mark_audit_ready(
+                "# STATUS: IDLE",
+                product_counts={"done": 1, "pending_review": 0},
+                backend_error_loop=False,
+            )
+        )
+
+        # 5. mark_audit_ready_if_needed writes eneik-factory-v2 banner when allowed, and skips when blocked
+        mgr_file = Path(self.tmpdir.name) / "MANAGER_STATE.md"
+        mgr_file.write_text("# STATUS: IDLE\n", encoding="utf-8")
+        with mock.patch.object(relay, "MANAGER_STATE_FILE", str(mgr_file)), \
+             mock.patch.object(relay, "get_active_product_task_counts", return_value={"done": 0, "pending_review": 0}), \
+             mock.patch.object(relay.subprocess, "run") as m_run:
+            relay.mark_audit_ready_if_needed()
+            self.assertEqual(mgr_file.read_text(encoding="utf-8"), "# STATUS: IDLE\n")
+            m_run.assert_not_called()
+
+        with mock.patch.object(relay, "MANAGER_STATE_FILE", str(mgr_file)), \
+             mock.patch.object(relay, "get_active_product_task_counts", return_value={"done": 2, "pending_review": 1, "claimed": 0, "queued": 0}), \
+             mock.patch.object(relay, "has_active_backend_error_loops", return_value=False), \
+             mock.patch.object(relay, "get_flow_core_state", return_value=("ACTIVE", "ok", None, {})), \
+             mock.patch.object(relay.subprocess, "run"):
+            relay.mark_audit_ready_if_needed()
+            written = mgr_file.read_text(encoding="utf-8")
+            self.assertIn("STATUS: AUDIT_READY", written)
+            self.assertIn("eneik-factory-v2", written)
+            self.assertNotIn("dmitryefremov-site", written)
 
     def test_agy_gate_block_does_not_burn_work_order_attempts(self):
         """Falsification of the 2026-12-01 death-spiral: a budget gate block (0 LLM cost)

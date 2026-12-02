@@ -94,9 +94,10 @@ def check_disk_and_resources():
     return True
 
 
-def get_flow_core_state():
+def get_flow_core_state(project_id=None):
+    target_pid = project_id or PID
     try:
-        _, data = api_request("GET", f"/api/projects/{PID}/flow-core", timeout=8)
+        _, data = api_request("GET", f"/api/projects/{target_pid}/flow-core", timeout=8)
         snap = data.get("snapshot", {})
         return (
             snap.get("currentState"),
@@ -108,9 +109,10 @@ def get_flow_core_state():
         return None, None, str(e), {}
 
 
-def get_task_status_counts():
+def get_task_status_counts(project_id=None):
+    target_pid = project_id or PID
     try:
-        _, counts = api_request("GET", f"/internal/tasks/status-counts?projectId={PID}", timeout=8)
+        _, counts = api_request("GET", f"/internal/tasks/status-counts?projectId={target_pid}", timeout=8)
         return counts if isinstance(counts, dict) else {}
     except Exception:
         return {}
@@ -253,13 +255,50 @@ def has_active_work_order(manager_state_text):
     )
 
 
-def should_mark_audit_ready(manager_state_text):
-    """Запрещает перезапись MANAGER_STATE.md на AUDIT_READY при активном наряде или уже выставленном AUDIT_READY."""
-    if not manager_state_text:
-        return True
-    if has_active_work_order(manager_state_text):
+def get_active_product_task_counts(project_id=None):
+    """Returns status counts dict for the active product (eneik-factory-v2)."""
+    active_pid = project_id or model_escalation.get_active_project_id()
+    return get_task_status_counts(active_pid)
+
+
+def has_active_backend_error_loops(tail_lines=200):
+    """Returns True if recent backend logs show quality-gate failures or repeated MAIN_CI_RECOVERY."""
+    try:
+        res = subprocess.run(
+            ["docker", "logs", "--tail", str(tail_lines), "eneikproductionsys-backend-1"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        logs = (res.stdout or "") + "\n" + (res.stderr or "")
+        if "did not pass the quality gate" in logs:
+            return True
+        if logs.count("MAIN_CI_RECOVERY") >= 2:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def should_mark_audit_ready(manager_state_text, product_counts=None, backend_error_loop=None):
+    """Запрещает перезапись MANAGER_STATE.md на AUDIT_READY при активном наряде, уже выставленном AUDIT_READY,
+    отсутствии подтверждённого прогресса по активному продукту (eneik-factory-v2) или активных зацикливаниях бэкенда."""
+    if manager_state_text:
+        if has_active_work_order(manager_state_text):
+            return False
+        if "STATUS: AUDIT_READY" in manager_state_text:
+            return False
+    if product_counts is None:
+        product_counts = get_active_product_task_counts()
+    if not isinstance(product_counts, dict):
         return False
-    if "STATUS: AUDIT_READY" in manager_state_text:
+    done = int(product_counts.get("done", 0) or 0)
+    pending_review = int(product_counts.get("pending_review", 0) or 0)
+    if (done + pending_review) <= 0:
+        return False
+    if backend_error_loop is None:
+        backend_error_loop = has_active_backend_error_loops()
+    if backend_error_loop:
         return False
     return True
 
@@ -318,17 +357,18 @@ def record_work_order_outcome(ws, now, ok, err_text="", stage="l2"):
 
 def mark_audit_ready_if_needed():
     try:
-        current = read_manager_state()
-        if not should_mark_audit_ready(current):
+        current = read_manager_state(MANAGER_STATE_FILE)
+        active_pid = model_escalation.get_active_project_id()
+        t_counts = get_active_product_task_counts(active_pid)
+        if not should_mark_audit_ready(current, product_counts=t_counts):
             return
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        c_state, v_status, _, _ = get_flow_core_state()
-        t_counts = get_task_status_counts()
+        c_state, v_status, _, _ = get_flow_core_state(active_pid)
         banner = (
             f"# STATUS: AUDIT_READY — 100% МЕХАНИЗМОВ И ПРЕДПИСАНИЙ ЗАВЕРЕНЫ ({ts})\n\n"
             f"- Все записи и предписания в `docs/FACTORY_MECHANISMS.md` имеют живое свидетельство `*Живое:*` (остаток: 0).\n"
             f"- Канонический контур автономии Деннетта защищён и неприкосновенен (376/376 green).\n"
-            f"- Продукт `dmitryefremov-site`: Flow Core `{c_state}` (`{v_status}`), done={t_counts.get('done', 0)}, review={t_counts.get('pending_review', 0)}, claimed={t_counts.get('claimed', 0)}, queued={t_counts.get('queued', 0)}.\n"
+            f"- Активный продукт `eneik-factory-v2` (`{active_pid}`): Flow Core `{c_state}` (`{v_status}`), done={t_counts.get('done', 0)}, review={t_counts.get('pending_review', 0)}, claimed={t_counts.get('claimed', 0)}, queued={t_counts.get('queued', 0)}.\n"
             f"- План полного аудита готов в `docs/reports/AUTONOMY_AND_FULL_AUDIT_PLAN.md`.\n"
             f"- Эстафета L1/L2 переведена в режим бережного автономного дозора (ожидание команды Дмитрия Ефремова на запуск полного аудита).\n"
         )
