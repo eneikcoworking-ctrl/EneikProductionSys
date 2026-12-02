@@ -1133,11 +1133,11 @@ public class ContinuousOrchestrationService {
             }
         }
 
-        boolean hasActiveWishlist = wishlistRepository.findByProjectIdAndSourceAndStatusIn(
+        boolean hasActiveWishlist = hasActiveSelfFalsificationWishlist(
                 project.getId(),
-                WishlistSource.self_falsification,
-                List.of(WishlistStatus.pending, WishlistStatus.compiling, WishlistStatus.converted_to_task)
-        ).stream().anyMatch(w -> "MAIN_CI_RECOVERY".equals(w.getTocConstraintRef()));
+                "MAIN_CI_RECOVERY",
+                recentTasks
+        );
 
         if (hasActiveWishlist) {
             log.info("Continuous Orchestration: MAIN_CI_RECOVERY wishlist already pending/compiling for project {}", project.getName());
@@ -1188,6 +1188,65 @@ public class ContinuousOrchestrationService {
         }
 
         return MainCiRecoveryResult.triggered(wishlist.getId(), failingTests, "Created MAIN_CI_RECOVERY wishlist: " + wishlist.getId());
+    }
+
+    private boolean hasActiveSelfFalsificationWishlist(
+            UUID projectId,
+            String tocConstraintRef,
+            List<TaskEntity> recentTasks
+    ) {
+        return wishlistRepository.findByProjectIdAndSourceAndStatusIn(
+                projectId,
+                WishlistSource.self_falsification,
+                List.of(WishlistStatus.pending, WishlistStatus.compiling, WishlistStatus.converted_to_task)
+        ).stream().anyMatch(w -> isActiveRecoveryWishlist(w, tocConstraintRef, recentTasks));
+    }
+
+    private static boolean isActiveRecoveryWishlist(
+            WishlistEntity wishlist,
+            String tocConstraintRef,
+            List<TaskEntity> recentTasks
+    ) {
+        if (wishlist == null || !tocConstraintRef.equals(wishlist.getTocConstraintRef())) {
+            return false;
+        }
+        if (wishlist.decompositionRefused()) {
+            return false;
+        }
+        if (wishlist.movable()) {
+            return true;
+        }
+        if (wishlist.getStatus() == WishlistStatus.converted_to_task) {
+            return hasLiveTaskForWishlist(wishlist, recentTasks);
+        }
+        return false;
+    }
+
+    private static boolean hasLiveTaskForWishlist(WishlistEntity wishlist, List<TaskEntity> recentTasks) {
+        if (recentTasks == null || recentTasks.isEmpty()) {
+            return false;
+        }
+        UUID wishlistId = wishlist.getId();
+        for (TaskEntity task : recentTasks) {
+            if (!isLiveNonTerminalTask(task)) {
+                continue;
+            }
+            if (wishlistId == null || task.getSourceWishlistId() == null || wishlistId.equals(task.getSourceWishlistId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isLiveNonTerminalTask(TaskEntity task) {
+        if (task == null || task.getStatus() == null) {
+            return false;
+        }
+        return task.getStatus() == TaskStatus.queued
+                || task.getStatus() == TaskStatus.claimed
+                || task.getStatus() == TaskStatus.in_progress
+                || task.getStatus() == TaskStatus.review
+                || task.getStatus() == TaskStatus.pending_review;
     }
 
     private void dispatchQueuedTasksIfAny(UUID projectId) {
@@ -1313,19 +1372,20 @@ public class ContinuousOrchestrationService {
             return AutopoiesisEvolutionResult.notNeeded("No active project");
         }
 
+        List<TaskEntity> recentTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
+
         // 1. Guard against duplicate evolution items in flight
-        boolean hasActiveAutopoiesis = wishlistRepository.findByProjectIdAndSourceAndStatusIn(
+        boolean hasActiveAutopoiesis = hasActiveSelfFalsificationWishlist(
                 project.getId(),
-                WishlistSource.self_falsification,
-                List.of(WishlistStatus.pending, WishlistStatus.compiling, WishlistStatus.converted_to_task)
-        ).stream().anyMatch(w -> "PERPETUAL_AUTOPOIESIS".equals(w.getTocConstraintRef()));
+                "PERPETUAL_AUTOPOIESIS",
+                recentTasks
+        );
 
         if (hasActiveAutopoiesis) {
             return AutopoiesisEvolutionResult.inProgress(null, "Autopoiesis evolution already in flight");
         }
 
         // Check recent tasks for active in-flight task with this constraint
-        List<TaskEntity> recentTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
         for (TaskEntity task : recentTasks) {
             if (task.getStatus() == TaskStatus.queued || task.getStatus() == TaskStatus.in_progress || task.getStatus() == TaskStatus.review) {
                 if (task.getTitle() != null && task.getTitle().contains("PERPETUAL_AUTOPOIESIS")) {

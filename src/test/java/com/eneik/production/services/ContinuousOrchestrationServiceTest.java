@@ -1225,6 +1225,153 @@ class ContinuousOrchestrationServiceTest {
         verify(projectFlowService, times(2)).recoverBlockedWork(project.getId());
     }
 
+    @Test
+    void mainCiRecoveryIgnoresDecompositionRefusedAndTerminalConvertedToTaskWishlists() {
+        ProjectRepository projectRepository = mock(ProjectRepository.class);
+        TaskRepository taskRepository = mock(TaskRepository.class);
+        WishlistRepository wishlistRepository = mock(WishlistRepository.class);
+        ProjectFlowService projectFlowService = mock(ProjectFlowService.class);
+
+        ProjectEntity project = project(UUID.randomUUID(), "eneik-factory-v2", ProjectStatus.active);
+        ContinuousOrchestrationService service = new ContinuousOrchestrationService(
+                projectRepository,
+                projectFlowService,
+                mock(AccountRepository.class),
+                mock(JulesSessionRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                wishlistRepository,
+                mock(TechnicalLeadCompiler.class),
+                mock(MLPredictionServiceClient.class),
+                taskRepository,
+                new SystemProgressTracker(),
+                mock(SystemSettingsService.class),
+                mock(PlannedWorkRecoveryService.class),
+                mock(BranchGarbageCollectorService.class),
+                mock(GitHubPullRequestService.class),
+                mock(OperationalPolicyService.class),
+                mock(com.eneik.production.services.accounts.AccountHealthService.class),
+                mock(com.eneik.production.services.runtime.ProductLaunchabilityService.class),
+                mock(com.eneik.production.services.runtime.ClientRuntimeObservabilityService.class),
+                mock(com.eneik.production.services.judgment.DeliveredWorkJudgmentService.class),
+                mock(com.eneik.production.services.toc.TocSubordinationLever.class)
+        );
+
+        FlowCoreDto flowSnapshot = mock(FlowCoreDto.class);
+        FlowSpineDto spine = mock(FlowSpineDto.class);
+        FlowSpineDto.FlowCounts counts = mock(FlowSpineDto.FlowCounts.class);
+        when(flowSnapshot.snapshot()).thenReturn(spine);
+        when(spine.currentState()).thenReturn("BLOCKED_BY_MAIN_CI");
+        when(spine.counts()).thenReturn(counts);
+        when(counts.mainCiStatus()).thenReturn("failure");
+        when(spine.blockingReason()).thenReturn("MainCiTest=failure");
+
+        // Case A: pending MAIN_CI_RECOVERY wishlist with decompositionRefused() == true must NOT block recovery
+        WishlistEntity refusedPending = wishlist(project.getId(), WishlistStatus.pending);
+        refusedPending.setSource(WishlistSource.self_falsification);
+        refusedPending.setTocConstraintRef("MAIN_CI_RECOVERY");
+        refusedPending.setCompileAttemptCeiling(3);
+        refusedPending.setCompileAttempts(3);
+        refusedPending.setLastCompileReachedAt(java.time.Instant.now());
+        assertTrue(refusedPending.decompositionRefused());
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of());
+        when(taskRepository.countByProjectIdAndStatus(project.getId(), TaskStatus.queued)).thenReturn(0L);
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of(refusedPending));
+
+        ContinuousOrchestrationService.MainCiRecoveryResult afterRefused = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("TRIGGERED", afterRefused.status());
+        verify(wishlistRepository, times(1)).save(any(WishlistEntity.class));
+
+        // Case B: converted_to_task MAIN_CI_RECOVERY wishlist with only terminal (failed) task must NOT block recovery
+        WishlistEntity deadConverted = wishlist(project.getId(), WishlistStatus.converted_to_task);
+        deadConverted.setSource(WishlistSource.self_falsification);
+        deadConverted.setTocConstraintRef("MAIN_CI_RECOVERY");
+        TaskEntity failedTask = task(project, TaskStatus.failed);
+        failedTask.setSourceWishlistId(deadConverted.getId());
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(failedTask));
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of(deadConverted));
+
+        ContinuousOrchestrationService.MainCiRecoveryResult afterDeadConverted = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("TRIGGERED", afterDeadConverted.status());
+        verify(wishlistRepository, times(2)).save(any(WishlistEntity.class));
+
+        // Case C: converted_to_task MAIN_CI_RECOVERY wishlist WITH a live non-terminal task MUST block duplicate creation
+        TaskEntity liveTask = task(project, TaskStatus.in_progress);
+        liveTask.setSourceWishlistId(deadConverted.getId());
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(liveTask));
+
+        ContinuousOrchestrationService.MainCiRecoveryResult withLiveTask = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("IN_PROGRESS", withLiveTask.status());
+        verify(wishlistRepository, times(2)).save(any(WishlistEntity.class));
+    }
+
+    @Test
+    void perpetualAutopoiesisIgnoresDecompositionRefusedAndTerminalConvertedToTaskWishlists() {
+        ProjectRepository projectRepository = mock(ProjectRepository.class);
+        TaskRepository taskRepository = mock(TaskRepository.class);
+        WishlistRepository wishlistRepository = mock(WishlistRepository.class);
+        ProjectFlowService projectFlowService = mock(ProjectFlowService.class);
+
+        ProjectEntity project = project(UUID.randomUUID(), "knowledge-base-crie", ProjectStatus.active);
+        ContinuousOrchestrationService service = new ContinuousOrchestrationService(
+                projectRepository,
+                projectFlowService,
+                mock(AccountRepository.class),
+                mock(JulesSessionRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                wishlistRepository,
+                mock(TechnicalLeadCompiler.class),
+                mock(MLPredictionServiceClient.class),
+                taskRepository,
+                new SystemProgressTracker(),
+                mock(SystemSettingsService.class),
+                mock(PlannedWorkRecoveryService.class),
+                mock(BranchGarbageCollectorService.class),
+                mock(GitHubPullRequestService.class),
+                mock(OperationalPolicyService.class),
+                mock(com.eneik.production.services.accounts.AccountHealthService.class),
+                mock(com.eneik.production.services.runtime.ProductLaunchabilityService.class),
+                mock(com.eneik.production.services.runtime.ClientRuntimeObservabilityService.class),
+                mock(com.eneik.production.services.judgment.DeliveredWorkJudgmentService.class),
+                mock(com.eneik.production.services.toc.TocSubordinationLever.class)
+        );
+
+        WishlistEntity refusedPending = wishlist(project.getId(), WishlistStatus.pending);
+        refusedPending.setSource(WishlistSource.self_falsification);
+        refusedPending.setTocConstraintRef("PERPETUAL_AUTOPOIESIS");
+        refusedPending.setCompileAttemptCeiling(3);
+        refusedPending.setCompileAttempts(3);
+        refusedPending.setLastCompileReachedAt(java.time.Instant.now());
+
+        WishlistEntity deadConverted = wishlist(project.getId(), WishlistStatus.converted_to_task);
+        deadConverted.setSource(WishlistSource.self_falsification);
+        deadConverted.setTocConstraintRef("PERPETUAL_AUTOPOIESIS");
+        TaskEntity failedTask = task(project, TaskStatus.failed);
+        failedTask.setSourceWishlistId(deadConverted.getId());
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(failedTask));
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of(refusedPending, deadConverted));
+
+        ContinuousOrchestrationService.AutopoiesisEvolutionResult triggered =
+                service.triggerPerpetualAutopoiesisEvolution(project, mock(FlowCoreDto.class));
+        assertEquals("TRIGGERED", triggered.status());
+        verify(wishlistRepository, times(1)).save(any(WishlistEntity.class));
+
+        // With a live non-terminal task for converted_to_task, duplicate evolution must NOT be created
+        TaskEntity liveTask = task(project, TaskStatus.claimed);
+        liveTask.setSourceWishlistId(deadConverted.getId());
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(liveTask));
+
+        ContinuousOrchestrationService.AutopoiesisEvolutionResult blocked =
+                service.triggerPerpetualAutopoiesisEvolution(project, mock(FlowCoreDto.class));
+        assertEquals("IN_PROGRESS", blocked.status());
+        verify(wishlistRepository, times(1)).save(any(WishlistEntity.class));
+    }
+
     private ProjectEntity project(UUID id, String name, ProjectStatus status) {
         ProjectEntity project = new ProjectEntity();
         project.setId(id);
