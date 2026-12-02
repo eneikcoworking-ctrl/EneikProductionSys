@@ -1152,3 +1152,51 @@ rounded-2xl, чистая микро-граница, естественная м
      - **НЕ** снимать `/etc/eneik/FACTORY_FROZEN`, **НЕ** запускать `eneikproductionsys-backend-1`, `eneik-l1-patrol.timer`, `eneik-factory-watchdog.timer` и **НЕ** размораживать `eneik-factory-v2`. Верификация строго тестами (Docker Maven `-m 2g` и Python).
   5. **Фиксация:** семантический коммит `fix(d003,d005): enforce eneik_budget_guard DeepSeek limits in WorkerExecutionRouter and sovereign_host_bridge` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **Следующий такт после WO #38 (НЕ трогать в этом такте):** `P0 WO #37` (`MainHealthCircuitBreaker`, §39).
+
+---
+
+## §41. P0 Work Order #39 (Механизм №41, `D003`/`D010`/`D008` — Единый токенный контракт `estimated_tokens` / `recorded_tokens` в Java `DeepSeekBudgetGuardClient` и `WorkerExecutionRouter`, 2026-12-01 18:38 UTC)
+
+- **Основание:** Срочная директива Оператора `2026-12-01 18:35:00 UTC` (`OPERATOR_DIRECTIVES.md`): *«Всё считаем только в токенах теперь. Считаем только реальные затраты токенов.»* (Python-контур и мост `:8095` переведены в `7596086c`, `docs/reports/TOKEN_ACCOUNTING_2026-12-01.md`, `13/13` Python-тестов `OK`).
+- **Эмпирический дефект (диагностика L1 `2026-12-01 18:38 UTC`):**
+  - `DeepSeekBudgetGuardClient.java:63-64` (`canUseDeepSeek(double estimatedUsd)`) продолжает отправлять отменённый USD-параметр `GET /budget/deepseek/can-use?estimated_usd=0.0300`.
+  - `WorkerExecutionRouter.java:194` хардкодит `budgetGuardClient.canUseDeepSeek(0.03)`, из-за чего `sovereign_host_bridge.py:226-228` вынужден конвертировать legacy `$0.03 / 0.27 * 1_000_000 = 111_111` токенов вместо фактического токенного резерва (`32_000` токенов в `sovereign_host_bridge.py:341`), искажая pre-flight гейт в `~3.5x` и сохраняя USD как учётную единицу в Java-контуре.
+  - `WorkerExecutionRouterTest.java:356,392,419` проверяет устаревшую сигнатуру `canUseDeepSeek(0.03)` и отменённую причину `deepseek_daily_usd_limit(1.500/1.5)`.
+- **Канонический контракт и ответственные механизмы:**
+  1. `scripts/eneik_budget_guard.py` (внедрено в `7596086c`) — единый реестр и гейт **реальных токенов** (`deepseek_daily_tokens = 4_000_000`, `deepseek_turn_max_tokens = 400_000`, потолок Класса C `DEEPSEEK_DAILY_TOKENS_HARD_CAP = 40_000_000`). В USD оставлен исключительно физический стоп-кран баланса аккаунта (`deepseek_balance_floor_usd = 0.20`) и неактивное справочное зеркало `deepseek_usd_ref`.
+  2. `scripts/sovereign_host_bridge.py` (`:8095`, внедрено в `7596086c`) — HTTP-шлюз: `GET /budget/deepseek/can-use?estimated_tokens=<N>` → `{"allowed": bool, "reason": str}`, `POST /budget/deepseek/record` → `{"recorded_tokens": int, "unit": "tokens"}`, `POST /budget/deepseek/exhausted` → `{"marked": true}`.
+  3. `DeepSeekWorktreeExecutionEngine.java:526-547` (`recordTokenUsage`) — уже передаёт фактические `promptTokens`, `completionTokens`, `cachedTokens` в `budgetGuardClient.recordUsage(...)` (сохранить без изменений).
+  4. **`DeepSeekBudgetGuardClient.java` + `WorkerExecutionRouter.java` (ответственный механизм для этого такта L2):** единственный оставшийся потребитель legacy `estimated_usd`; обязан перейти на чистый токенный контракт.
+- **Философское основание (RAG):** `D003` (`RIGID_API_REFERENT` — единый токенный контракт между Java-роутером и Python-сторожем без USD-дрейфа), `D010` (`ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK` — запрет на подмену реальных токенов оценочной долларовой абстракцией), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — Java-шлюз `DeepSeekBudgetGuardClient` + `WorkerExecutionRouter`, без тегов `WO #39` в javadoc, БЕЗ разморозки `eneik-factory-v2` / `backend` / `patrol`):**
+  1. **Токенный pre-flight в `DeepSeekBudgetGuardClient.java`:**
+     - Заменить `canUseDeepSeek(double estimatedUsd)` на `canUseDeepSeek(int estimatedTokens)` (добавить константу `public static final int DEFAULT_ESTIMATED_TOKENS = 32_000;`), формирующую ровно `GET /budget/deepseek/can-use?estimated_tokens=<N>` (`Math.max(0, estimatedTokens)`), без `estimated_usd`.
+     - В `recordUsage(String model, int promptTokens, int completionTokens, int cachedTokens, String source)` сохранить передачу реальных `prompt_tokens`, `completion_tokens`, `prompt_cache_hit_tokens`, `total_tokens` (0 USD-полей).
+  2. **Переключение вызова в `WorkerExecutionRouter.java`:**
+     - В `checkDeepSeekBudgetGuard()` (`:190-195`) вызывать `budgetGuardClient.canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS)` (никаких USD-констант `0.03`).
+  3. **Попперовские тесты-заслоны (поведенческие имена, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - `DeepSeekBudgetGuardClientTest` (новый или расширенный): (a) `canUseDeepSeek(32_000)` шлёт `GET /budget/deepseek/can-use?estimated_tokens=32000` и **не** содержит `estimated_usd`; (b) `recordUsage(...)` шлёт фактические токены на `POST /budget/deepseek/record` и принимает `{"recorded_tokens": 10500, "unit": "tokens"}`; (c) при `allowed=false` и причине `deepseek_daily_tokens_limit(...)` возвращает `allowed=false`.
+     - `WorkerExecutionRouterTest`: обновить проверки на `canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS)` и токенную причину отказа (`deepseek_daily_tokens_limit(4000000/4000000)`) для `HYBRID` (failover в `LOCAL_AGY`, `0` вызовов `deepSeekEngine.dispatch`), `DEEPSEEK_WORKTREE` (`DEEPSEEK_BUDGET_GUARD_BLOCKED`) и `DeepSeekQuotaExhaustedException` → `markExhausted`.
+     - `DennettAutonomyFalsificationTest`: `100% green`.
+  4. **Режим заморозки (`RELAY ONLY UNFROZEN`):**
+     - **НЕ** снимать `/etc/eneik/FACTORY_FROZEN`, **НЕ** запускать `eneikproductionsys-backend-1`, `patrol`, `watchdog` и **НЕ** размораживать `eneik-factory-v2`. Верификация строго тестами (Docker Maven `-m 2g`).
+  5. **Фиксация:** семантический коммит `feat(d003,d010): switch DeepSeekBudgetGuardClient and WorkerExecutionRouter to token-only budget contract` (после снятия `root`-блока на `.git`, если он ещё активен) + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Следующий шаг после WO #39:** интеграция `fix/red-main-test-contract-wo13` в `main` (после снятия `root:root`-блока на `.git` и `/var/lib/eneik_budget.lock`).
+
+---
+
+## §42. P0 Work Order #40 (Механизм №42, `D010`/`D003`/`D008` — Честный `push` и пересинхронизация bare-mirror в `LocalAgyWorktreeExecutionEngine`, 2026-12-01 22:06 UTC)
+
+- **Основание:** Поручение Оператора `2026-12-01` (*«Убери все призраки и баги!! Особенно всякие баги и артефакты, которые мешают приёмке работы воркеров!»*).
+- **Эмпирический дефект (аудит L1 `2026-12-01 22:05 UTC`):**
+  - В `LocalAgyWorktreeExecutionEngine.java:289-297` сбой `worktreeManager.push(worktreePath, workerBranch)` перехватывается и проглатывается (`log.warn(...)`), после чего движок всё равно вызывает `openPullRequest(task, workerBranch, startingBranch)`.
+  - При провале `openPullRequest` `LocalAgyWorktreeExecutionEngine` (в отличие от `DeepSeekWorktreeExecutionEngine.java:424-443`) не вызывает `worktreeManager.resyncMirrorWithOriginMain(task.getProject())`, не ставит честный статус `pr_creation_failed` / `push_failed` и не возвращает чистый отказ с сохранением контекста причины.
+- **Философское основание (RAG):** `D010` (`ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK` — запрет на сокрытие физического сбоя git-push), `D003` (`RIGID_API_REFERENT` — единый контракт приёмки PR между `LOCAL_AGY` и `DEEPSEEK_WORKTREE`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `LocalAgyWorktreeExecutionEngine.java`, БЕЗ разморозки `FACTORY_FROZEN`):**
+  1. Убрать `try/catch` с проглатыванием `worktreeManager.push(...)` в `LocalAgyWorktreeExecutionEngine.java:289-293`: при ошибке `push` пересинхронизировать bare-mirror (`worktreeManager.resyncMirrorWithOriginMain(task.getProject())`, если проект задан), перевести сессию в честный терминальный статус отказа (`push_failed`, `BelnapStatus.FALSE`) и вернуть `WorkerDispatchResult.failed(...)`.
+  2. При провале `openPullRequest(...)` (пустой/null URL или исключение) также вызывать `worktreeManager.resyncMirrorWithOriginMain(task.getProject())` (если проект задан) и фиксировать `pr_creation_failed` с `prUrl = null`.
+  3. **Попперовский тест-заслон (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):** добавить в `LocalAgyWorktreeExecutionEngineTest` проверки: (a) при исключении в `worktreeManager.push` `openPullRequest` **не** вызывается, вызывается `resyncMirrorWithOriginMain`, статус `push_failed`; (b) при пустом URL от `openPullRequest` вызывается `resyncMirrorWithOriginMain`, статус `pr_creation_failed`, `prUrl == null`.
+- **Следующая очередь по приёмке воркеров (по 1 механизму за такт, НЕ трогать в WO #40):**
+  - **WO #41:** устранение гонки и дублирования `preSaved` (`local-agy-*`) vs `engineSessionId` (`superseded`) в `JulesDispatchService.java:746-827`.
+  - **WO #42:** отвязка `handlePrOpenedWorkflow` и приёмки суверенных PR (`LOCAL_AGY`, `DEEPSEEK_WORKTREE`) от legacy `JulesDispatchService` / `JulesApiClient`.
+
