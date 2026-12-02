@@ -1483,5 +1483,55 @@ rounded-2xl, чистая микро-граница, естественная м
 3. **Выкат и живая проверка:** пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP` и фактическое время ответа `GET /internal/tasks/status-counts?projectId=a5e92846-907c-4f8a-ae55-f7f85403e7ab` (`< 500ms`), убедиться в логах, что `eneik-factory-v2` стабильно двигает задачи в `pending_review`/`done` без дублей.
 4. **Фиксация:** коммит `perf(d013): aggregate /internal/tasks/status-counts in single GROUP BY query` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 
+> **ПРИМЕЧАНИЕ L1 (`2026-12-02 21:25 UTC`):** По директиве Оператора `21:10 UTC` + `21:20 UTC` (`ops / Claude Opus 5.5`) **WO #54-A и WO #54-B (§55) отложены** до вывода `main` продукта `eneik-factory-v2` в зелёный статус. Немедленный активный наряд L2 — **§56 (WO #55-A → #55-B → #55-C → #55-D)**.
+
+---
+
+## §56. P0 Work Order #55 (`D002`/`D003`/`D008`/`D010` — Зелёный `main` `eneik-factory-v2` и инвариант «одна цель = один живой PR», 2026-12-02 21:25 UTC)
+
+- **Основание:** Директивы Оператора (`ops / Claude Opus 5.5`) от `2026-12-02 21:10 UTC` и `2026-12-02 21:20 UTC` ([OPERATOR_DIRECTIVES.md](file:///opt/EneikProductionSys/docs/reports/OPERATOR_DIRECTIVES.md)) и форензика L1 ([INCIDENT_DIAGNOSIS_2026-12-02_WO55_MAIN_GREEN_ONE_GOAL_ONE_PR.md](file:///opt/EneikProductionSys/docs/reports/INCIDENT_DIAGNOSIS_2026-12-02_WO55_MAIN_GREEN_ONE_GOAL_ONE_PR.md)).
+- **Жёсткий регламент L2:**
+  - Выполнять **строго по одному WO за такт: `A → B → C → D`**.
+  - **Тест-заслон (Поппер D008)** в Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`) + пересборка `backend` (`docker compose up -d --build backend`) обязательны.
+  - **Обязательное закрытие каждого такта:** в `docs/reports/PROGRAMMER_STATE.md` (`<= 20` строк) приводить **живое свидетельство из продукта** (`eneikdru/eneik-factory-v2`): номер PR, статус CI `main`, число открытых PR. Зелёного `mvn test` фабрики недостаточно.
+
+### §56.1. Такт 1 — WO #55-A: Разблокировать `main` детерминированным брифом коллизии (`ContinuousOrchestrationService` + `GitHubPullRequestService`)
+1. **Детерминированный сборщик брифа коллизий (код фабрики, НЕ LLM):**
+   - В `GitHubPullRequestService` (рядом с `listDirectoryFiles` `:621` / `highestFlywayVersion` `:564`) добавить чтение списка файлов `src/main/resources/db/migration` на `main` (и при необходимости `src/test`), определение групп файлов с одинаковым префиксом версии `V<N>__`, чтение их содержимого и извлечение списка `CREATE TABLE ...` для каждого файла, а также поиск тестов в `src/test`, ссылающихся на имена файлов из коллизионных групп.
+2. **Интеграция в `ContinuousOrchestrationService.recoverFailingMainCi()` (`:1108+`):**
+   - При красном `main` включать в `content` / `acceptanceCriteria` / `dod` создаваемого `MAIN_CI_RECOVERY` wishlist **детерминированный бриф коллизии** (все группы `V<N>__` с `> 1` файлом, `CREATE TABLE` каждого файла и затронутые тесты в `src/test`).
+   - Явная инструкция воркеру: **консолидировать** каждую группу в одну миграцию с канонической схемой (`union` таблиц без конфликтов имён), удалить лишние файлы группы и перепривязать контрактные тесты на канонический файл. **Переименование лишних миграций на новые версии категорически запрещено.**
+3. **Попперовский тест-заслон (`ContinuousOrchestrationServiceTest` + `GitHubPullRequestServiceTest`):**
+   - Мок `GitHubPullRequestService` с группой коллизий `V20261129223435304__*` (несколько файлов с `CREATE TABLE`) и ссылкой в `src/test`: бриф `MAIN_CI_RECOVERY` детерминированно содержит группу, имена таблиц, ссылки на тесты и запрет переименования.
+4. **Живое свидетельство и фиксация:** пересобрать `backend`, дождаться/проверить созданный `MAIN_CI_RECOVERY` PR в `eneikdru/eneik-factory-v2` и статус CI `main` (`success`). Коммит `feat(d003,d008): assemble deterministic Flyway collision brief in MAIN_CI_RECOVERY`.
+
+### §56.2. Такт 2 — WO #55-B: Инвариант «одна цель = один живой PR» (`OpsAuditorService` + закрытие PR при `failed`/`retired`)
+1. **Закрытие открытых PR при уходе задачи в `failed`/`retired`:**
+   - В местах перевода задачи в `TaskStatus.failed` или retirement (`ClaimService`, `JulesDispatchService`, `AutoMergeService` — через единый helper, например в `BranchGarbageCollectorService` / `GitHubPullRequestService`) закрывать открытый PR задачи на GitHub с комментарием-ссылкой на причину/преемника.
+2. **Свежая Flyway-версия и дедуп по `(featureId, role)` в `OpsAuditorService` (`:296-300`, `:693-762`):**
+   - В `createTargetedRecoveryTask`: вырезать унаследованную строку `MANDATORY Flyway version ...` (вплоть до `Do NOT scan...` / конца абзаца) из `failedTask.getDescription()` и генерировать **свежую** версию (через общий метод резервации, как `TechnicalLeadCompiler.reserveNextFlywayVersion` `:422`).
+   - В `hasOpenRecoveryTaskFor` (`:296-300`) и дедупе open PR: дедуплицировать recovery по `(featureId, role)` (а для задач без `featureId`, например `Test Coverage`, по нормализованной цели/роли), а не только по `failedTaskId`.
+3. **Попперовский тест-заслон (`OpsAuditorServiceTest`):**
+   - Цепочка из 3 последовательных recovery-попыток даёт 3 **разные** `MANDATORY Flyway version` и ровно **1** открытый PR (предыдущие закрываются при `failed`/`retired`).
+4. **Живое свидетельство и фиксация:** пересобрать `backend`, зафиксировать в `PROGRAMMER_STATE.md` снижение числа открытых PR (в т.ч. закрытие дублей `Test Coverage`) и статус `main`. Коммит `fix(d002,d003): enforce one-goal-one-live-PR and fresh Flyway version on recovery`.
+
+### §56.3. Такт 3 — WO #55-C: Слияние проверяет результат, а не ветку (`AutoMergeService` + `GitHubPullRequestService`)
+1. **Гейт красного `main` в `AutoMergeService.executeMerge` (`:1091+`):**
+   - Если `mainHealthCircuitBreaker != null && mainHealthCircuitBreaker.isMainBroken(project)` (`main` красный), разрешать merge **только** PR с `MAIN_CI_RECOVERY`; любые другие PR не сливать.
+2. **Сверка `db/migration` PR против текущего `main` перед `mergePullRequest`:**
+   - Если PR добавляет/изменяет файлы в `src/main/resources/db/migration/`, сверять его версии `V<N>__` и имена `CREATE TABLE` с текущим `main` (используя `GitHubPullRequestService.listDirectoryFiles` / `highestFlywayVersion` + содержимое миграций `main`). При любой коллизии версии или имени таблицы — отказ от merge и возврат PR на rebase.
+3. **Попперовские тесты-заслоны (`AutoMergeServiceTest`):**
+   - `(a)` При `isMainBroken == true` обычный PR не мержится, `MAIN_CI_RECOVERY` PR мержится.
+   - `(b)` PR с конфликтующей `V<N>__` или дублирующей `CREATE TABLE` против `main` не мержится и отправляется на rebase.
+4. **Живое свидетельство и фиксация:** пересобрать `backend`, проверить `AutoMergeService` на живых PR `eneik-factory-v2`, зафиксировать PR `#`, статус `main` и число открытых PR. Коммит `fix(d003,d008): gate AutoMerge on main health and Flyway/table collision check`.
+
+### §56.4. Такт 4 — WO #55-D: Служебные записи `.eneik/records/task-plan-*.json` вне репозитория продукта
+1. **Перенос хранения `task-plan-*.json` в БД фабрики:**
+   - В `ProjectFlowService` (`:3001`, `:3824`), `JulesDispatchService` (`:2843+`) и `GitWorktreeExecutionManager` (`:517-546`): перестать коммитить `.eneik/records/task-plan-*.json` в ветки продукта, сохраняя/читая план компиляции в БД/локальном хранилище фабрики.
+2. **Удаление цикла `chore: remove orchestrator bookkeeping`:**
+   - Удалить `ProjectFlowService.purgeOrchestratorRecordsFromMain` (`:1591-1610`, коммитящий `"chore: remove orchestrator bookkeeping from the product (onto-separation)"` в `main`).
+3. **Попперовский тест-заслон + живое свидетельство:** тест на отсутствие коммитов `.eneik/records/task-plan-*` в продукт; в `main` `eneikdru/eneik-factory-v2` `0` новых коммитов только с `.eneik/` и `0` коммитов `remove orchestrator bookkeeping`. Коммит `refactor(d010,d013): store task-plan records in factory DB and remove bookkeeping purge loop`.
+
+
 
 
