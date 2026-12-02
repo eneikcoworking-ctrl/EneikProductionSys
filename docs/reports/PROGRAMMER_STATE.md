@@ -1,11 +1,15 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-01 12:27 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 00:15 UTC)
 
-- **Выполнен P0 Work Order #37 (Механизм №39, `§39`, `D008`/`D013`/`D002` — `MainHealthCircuitBreaker`):**
-  - **`MainHealthCircuitBreaker.java`:** читает check-runs ветки `main` через `GitHubPullRequestService.branchChecks`, кэширует per-project до `120s`, при недоступности GitHub API делает `fail-open` (`false`), вычисляет `baseFailureSignatures` и `isInheritedFailure` (различает унаследованный красный `main` и собственные падения PR).
-  - **Стоп-кран дублей (`OpsAuditorService` + `ContinuousOrchestrationService`):** при `isMainBroken(project)` `OpsAuditorService.createTargetedRecoveryTask` логирует `WARN reason=main_ci_red` и возвращает `false` (`0` записей); `ContinuousOrchestrationService` блокирует расширение работ (`produceForProject`, `triggerPerpetualAutopoiesisEvolution`, `checkAndDispatchCoverageAudits`), сохраняя `MAIN_CI_RECOVERY` и диспатч.
-  - **Разрешение ремонтного мёржа (`AutoMergeService`):** при `ciStatus=failure`, если `isMainRepairPr(...)` (`fix(main-ci)` / `main-repair` / `Recovery: main CI green`) и `breaker.isInheritedFailure(...)`, разрешает `PUT /merge` с `WARN MAIN_REPAIR_MERGE` и сбрасывает кэш брейкера после мёржа.
-  - **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):** `MainHealthCircuitBreakerTest` + `OpsAuditorServiceTest` + `AutoMergeServiceFalsificationTest` + `ContinuousOrchestrationServiceTest` + `DennettAutonomyFalsificationTest` = **`61/61 green`** (`BUILD SUCCESS`).
+- **Закрыто в Такте 2 (`D003`/`D010`, ветка `main`, `RELAY ONLY UNFROZEN`):**
+  - Атомарный коммит `ad93fd0c` — **WO #39 (`§41`)**: строго 4 Java-файла (`DeepSeekBudgetGuardClient`, `WorkerExecutionRouter` и их тесты) переведены на токенный контракт `estimated_tokens`/`recorded_tokens`.
+  - Атомарный коммит `777ef39a` — 5 проверенных `scripts/*.py` (`eneik_budget_guard.py`, `agy_identity_audit.py`, `autonomous_factory_relay.py`, `sovereign_host_bridge.py`, `test_model_policy_and_budget.py`).
+  - Синхронизация `PROGRAMMER_DIRECTIVES.md` (§41–§42, `a56aac4c`) и чистое `--ff-only` слияние `fix/red-main-test-contract-wo13` → `main` (`9552dce1..a56aac4c`, 0 конфликтов).
+- **Тесты-заслоны (`100% GREEN`):**
+  - Docker Maven (`-m 2g`, `maven:3.9.9-eclipse-temurin-21`): **`20/20 GREEN`** (`WorkerExecutionRouterTest` `11/11`, `DeepSeekBudgetGuardClientTest` `3/3`, `DennettAutonomyFalsificationTest` `6/6`).
+  - Python: `scripts/test_model_policy_and_budget.py` **`12/12 OK`**, `scripts/test_bridge_deepseek_budget.py` **`1/1 OK`**, `scripts/agy_identity_audit.py` **`ВЕРДИКТ: OK`**.
+- **Инвариант заморозки сохранён:** `/etc/eneik/FACTORY_FROZEN` на месте; `eneikproductionsys-backend-1`, `patrol`, `watchdog` и `eneik-factory-v2` не запускались.
 - **Очередь:**
-  - [x] **P0 WO #38 (`§40`):** Java+Bridge зелены (в staging).
-  - [x] **P0 WO #37 (`§39`):** `MainHealthCircuitBreaker` реализован и зелён (`61/61`); пересборка/включение `ops_auditor_enabled=true` — после разморозки.
-  - [ ] **Следующий такт:** приведение `main` в зелёное состояние (интеграция `fix/red-main-test-contract-wo13`) после снятия `root`-блока (см. `MANAGER_STATE.md`).
+  - [x] **Такт 1 — P0 WO #39 (`§41`):** реализован и зафиксирован (`ad93fd0c`).
+  - [x] **Такт 2 (`D003`/`D010`):** атомарные коммиты `WO #39` (`ad93fd0c`) и `scripts/*.py` (`777ef39a`), `--ff-only` интеграция в `main`.
+  - [ ] **Такт 3 (СЛЕДУЮЩИЙ) — P0 WO #40 (`§42`, `D010`/`D003`/`D008`):** честный `push` и `resyncMirrorWithOriginMain` в `LocalAgyWorktreeExecutionEngine.java` + тест-заслон в Docker Maven (`-m 2g`).
+  - [ ] **Такты 4–5:** **WO #41** (гонка `preSaved`/`superseded` в `JulesDispatchService:746-827`) → **WO #42** (вынос приёмки суверенных PR из legacy `JulesDispatchService`).
