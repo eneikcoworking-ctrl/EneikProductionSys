@@ -225,4 +225,74 @@ class GitHubPullRequestServiceTest {
         assertFalse(service.commitFile(project, "src/App.java", "content".getBytes(), "msg"));
         org.mockito.Mockito.verify(settingsService).effectiveBoolean("github_enabled");
     }
+
+    @Test
+    void buildFlywayCollisionBriefDetectsDuplicateVersionsTablesAndTestReferences() {
+        SystemSettingsService settingsService = mock(SystemSettingsService.class);
+        GitHubPullRequestService service = org.mockito.Mockito.spy(new GitHubPullRequestService(
+                mock(GithubConfig.class), settingsService, objectMapper, mock(GitHubApiBudgetService.class)));
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setStatus(ProjectStatus.active);
+
+        org.mockito.Mockito.doReturn(java.util.Optional.of(java.util.Set.of(
+                "V1__init.sql",
+                "V20261129223435304__dispatch.sql",
+                "V20261129223435304__ab_run.sql"
+        ))).when(service).listDirectoryFiles(project, "main", "src/main/resources/db/migration");
+
+        org.mockito.Mockito.doReturn(java.util.List.of(
+                "src/test/java/com/eneik/SchemaContractTest.java",
+                "src/test/java/com/eneik/OtherTest.java"
+        )).when(service).listFilePaths(project, "main", "src/test/");
+
+        org.mockito.Mockito.doReturn(java.util.Optional.of(
+                "CREATE TABLE IF NOT EXISTS dispatch_attempt (id UUID PRIMARY KEY);"))
+                .when(service).fetchFileContent(project, "main", "src/main/resources/db/migration/V20261129223435304__dispatch.sql");
+        org.mockito.Mockito.doReturn(java.util.Optional.of(
+                "CREATE TABLE public.ab_run (id UUID PRIMARY KEY);"))
+                .when(service).fetchFileContent(project, "main", "src/main/resources/db/migration/V20261129223435304__ab_run.sql");
+        org.mockito.Mockito.doReturn(java.util.Optional.of(
+                "assertTrue(files.contains(\"V20261129223435304__dispatch.sql\"));"))
+                .when(service).fetchFileContent(project, "main", "src/test/java/com/eneik/SchemaContractTest.java");
+        org.mockito.Mockito.doReturn(java.util.Optional.of("class OtherTest {}"))
+                .when(service).fetchFileContent(project, "main", "src/test/java/com/eneik/OtherTest.java");
+
+        java.util.Optional<GitHubPullRequestService.FlywayCollisionBrief> briefOpt =
+                service.buildFlywayCollisionBrief(project, "main");
+        assertTrue(briefOpt.isPresent());
+        GitHubPullRequestService.FlywayCollisionBrief brief = briefOpt.get();
+        assertTrue(brief.hasCollisions());
+        assertEquals(1, brief.groups().size());
+        GitHubPullRequestService.FlywayCollisionGroup group = brief.groups().get(0);
+        assertEquals("V20261129223435304", group.versionPrefix());
+        assertEquals(2, group.files().size());
+
+        String formatted = brief.formatBrief();
+        assertTrue(formatted.contains("V20261129223435304__ab_run.sql"));
+        assertTrue(formatted.contains("V20261129223435304__dispatch.sql"));
+        assertTrue(formatted.contains("dispatch_attempt"));
+        assertTrue(formatted.contains("ab_run"));
+        assertTrue(formatted.contains("src/test/java/com/eneik/SchemaContractTest.java"));
+        assertTrue(formatted.contains("STRICTLY FORBIDDEN"));
+    }
+
+    @Test
+    void buildFlywayCollisionBriefReturnsEmptyWhenNoDuplicateVersionsExist() {
+        SystemSettingsService settingsService = mock(SystemSettingsService.class);
+        GitHubPullRequestService service = org.mockito.Mockito.spy(new GitHubPullRequestService(
+                mock(GithubConfig.class), settingsService, objectMapper, mock(GitHubApiBudgetService.class)));
+
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setStatus(ProjectStatus.active);
+
+        org.mockito.Mockito.doReturn(java.util.Optional.of(java.util.Set.of(
+                "V1__init.sql",
+                "V2__users.sql"
+        ))).when(service).listDirectoryFiles(project, "main", "src/main/resources/db/migration");
+
+        assertTrue(service.buildFlywayCollisionBrief(project, "main").isEmpty());
+    }
 }

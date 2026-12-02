@@ -673,6 +673,137 @@ public class GitHubPullRequestService {
         return Collections.unmodifiableSet(files);
     }
 
+    private static final java.util.regex.Pattern FLYWAY_VERSION_PREFIX_PATTERN =
+            java.util.regex.Pattern.compile("^(V\\d+(?:[._]\\d+)*)__");
+    private static final java.util.regex.Pattern CREATE_TABLE_PATTERN =
+            java.util.regex.Pattern.compile(
+                    "(?i)\\bCREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:[\\w\"`]+\\.)?([\\w\"`]+)");
+
+    public record FlywayCollisionFile(String fileName, List<String> createTables, List<String> referencingTests) {}
+
+    public record FlywayCollisionGroup(String versionPrefix, List<FlywayCollisionFile> files) {}
+
+    public record FlywayCollisionBrief(List<FlywayCollisionGroup> groups) {
+        public boolean hasCollisions() {
+            return groups != null && !groups.isEmpty();
+        }
+
+        public String formatBrief() {
+            if (!hasCollisions()) {
+                return "";
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("DETERMINISTIC FLYWAY COLLISION BRIEF:\n");
+            for (FlywayCollisionGroup group : groups) {
+                sb.append("Group ").append(group.versionPrefix())
+                        .append(" (").append(group.files().size()).append(" colliding files):\n");
+                for (FlywayCollisionFile file : group.files()) {
+                    sb.append("  - ").append(file.fileName())
+                            .append(" | CREATE TABLE: ")
+                            .append(file.createTables().isEmpty() ? "[none]" : file.createTables())
+                            .append(" | referenced in src/test: ")
+                            .append(file.referencingTests().isEmpty() ? "[none]" : file.referencingTests())
+                            .append("\n");
+                }
+            }
+            sb.append("MANDATORY CONSOLIDATION INSTRUCTION: Consolidate each colliding version group into ONE "
+                    + "canonical migration file with a unified schema (union of tables without duplicate table names), "
+                    + "DELETE all other redundant migration files in that group, and rebind any referencing contract "
+                    + "tests in src/test to the canonical migration file name. "
+                    + "Renaming colliding migration files to new Flyway versions is STRICTLY FORBIDDEN.");
+            return sb.toString();
+        }
+    }
+
+    public static List<String> extractCreateTableNames(String sqlContent) {
+        if (sqlContent == null || sqlContent.isBlank()) {
+            return List.of();
+        }
+        java.util.regex.Matcher matcher = CREATE_TABLE_PATTERN.matcher(sqlContent);
+        java.util.Set<String> tables = new java.util.LinkedHashSet<>();
+        while (matcher.find()) {
+            String raw = matcher.group(1);
+            if (raw != null) {
+                String cleaned = raw.replace("\"", "").replace("`", "").trim();
+                if (!cleaned.isBlank()) {
+                    tables.add(cleaned);
+                }
+            }
+        }
+        return List.copyOf(tables);
+    }
+
+    /**
+     * Deterministically inspects {@code src/main/resources/db/migration} on {@code ref} (default {@code main})
+     * for Flyway version collisions ({@code V<N>__*} with {@code >1} file), extracts {@code CREATE TABLE}
+     * declarations for each colliding file, and finds tests under {@code src/test/} referencing those files.
+     */
+    public Optional<FlywayCollisionBrief> buildFlywayCollisionBrief(ProjectEntity project, String ref) {
+        if (project == null) {
+            return Optional.empty();
+        }
+        String targetRef = (ref == null || ref.isBlank()) ? "main" : ref.trim();
+        Optional<Set<String>> migrationFilesOpt = listDirectoryFiles(project, targetRef, "src/main/resources/db/migration");
+        if (migrationFilesOpt.isEmpty() || migrationFilesOpt.get().isEmpty()) {
+            return Optional.empty();
+        }
+        java.util.Map<String, List<String>> grouped = new java.util.TreeMap<>();
+        for (String fileName : migrationFilesOpt.get()) {
+            if (fileName == null || !fileName.endsWith(".sql")) {
+                continue;
+            }
+            java.util.regex.Matcher matcher = FLYWAY_VERSION_PREFIX_PATTERN.matcher(fileName);
+            if (matcher.find()) {
+                grouped.computeIfAbsent(matcher.group(1), k -> new java.util.ArrayList<>()).add(fileName);
+            }
+        }
+        java.util.Map<String, List<String>> collisionMap = new java.util.TreeMap<>();
+        for (java.util.Map.Entry<String, List<String>> entry : grouped.entrySet()) {
+            if (entry.getValue().size() > 1) {
+                List<String> sorted = new java.util.ArrayList<>(entry.getValue());
+                Collections.sort(sorted);
+                collisionMap.put(entry.getKey(), sorted);
+            }
+        }
+        if (collisionMap.isEmpty()) {
+            return Optional.empty();
+        }
+
+        // Load src/test/ contents once across all colliding files
+        java.util.Map<String, String> testFileContents = new java.util.LinkedHashMap<>();
+        List<String> testPaths = listFilePaths(project, targetRef, "src/test/");
+        for (String testPath : testPaths) {
+            if (testPath == null) {
+                continue;
+            }
+            if (testPath.endsWith(".java") || testPath.endsWith(".kt")
+                    || testPath.endsWith(".groovy") || testPath.endsWith(".sql")) {
+                fetchFileContent(project, targetRef, testPath)
+                        .ifPresent(content -> testFileContents.put(testPath, content));
+            }
+        }
+
+        List<FlywayCollisionGroup> groups = new java.util.ArrayList<>();
+        for (java.util.Map.Entry<String, List<String>> entry : collisionMap.entrySet()) {
+            List<FlywayCollisionFile> files = new java.util.ArrayList<>();
+            for (String fileName : entry.getValue()) {
+                String sql = fetchFileContent(project, targetRef, "src/main/resources/db/migration/" + fileName)
+                        .orElse("");
+                List<String> tables = extractCreateTableNames(sql);
+                List<String> refs = new java.util.ArrayList<>();
+                for (java.util.Map.Entry<String, String> testEntry : testFileContents.entrySet()) {
+                    if (testEntry.getValue().contains(fileName)) {
+                        refs.add(testEntry.getKey());
+                    }
+                }
+                Collections.sort(refs);
+                files.add(new FlywayCollisionFile(fileName, tables, List.copyOf(refs)));
+            }
+            groups.add(new FlywayCollisionGroup(entry.getKey(), List.copyOf(files)));
+        }
+        return Optional.of(new FlywayCollisionBrief(List.copyOf(groups)));
+    }
+
     /**
      * Parses the PR number out of a "https://github.com/{owner}/{repo}/pull/{number}" URL. Returns null
      * for a blank/malformed URL or the placeholder "/mock-..." URLs some callers substitute when no real

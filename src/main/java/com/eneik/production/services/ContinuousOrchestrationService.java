@@ -1192,26 +1192,43 @@ public class ContinuousOrchestrationService {
         wishlist.setCynefinDomain("clear");
         wishlist.setJtbd("When main branch CI fails, I want automated targeted recovery tasks created and dispatched, "
                 + "so that the factory safely unblocks BLOCKED_BY_MAIN_CI without manual operator intervention.");
+        java.util.Optional<com.eneik.production.services.github.GitHubPullRequestService.FlywayCollisionBrief> collisionBrief =
+                (gitHubPullRequestService != null)
+                        ? gitHubPullRequestService.buildFlywayCollisionBrief(project, "main")
+                        : java.util.Optional.empty();
+        String collisionBriefText = collisionBrief
+                .filter(com.eneik.production.services.github.GitHubPullRequestService.FlywayCollisionBrief::hasCollisions)
+                .map(com.eneik.production.services.github.GitHubPullRequestService.FlywayCollisionBrief::formatBrief)
+                .orElse("");
+
         if (failingTests.isEmpty()) {
             wishlist.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing ("
                     + failingSummary + "). Diagnose and repair existing failing tests or build errors in the "
                     + "repository using mvn test (do not invent non-existent test classes), repair underlying "
-                    + "services and assertions, verify clean in Docker Maven, and restore main branch CI to green.");
+                    + "services and assertions, verify clean in Docker Maven, and restore main branch CI to green."
+                    + (collisionBriefText.isEmpty() ? "" : "\n\n" + collisionBriefText));
             wishlist.setAcceptanceCriteria("Given main branch CI failure (" + failingSummary + "), "
-                    + "When existing tests and build are diagnosed and repaired (mvn test) and verified by "
-                    + "LocalVerificationRunner, Then all tests pass and main branch CI returns to success.");
+                    + "When existing tests and build are diagnosed and repaired (mvn test)"
+                    + (collisionBriefText.isEmpty() ? "" : " and each colliding Flyway migration group is consolidated into one canonical migration without renaming to new versions (with contract tests rebound)")
+                    + " and verified by LocalVerificationRunner, Then all tests pass and main branch CI returns to success.");
             wishlist.setDod("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): 100% of existing main branch tests "
-                    + "pass cleanly (mvn test; resolved: " + failingSummary + "); zero failures on main CI.");
+                    + "pass cleanly (mvn test; resolved: " + failingSummary + "); "
+                    + (collisionBriefText.isEmpty() ? "" : "all colliding Flyway version groups consolidated to one canonical file each, duplicate tables removed, referencing src/test contracts rebound; ")
+                    + "zero failures on main CI.");
         } else {
             wishlist.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing due to tests: "
                     + failingSummary + ". Construct a targeted falsification harness, repair existing test assertions "
                     + "and underlying services, verify clean in Docker Maven (mvn test), "
-                    + "and restore main branch CI to green.");
+                    + "and restore main branch CI to green."
+                    + (collisionBriefText.isEmpty() ? "" : "\n\n" + collisionBriefText));
             wishlist.setAcceptanceCriteria("Given failing tests on main branch (" + failingSummary + "), "
-                    + "When targeted recovery is executed and verified by LocalVerificationRunner, "
-                    + "Then all tests pass and main branch CI returns to success.");
+                    + "When targeted recovery is executed"
+                    + (collisionBriefText.isEmpty() ? "" : " (consolidating colliding Flyway migrations into one canonical file per group without renaming and rebinding contract tests)")
+                    + " and verified by LocalVerificationRunner, Then all tests pass and main branch CI returns to success.");
             wishlist.setDod("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): 100% of failing main branch tests ("
-                    + failingSummary + ") pass cleanly (mvn test); zero failures on main CI.");
+                    + failingSummary + ") pass cleanly (mvn test); "
+                    + (collisionBriefText.isEmpty() ? "" : "colliding Flyway migration groups consolidated without renaming and contract tests rebound; ")
+                    + "zero failures on main CI.");
         }
 
         wishlistRepository.save(wishlist);

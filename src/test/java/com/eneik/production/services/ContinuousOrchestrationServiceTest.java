@@ -1527,6 +1527,86 @@ class ContinuousOrchestrationServiceTest {
         verify(wishlistRepository, never()).save(any(WishlistEntity.class));
     }
 
+    @Test
+    void mainCiRecoveryIncludesDeterministicFlywayCollisionBriefWhenPresent() {
+        ProjectRepository projectRepository = mock(ProjectRepository.class);
+        TaskRepository taskRepository = mock(TaskRepository.class);
+        WishlistRepository wishlistRepository = mock(WishlistRepository.class);
+        ProjectFlowService projectFlowService = mock(ProjectFlowService.class);
+        GitHubPullRequestService gitHubPullRequestService = mock(GitHubPullRequestService.class);
+
+        ProjectEntity project = project(UUID.randomUUID(), "eneik-factory-v2", ProjectStatus.active);
+        ContinuousOrchestrationService service = new ContinuousOrchestrationService(
+                projectRepository,
+                projectFlowService,
+                mock(AccountRepository.class),
+                mock(JulesSessionRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                wishlistRepository,
+                mock(TechnicalLeadCompiler.class),
+                mock(MLPredictionServiceClient.class),
+                taskRepository,
+                new SystemProgressTracker(),
+                mock(SystemSettingsService.class),
+                mock(PlannedWorkRecoveryService.class),
+                mock(BranchGarbageCollectorService.class),
+                gitHubPullRequestService,
+                mock(OperationalPolicyService.class),
+                mock(com.eneik.production.services.accounts.AccountHealthService.class),
+                mock(com.eneik.production.services.runtime.ProductLaunchabilityService.class),
+                mock(com.eneik.production.services.runtime.ClientRuntimeObservabilityService.class),
+                mock(com.eneik.production.services.judgment.DeliveredWorkJudgmentService.class),
+                mock(com.eneik.production.services.toc.TocSubordinationLever.class)
+        );
+
+        FlowCoreDto flowSnapshot = mock(FlowCoreDto.class);
+        FlowSpineDto spine = mock(FlowSpineDto.class);
+        FlowSpineDto.FlowCounts counts = mock(FlowSpineDto.FlowCounts.class);
+        when(flowSnapshot.snapshot()).thenReturn(spine);
+        when(spine.currentState()).thenReturn("BLOCKED_BY_MAIN_CI");
+        when(spine.counts()).thenReturn(counts);
+        when(counts.mainCiStatus()).thenReturn("failure");
+        when(spine.blockingReason()).thenReturn("FlywayValidateException: Found more than one migration with version 20261129223435304");
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of());
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of());
+        when(gitHubPullRequestService.fetchOpenPullRequests(project)).thenReturn(List.of());
+        when(gitHubPullRequestService.buildFlywayCollisionBrief(project, "main")).thenReturn(
+                java.util.Optional.of(new GitHubPullRequestService.FlywayCollisionBrief(List.of(
+                        new GitHubPullRequestService.FlywayCollisionGroup(
+                                "V20261129223435304",
+                                List.of(
+                                        new GitHubPullRequestService.FlywayCollisionFile(
+                                                "V20261129223435304__dispatch.sql",
+                                                List.of("dispatch_attempt"),
+                                                List.of("src/test/java/com/eneik/SchemaContractTest.java")
+                                        ),
+                                        new GitHubPullRequestService.FlywayCollisionFile(
+                                                "V20261129223435304__ab_run.sql",
+                                                List.of("ab_run"),
+                                                List.of()
+                                        )
+                                )
+                        )
+                )))
+        );
+
+        ContinuousOrchestrationService.MainCiRecoveryResult result = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("TRIGGERED", result.status());
+
+        ArgumentCaptor<WishlistEntity> wishlistCaptor = ArgumentCaptor.forClass(WishlistEntity.class);
+        verify(wishlistRepository).save(wishlistCaptor.capture());
+        WishlistEntity saved = wishlistCaptor.getValue();
+        assertTrue(saved.getContent().contains("DETERMINISTIC FLYWAY COLLISION BRIEF"));
+        assertTrue(saved.getContent().contains("V20261129223435304__dispatch.sql"));
+        assertTrue(saved.getContent().contains("dispatch_attempt"));
+        assertTrue(saved.getContent().contains("src/test/java/com/eneik/SchemaContractTest.java"));
+        assertTrue(saved.getContent().contains("STRICTLY FORBIDDEN"));
+        assertTrue(saved.getAcceptanceCriteria().contains("without renaming to new versions"));
+        assertTrue(saved.getDod().contains("duplicate tables removed"));
+    }
+
     private ProjectEntity project(UUID id, String name, ProjectStatus status) {
         ProjectEntity project = new ProjectEntity();
         project.setId(id);
