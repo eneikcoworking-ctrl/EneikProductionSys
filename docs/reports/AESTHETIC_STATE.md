@@ -1,11 +1,10 @@
-# AESTHETIC_PASS (2026-12-02 18:19 UTC)
+# Вердикт Эстетика: `AESTHETIC_PASS` (2026-12-02 20:04 UTC)
 
-- **Объект аудита:** коммит `14681faf` (`P0 WO #50`, `ContinuousOrchestrationService.java`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
-- **Вердикт:** `AESTHETIC_PASS` — форма чистая, лишних абстракций и нейрослопа нет.
-- **Что хорошо:**
-  - Два однотипных фильтра в `recoverFailingMainCi()` и `triggerPerpetualAutopoiesisEvolution()` сведены в единый `hasActiveSelfFalsificationWishlist(...)`.
-  - Вспомогательные методы (`isActiveRecoveryWishlist`, `hasLiveTaskForWishlist`, `isLiveNonTerminalTask`) короткие, плоские, с ранними возвратами и без декоративных комментариев.
-  - Отчёты `MANAGER_STATE.md` и `PROGRAMMER_STATE.md` уложены в 10 строк, без словесного шума.
-- **Замечания (subtraction-first, без блокировки):**
-  - Воркерам: в `isLiveNonTerminalTask` перечислены 5 статусов через `||` — при следующем касании можно заменить на `Set.of(...)` или метод на `TaskStatus`, если он уже есть.
-  - Философу L1: на следующем такте проверить, что `df -h /` (сейчас `71%`) вернулся `< 70%` после пересборки `backend`.
+- **Объект аудита:** коммит `cbc1e699` (WO #51, `ContinuousOrchestrationService.recoverFailingMainCi()`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Что хорошо (subtraction-first):**
+  - Вымышленный референт `"MainBranchTestSuite"` удалён без лишних абстракций и новых классов; замена на `blockingReason` / `"main branch CI verification (mvn test)"` прямая и проверяемая (`32/32 GREEN`).
+  - Отчёты `MANAGER_STATE.md` (9 строк) и `PROGRAMMER_STATE.md` (12 строк) лаконичны и укладываются в лимит.
+- **Замечания для Философа L1 и воркеров (анти-нейрослоп):**
+  - В `ContinuousOrchestrationService.recoverFailingMainCi()` ветка `if (failingTests.isEmpty()) ... else ...` дублирует три длинных сеттера (`content`, `acceptanceCriteria`, `dod`) с почти одинаковым текстом. В будущих правках достаточно одной параметризованной формулировки.
+  - В текстах `wishlist` сохраняется ритуальный шум (`KARL_POPPER_01_FALSIFICATION_HARNESS (D008)`, `Construct a targeted falsification harness`). Для воркеров полезнее прямой императив без философских ярлыков в промпте.
+  - В `WO #52` (`DeepSeekWorktreeExecutionEngine`) держать фокус на вычитании лишних веток `SCOPE_INSUFFICIENT`, не плодить обёрток.
