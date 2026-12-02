@@ -1354,3 +1354,37 @@ rounded-2xl, чистая микро-граница, естественная м
        - (b) `Gate`: при `orchestrate` с 0 `queued` задач `ContinuousOrchestrationService` не вызывает `dispatchQueuedTasks` с пустой очередью и не роняет цикл исключением.
      - Прогнать релевантные тесты + `DennettAutonomyFalsificationTest` (`100% GREEN`).
   4. **Пересборка `backend` и фиксация:** `docker compose up -d --build backend`, проверка `/actuator/health -> UP` и логов `eneikproductionsys-backend-1` (нет цикла `Dismissed duplicate wishlist item ...` и `Failed to orchestrate MAIN_CI_RECOVERY wishlist`), коммит `fix(d002,d008): prevent merging pending/MAIN_CI_RECOVERY wishlists into decompositionRefused survivors` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+
+---
+
+## §49. P0 Work Order #47 (Следующий в очереди после WO #46 — `D003`/`D008` — Удаление хардкода тестов `knowledge-base-crie` из `ContinuousOrchestrationService.extractFailingMainCiTests` и зачистка мусорных вишлистов `eneik-factory-v2`, 2026-12-02 16:08 UTC)
+
+- **Основание (диагностика L1 `16:06 UTC`):**
+  - В `ContinuousOrchestrationService.java:1197-1201` и `:1228-1231` метод `extractFailingMainCiTests(...)` при пустом `target/surefire-reports` и отсутствии совпадений подставляет захардкоженные имена тестов чужого продукта `knowledge-base-crie` (`TelemetryMetricsServiceTest`, `InternalServiceTest`, `InternalServiceSanitizationTest`), а в `:1164` вшивает `(e.g. TelemetryMetricsService, InternalService)` в текст `MAIN_CI_RECOVERY`.
+  - В `eneikdru/eneik-factory-v2` (на `main`, run `46484109091`) этих классов нет, из-за чего воркеры получают ложную цель.
+  - В БД для `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) в `pending` висят мусорный чужой вишлист `7b50460f-235c-4949-951e-5a59aa32ade0` (`frontend/src/App.svelte`, `2026-08-22`) и отравленный `e72db828-7c5b-417d-bc2b-0e5303cd2ba5` (`TelemetryMetricsServiceTest, InternalServiceTest`).
+- **Философское основание (RAG):** `SOL_KRIPKE_01_RIGID_API_REFERENT` / `GARET_EVANS_01_RIGID_API_REFERENT` (`D003 Contract drift`), `KARL_POPPER_01_FALSIFICATION_HARNESS` (`D008 False green`).
+- **Обязательные изменения L2 (строго 1 механизм — `ContinuousOrchestrationService.extractFailingMainCiTests` + штатная API-зачистка вишлистов с `X-API-Key` из `.env`):**
+  1. Убрать хардкод `TelemetryMetricsServiceTest`, `InternalServiceTest`, `InternalServiceSanitizationTest` из `extractFailingMainCiTests` (`:1197-1201`, `:1228-1231`) и из шаблона `:1164`; извлекать реальные имена `*Test` из `blockingReason` (общий regex `\b[A-Z][A-Za-z0-9_]*Test\b`) и `surefire-reports`, при отсутствии — возвращать пустой список (`MainBranchTestSuite` в `failingSummary`).
+  2. Попперовский тест-заслон (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`): при отсутствии `TelemetryMetricsServiceTest` в `blockingReason` и пустом `surefire-reports` метод НЕ возвращает `TelemetryMetricsServiceTest` / `InternalServiceTest`.
+  3. Штатно через API (`PATCH /api/wishlist/{id}/dismiss` с `X-API-Key` из `.env`) перевести в `dismissed` мусорный `7b50460f-235c-4949-951e-5a59aa32ade0` и отравленный `e72db828-7c5b-417d-bc2b-0e5303cd2ba5` (без ручных правок репозитория продукта).
+  4. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP` и создание одного чистого `MAIN_CI_RECOVERY` без `TelemetryMetricsServiceTest`.
+  5. Коммит `fix(d003,d008): remove hardcoded foreign test names from extractFailingMainCiTests` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+
+---
+
+## §50. P0 Work Order #49 (`D003`/`D008` — Исправление приёма compiler-PR и маршрутизации ретраев для `DEEPSEEK_WORKTREE` в `JulesDispatchService`, 2026-12-02 16:48 UTC)
+
+- **Основание (живая диагностика рантайма `eneikproductionsys-backend-1`, GitHub API `eneikdru/eneik-factory-v2` и кода `EneikProductionSys`):**
+  - В `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) `MainHealthCircuitBreaker` держит `state=broken` (`main` красная, `reason=main_ci_red`), а `ContinuousOrchestrationService` ждёт компиляции `MAIN_CI_RECOVERY`-вишлиста `363a8612-403c-4b6e-b7e1-414e194223ef`.
+  - Воркер `DEEPSEEK_WORKTREE` (`DeepSeekWorktreeExecutionEngine.java:136`) создаёт `externalSessionId = "deepseek-<sessionUuid>"`, но ветку и PR открывает по `taskId`: `worker/<taskId>` (например, `worker/4806724e-38a3-437d-9ea3-0e86a72c3f8b`, PR `#1170` с валидным JSON `task-plan-*.json`, содержащим `"epics"`).
+  - В `JulesDispatchService.java:2843-2858` поиск PR идёт через `GitHubPullRequestService.findOpenPullRequestBySession` / `findMergedPullRequestBySession` только по `externalSessionId` (`sessionUuid`), не находит ветку `worker/<taskId>`, получает пустой `epics` и ложно бракует план как `EMPTY_COMPILER_ANSWER`.
+  - При отказе в `JulesDispatchService.java:2937-2938` проверяются только `"LOCAL_AGY"` и `"DEEPSEEK"`, но отсутствует `"DEEPSEEK_WORKTREE"`, из-за чего ретрай уходит во внешний Jules API (`Failed to send compiler-plan correction to Jules session`).
+- **Философское основание (RAG):** `GARET_EVANS_01_RIGID_API_REFERENT` / `ALFRED_TARSKIY_19_PERFORMATIVE_COMMIT` (`D003 Contract drift`), `KARL_POPPER_01_FALSIFICATION_HARNESS` (`D008 False green`).
+- **Обязательные изменения L2 (строго 1 механизм — `JulesDispatchService` для `DEEPSEEK_WORKTREE` compiler tasks):**
+  1. В `JulesDispatchService` (`:2843-2858`) добавить fallback-поиск open/merged PR по `compilerTask.getId()` (`worker/<taskId>`) для суверенных воркеров (`DEEPSEEK_WORKTREE`, `LOCAL_AGY`, `DEEPSEEK`), когда поиск по `externalSessionId` вернул `Optional.empty()`.
+  2. В `JulesDispatchService` (`:2937-2938` и смежных проверках суверенных движков в том же методе) включить `"DEEPSEEK_WORKTREE"` в ветку суверенного ре-кью (закрытие PR, `closeSessionAsNoCode`, `releaseClaimToQueue`), чтобы ретрай никогда не уходил во внешний Jules API.
+  3. Попперовский тест-заслон (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`): воспроизвести `DEEPSEEK_WORKTREE` compiler task с `externalSessionId = "deepseek-..."` и PR на ветке `worker/<taskId>` (содержит валидный `epics`), подтвердить, что план принимается (не `EMPTY_COMPILER_ANSWER`), и при отклонении плана `"DEEPSEEK_WORKTREE"` уходит в суверенный ре-кью без вызова `julesApiClient.sendMessage`.
+  4. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP`, коммит `fix(d003,d008): support DEEPSEEK_WORKTREE task branch PR lookup and retry routing` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
