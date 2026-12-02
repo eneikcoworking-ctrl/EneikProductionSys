@@ -4476,7 +4476,8 @@ public class JulesDispatchService {
 
         String effectivePrUrl = (prUrl != null && !prUrl.isBlank()) ? prUrl : implementerSession.getPrUrl();
         if (effectivePrUrl == null || effectivePrUrl.isBlank()) {
-            effectivePrUrl = "https://github.com/" + originalTask.getProject().getRepositoryName() + "/pull/mock-" + originalTaskId;
+            failMissingPrUrlInReview(originalTask, implementerSession, "Sovereign PR review");
+            return;
         }
 
         if (isSubstantiatedBlockVerdict(verdict)) {
@@ -4542,6 +4543,35 @@ public class JulesDispatchService {
                     originalTaskId, concern.text());
             persistReviewConcern(originalTask, concern);
         }
+    }
+
+    /**
+     * D010/D002 fail-closed guard: when a review verdict arrives for an implementer session without
+     * a real PR URL, never fabricate a synthetic /pull/mock-&lt;taskId&gt; URL or promote the task
+     * to {@link TaskStatus#review}. Marks the implementer session as {@code pr_creation_failed} and
+     * blocks the original task for honest recovery.
+     */
+    private void failMissingPrUrlInReview(TaskEntity originalTask,
+                                          JulesSessionEntity implementerSession,
+                                          String reviewContext) {
+        Instant now = Instant.now();
+        String reason = reviewContext + ": implementer session " + implementerSession.getId()
+                + " has no real PR URL (D010 fail-closed: synthetic mock PR URL forbidden)";
+        implementerSession.setStatus("pr_creation_failed");
+        implementerSession.setClosedAt(now);
+        implementerSession.setUpdatedAt(now);
+        implementerSession.setClosureReason(reason);
+        julesSessionRepository.save(implementerSession);
+
+        if (!originalTask.isTerminal()) {
+            originalTask.setStatus(TaskStatus.blocked);
+        }
+        originalTask.setJulesDispatchStatus(reason);
+        projectFlowService.clearReviewFallbackNullVerdictRetries(originalTask);
+        taskRepository.save(originalTask);
+
+        log.error("{}: task {} implementer session {} has no real PR URL; marked pr_creation_failed and blocked task.",
+                reviewContext, originalTask.getId(), implementerSession.getId());
     }
 
     private static final java.util.Set<String> RECOGNIZED_VERDICTS = java.util.Set.of("approve", "block", "reject");
@@ -4621,7 +4651,7 @@ public class JulesDispatchService {
      * pipeline the primary Gemini path uses, and records every concern as a non-blocking follow-up
      * wishlist item instead of stopping the work.
      */
-    private void completeReviewerFallback(JulesSessionEntity session, TaskEntity reviewTask) {
+    void completeReviewerFallback(JulesSessionEntity session, TaskEntity reviewTask) {
         List<UUID> originalTaskIds = projectFlowService.reviewFallbackTargetTaskIds(reviewTask);
         String verdictPath = projectFlowService.reviewFallbackVerdictPath(reviewTask);
 
@@ -4741,7 +4771,8 @@ public class JulesDispatchService {
 
         String prUrl = implementerSession.getPrUrl();
         if (prUrl == null || prUrl.isBlank()) {
-            prUrl = "https://github.com/" + originalTask.getProject().getRepositoryName() + "/pull/mock-" + originalTaskId;
+            failMissingPrUrlInReview(originalTask, implementerSession, "PR review fallback");
+            return;
         }
 
         boolean blocked = "block".equalsIgnoreCase(verdict.verdict())

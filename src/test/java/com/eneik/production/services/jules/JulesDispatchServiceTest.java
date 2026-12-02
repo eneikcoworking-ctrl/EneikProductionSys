@@ -33,6 +33,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -60,6 +61,7 @@ class JulesDispatchServiceTest {
     private com.eneik.production.services.PersistentWorkerSessionService persistentWorkerSessionService;
     private com.eneik.production.services.FalsificationCycleService falsificationCycleService;
     private com.eneik.production.services.monitor.SystemProgressTracker systemProgressTracker;
+    private com.eneik.production.services.monitor.PrReviewPipelineService prReviewPipelineService;
     private JulesDispatchService julesDispatchService;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -74,7 +76,7 @@ class JulesDispatchServiceTest {
         taskRepository = mock(TaskRepository.class);
         claimService = mock(com.eneik.production.services.ClaimService.class);
         roleCapabilityLoader = mock(com.eneik.production.services.RoleCapabilityLoader.class);
-        com.eneik.production.services.monitor.PrReviewPipelineService prReviewPipelineService = mock(com.eneik.production.services.monitor.PrReviewPipelineService.class);
+        prReviewPipelineService = mock(com.eneik.production.services.monitor.PrReviewPipelineService.class);
         mlPredictionServiceClient = mock(com.eneik.production.services.MLPredictionServiceClient.class);
         roleRepository = mock(com.eneik.production.repositories.RoleRepository.class);
         com.eneik.production.repositories.TaskConflictRepository taskConflictRepository = mock(com.eneik.production.repositories.TaskConflictRepository.class);
@@ -4090,5 +4092,109 @@ class JulesDispatchServiceTest {
         verify(gitHubPullRequestService).fetchDiffText(project, 103);
         verify(judgmentClient).judgeAsText(anyString(), anyString());
         assertEquals(TaskStatus.review, verifiedTask.getStatus());
+    }
+
+    @Test
+    void applySovereignReviewVerdictToTaskFailsClosedWhenPrUrlMissing() {
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setRepositoryName("org/repo");
+
+        UUID originalTaskId = UUID.randomUUID();
+        TaskEntity originalTask = new TaskEntity();
+        originalTask.setId(originalTaskId);
+        originalTask.setProject(project);
+        originalTask.setStatus(TaskStatus.pending_review);
+        originalTask.setQualityGatePassed(true);
+
+        JulesSessionEntity implementerSession = new JulesSessionEntity();
+        implementerSession.setId(UUID.randomUUID());
+        implementerSession.setTaskId(originalTaskId);
+        implementerSession.setStatus("pr_opened");
+        implementerSession.setPrUrl(null);
+
+        when(taskRepository.findById(originalTaskId)).thenReturn(Optional.of(originalTask));
+        when(julesSessionRepository.findByTaskId(originalTaskId)).thenReturn(List.of(implementerSession));
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(julesSessionRepository.save(any(JulesSessionEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        JulesDispatchService.ReviewVerdictEntry approve =
+                new JulesDispatchService.ReviewVerdictEntry(0, "approve", "", List.of());
+
+        julesDispatchService.applySovereignReviewVerdictToTask(originalTask, "   ", approve, "success", null);
+
+        verify(prReviewPipelineService, never()).onPrOpened(anyString(), any(), any());
+        assertEquals("pr_creation_failed", implementerSession.getStatus());
+        assertNotNull(implementerSession.getClosedAt());
+        assertNotNull(implementerSession.getUpdatedAt());
+        assertNotNull(implementerSession.getClosureReason());
+        assertTrue(implementerSession.getPrUrl() == null || !implementerSession.getPrUrl().contains("/pull/mock-"));
+        assertEquals(TaskStatus.blocked, originalTask.getStatus());
+        assertNotEquals(TaskStatus.review, originalTask.getStatus());
+        verify(projectFlowService).clearReviewFallbackNullVerdictRetries(originalTask);
+        verify(julesSessionRepository).save(implementerSession);
+        verify(taskRepository).save(originalTask);
+    }
+
+    @Test
+    void completeReviewerFallbackFailsClosedWhenImplementerPrUrlMissing() {
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setRepositoryName("org/repo");
+
+        UUID originalTaskId = UUID.randomUUID();
+        TaskEntity originalTask = new TaskEntity();
+        originalTask.setId(originalTaskId);
+        originalTask.setProject(project);
+        originalTask.setStatus(TaskStatus.pending_review);
+        originalTask.setQualityGatePassed(true);
+
+        JulesSessionEntity implementerSession = new JulesSessionEntity();
+        implementerSession.setId(UUID.randomUUID());
+        implementerSession.setTaskId(originalTaskId);
+        implementerSession.setStatus("pr_opened");
+        implementerSession.setPrUrl("   ");
+
+        TaskEntity reviewTask = new TaskEntity();
+        reviewTask.setId(UUID.randomUUID());
+        reviewTask.setProject(project);
+        reviewTask.setStatus(TaskStatus.claimed);
+
+        JulesSessionEntity reviewSession = new JulesSessionEntity();
+        reviewSession.setId(UUID.randomUUID());
+        reviewSession.setTaskId(reviewTask.getId());
+        reviewSession.setExternalSessionId("reviewer-session-1");
+        reviewSession.setStatus("pr_opened");
+
+        com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest verdictPr =
+                new com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/org/repo/pull/77", 77, "Review verdict", "review-branch",
+                "bot", false, "main", false, Instant.now());
+
+        when(projectFlowService.reviewFallbackTargetTaskIds(reviewTask)).thenReturn(List.of(originalTaskId));
+        when(projectFlowService.reviewFallbackVerdictPath(reviewTask)).thenReturn("reviews/verdict.json");
+        when(claimService.hasActiveClaim(reviewTask.getId())).thenReturn(true);
+        when(gitHubPullRequestService.findOpenPullRequestBySession(project, "reviewer-session-1"))
+                .thenReturn(Optional.of(verdictPr));
+        when(gitHubPullRequestService.fetchFileContent(project, "review-branch", "reviews/verdict.json"))
+                .thenReturn(Optional.of("{\"verdicts\":[{\"sourceIndex\":0,\"verdict\":\"approve\",\"criticalReason\":\"\",\"concerns\":[]}]}"));
+        when(taskRepository.findById(originalTaskId)).thenReturn(Optional.of(originalTask));
+        when(julesSessionRepository.findByTaskId(originalTaskId)).thenReturn(List.of(implementerSession));
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(julesSessionRepository.save(any(JulesSessionEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        julesDispatchService.completeReviewerFallback(reviewSession, reviewTask);
+
+        verify(prReviewPipelineService, never()).onPrOpened(anyString(), any(), any());
+        assertEquals("pr_creation_failed", implementerSession.getStatus());
+        assertNotNull(implementerSession.getClosedAt());
+        assertNotNull(implementerSession.getUpdatedAt());
+        assertNotNull(implementerSession.getClosureReason());
+        assertTrue(implementerSession.getPrUrl() == null || !implementerSession.getPrUrl().contains("/pull/mock-"));
+        assertEquals(TaskStatus.blocked, originalTask.getStatus());
+        assertNotEquals(TaskStatus.review, originalTask.getStatus());
+        verify(projectFlowService).clearReviewFallbackNullVerdictRetries(originalTask);
+        verify(julesSessionRepository).save(implementerSession);
+        verify(taskRepository).save(originalTask);
     }
 }
