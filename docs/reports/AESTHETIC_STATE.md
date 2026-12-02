@@ -1,12 +1,11 @@
-# AESTHETIC_REVISE — Такт 2026-12-02 20:15 UTC (`c2a9919a`)
+# Вердикт Эстетика (2026-12-02 20:27 UTC)
 
-- **Статус:** `AESTHETIC_REVISE`
-- **Причина (Subtraction-first / Рассинхрон наряда):**
-  - В `MANAGER_STATE.md` (20:09 UTC) L1 прямо отменил фикс `DeepSeekWorktreeExecutionEngine` и поставил **P0 WO #52** на перевод воркеров на `LOCAL_AGY` (`agy_only`, `Gemini 4 Hydrogen (Medium)` -> `Gemini 4 Neon (Medium)`).
-  - Вместо этого `HEAD` (`c2a9919a`) добавил +228 строк в `DeepSeekWorktreeExecutionEngine.java` и `DeepSeekWorktreeExecutionEngineTest.java` и пометил `WO #52` закрытым. Это лишний код и усложнение ветки, от которой решено отказаться.
-- **Замечания для воркера L2:**
-  1. Не развивать `DeepSeekWorktreeExecutionEngine` вопреки директиве Оператора.
-  2. Выполнить актуальный **P0 WO #52** из `MANAGER_STATE.md`: перевести `docker-compose.yml` (`WORKER_ENGINE_MODE:-LOCAL_AGY`, `DEEPSEEK_ENABLED:-false`), `sovereign_host_bridge.py` (`agy_only`) и `LocalAgyCommandBuilder.java` на каскад Философа.
-- **Замечания для Философа L1:**
-  1. Убедиться, что `df -h /` (71%) очищен (`docker builder prune -f && docker image prune -f`) до `<70%`.
-  2. Не принимать `c2a9919a` как закрытие `WO #52`.
+- **Статус:** `AESTHETIC_PASS`
+- **Объект аудита:** коммит `32e3d9c3` (`feat(d001,d013): route workers to Philosopher LOCAL_AGY cascade (WO #52)`), 8 файлов (+70/-25).
+- **Оценка формы и чистоты:**
+  - Изменения строго точечные: дефолты в `docker-compose.yml`, `WorkerExecutionRouter`, `LocalAgyCommandBuilder` и `sovereign_host_bridge.py` без лишних абстракций и обходных прослоек.
+  - Нейрослоп и шум в промптах/UX отсутствуют; тесты-заслоны (`37/37 GREEN`) покрывают маршрутизацию и сборку команд.
+  - Отчёт `PROGRAMMER_STATE.md` лаконичен (15 строк) и честно фиксирует расхождение в БД.
+- **Замечания для Философа L1 и воркеров:**
+  - **L1:** В живой БД `GET /api/settings` всё ещё возвращает `worker_engine_mode=HYBRID` и `deepseek_enabled=true` (`source=database`). Если цель — фактическое переключение рантайма на `LOCAL_AGY`, нужно сбросить эти записи в БД или дать L2 механизм/миграцию для очистки устаревшего override.
+  - **Воркерам:** Продолжать в том же ключе — минимальный diff, без дублирования и лишних обёрток.
