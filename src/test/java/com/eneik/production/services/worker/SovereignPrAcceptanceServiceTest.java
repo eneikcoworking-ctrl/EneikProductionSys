@@ -162,6 +162,34 @@ class SovereignPrAcceptanceServiceTest {
     }
 
     @Test
+    @DisplayName("P0-A: pr_opened with severeTestPassed=true promotes qualityGatePassed=true and transitions queued/claimed task to pending_review without failing session")
+    void severeTestPassedPromotesQualityGateAndTransitionsToPendingReview() {
+        TaskEntity task = createClaimedTask(false);
+        JulesSessionEntity session = createSession(task.getId(), "https://github.com/owner/repo/pull/1236");
+        session.setSevereTestPassed(Boolean.TRUE);
+
+        when(taskRepository.findById(task.getId())).thenReturn(Optional.of(task));
+        when(claimService.hasActiveClaim(task.getId())).thenReturn(true);
+        // Simulate ClaimService.complete -> GateOrchestrator failing metadata/QA gate and reverting task to queued
+        doAnswer(inv -> {
+            task.setQualityGatePassed(false);
+            task.setStatus(TaskStatus.queued);
+            return null;
+        }).when(claimService).complete(task.getId());
+
+        acceptanceService.acceptPrOpened(
+                session,
+                tid -> fail("requeueUnverifiedTask must not be called when severeTestPassed=true"),
+                (t, s, u) -> fail("chaotic callback must not be called for non-chaotic task"));
+
+        assertTrue(task.isQualityGatePassed(), "qualityGatePassed must be promoted to true after Popper Severe Test PASSED");
+        assertEquals(TaskStatus.pending_review, task.getStatus(), "Task must advance to pending_review instead of staying queued");
+        assertEquals("pr_opened", session.getStatus(), "Session must not be marked failed when severeTestPassed=true");
+        verify(taskRepository, atLeastOnce()).save(task);
+        verify(sessionRepository, never()).save(argThat(s -> "failed".equals(s.getStatus())));
+    }
+
+    @Test
     @DisplayName("Chaotic domain with valid prUrl invokes immediate review callback with real URL")
     void chaoticDomainInvokesImmediateReviewCallbackWithRealUrl() {
         TaskEntity task = createClaimedTask(true);

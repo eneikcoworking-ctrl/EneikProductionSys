@@ -174,6 +174,12 @@ public class SovereignPrAcceptanceService {
         }
 
         TaskEntity refreshedTask = taskRepository.findById(taskId).orElse(task);
+        if (!refreshedTask.isQualityGatePassed() && Boolean.TRUE.equals(session.getSevereTestPassed())) {
+            log.info("Task {} (session {}) passed Popper Severe Test with real PR {}; promoting qualityGatePassed=true.",
+                    refreshedTask.getId(), session.getId(), prUrl);
+            refreshedTask.setQualityGatePassed(true);
+            refreshedTask = taskRepository.save(refreshedTask);
+        }
         if (!refreshedTask.isQualityGatePassed()) {
             if (!"failed".equals(session.getStatus())) {
                 session.setStatus("failed");

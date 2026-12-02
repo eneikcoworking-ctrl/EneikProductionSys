@@ -1,15 +1,10 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 20:26 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 21:01 UTC)
 
-- **Закрыто — P0 WO #52 (`D001`/`D003`/`D013`, перевод воркеров на каскад Философа `LOCAL_AGY`):**
-  - `docker-compose.yml`: дефолты переключены на `WORKER_ENGINE_MODE:-LOCAL_AGY` и `DEEPSEEK_ENABLED:-false`.
-  - `WorkerExecutionRouter.resolveEngineMode()`: дефолтный fallback без настройки в БД/env переключён на `WorkerEngineType.LOCAL_AGY`.
-  - `scripts/sovereign_host_bridge.py`: дефолт `SOVEREIGN_BRIDGE_PROVIDER` переключён с `"deepseek_first"` на `"agy_only"` (`Gemini 4 Hydrogen (Medium)` -> `Gemini 4 Neon (Medium)`).
-  - `LocalAgyCommandBuilder.java`: `DEFAULT_FLASH_MODEL = "Gemini 4 Hydrogen (Medium)"`, `DEFAULT_PRO_MODEL = "Gemini 4 Neon (Medium)"`.
-  - Выкат: `docker compose up -d --build backend` выполнен (`localhost:8080/actuator/health -> UP`), `eneik-sovereign-bridge.service` перезапущен (`active`).
-  - Примечание по БД: `GET /api/settings` показывает `worker_engine_mode=HYBRID` и `deepseek_enabled=true` с `source=database`; `PUT /api/settings` требует операторский ключ (`401 UNAUTHORIZED`).
+- **Закрыто — P0 WO #53, Такт 1 (P0-A, `D002`/`D003`, разблокировка PR `LOCAL_AGY`):**
+  - `SovereignPrAcceptanceService.acceptImplementerPr()`: при `!refreshedTask.isQualityGatePassed() && Boolean.TRUE.equals(session.getSevereTestPassed())` (реальный PR после `Popper Severe Test PASSED`) промоутит `qualityGatePassed = true`, сохраняет задачу и переводит её в `pending_review` (или `chaoticReviewCallback`) вместо сброса сессии в `failed` и оставления задачи в `queued`.
+  - Выкат: `docker compose up -d --build backend` выполнен, контейнер пересобран и запущен.
 - **Тесты-заслоны (`100% GREEN`):**
-  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=WorkerExecutionRouterTest,LocalAgyCommandBuilderTest,CynefinModelRoutingTest,DennettAutonomyFalsificationTest`): **`37/37 GREEN`** (`Failures: 0, Errors: 0, Skipped: 0`).
-  - `python3 -m py_compile scripts/sovereign_host_bridge.py`: `OK`.
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=SovereignPrAcceptanceServiceTest,LocalAgyWorktreeExecutionEngineTest,DennettAutonomyFalsificationTest`): **`22/22 GREEN`** (`Failures: 0, Errors: 0, Skipped: 0`), включая новый фальсифицирующий тест `severeTestPassedPromotesQualityGateAndTransitionsToPendingReview`.
 - **Очередь:**
-  - [x] **P0 WO #50, WO #51, WO #52** — закрыты.
-  - [ ] **Следующий такт:** ожидание нового наряда L1 в `docs/reports/MANAGER_STATE.md`.
+  - [x] **P0 WO #53 — Такт 1 (P0-A)** — закрыт.
+  - [ ] **Следующий такт:** **P0 WO #53 — Такт 2 (P0-B, анти-дубликат `MAIN_CI_RECOVERY` в `ContinuousOrchestrationService`)**.
