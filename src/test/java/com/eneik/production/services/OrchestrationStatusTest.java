@@ -34,10 +34,15 @@ public class OrchestrationStatusTest {
         org.mockito.Mockito.when(localAgyWorktreeExecutionEngine.dispatch(
                         org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
                         org.mockito.ArgumentMatchers.any()))
-                .thenReturn(com.eneik.production.services.worker.WorkerDispatchResult.ok(
-                        java.util.UUID.randomUUID(), "agy-lifecycle-session",
-                        com.eneik.production.services.worker.WorkerEngineType.LOCAL_AGY, null));
+                .thenAnswer(invocation -> {
+                    UUID existingSessionId = invocation.getArgument(3);
+                    UUID sessionId = existingSessionId != null ? existingSessionId : java.util.UUID.randomUUID();
+                    return com.eneik.production.services.worker.WorkerDispatchResult.ok(
+                            sessionId, "agy-lifecycle-session",
+                            com.eneik.production.services.worker.WorkerEngineType.LOCAL_AGY, null);
+                });
     }
 
     @Autowired

@@ -305,7 +305,7 @@ class JulesDispatchServiceFalsificationTest {
 
                     @Override
                     public com.eneik.production.services.worker.WorkerDispatchResult dispatch(
-                            TaskEntity t, AccountEntity a, String m) {
+                            TaskEntity t, AccountEntity a, String m, UUID existingSessionId) {
                         fallbackStarted.countDown();
                         try {
                             allowWorkerFinish.await(5, java.util.concurrent.TimeUnit.SECONDS);
