@@ -1065,9 +1065,26 @@ class ContinuousOrchestrationServiceTest {
         ArgumentCaptor<WishlistEntity> wishlistCaptor = ArgumentCaptor.forClass(WishlistEntity.class);
         verify(wishlistRepository).save(wishlistCaptor.capture());
         WishlistEntity genericSaved = wishlistCaptor.getValue();
-        assertTrue(genericSaved.getContent().contains("MainBranchTestSuite"));
+        assertTrue(genericSaved.getContent().contains("Main branch CI is failing"));
+        assertTrue(genericSaved.getContent().contains("mvn test"));
+        assertFalse(genericSaved.getContent().contains("MainBranchTestSuite"));
+        assertFalse(genericSaved.getJtbd().contains("MainBranchTestSuite"));
+        assertFalse(genericSaved.getAcceptanceCriteria().contains("MainBranchTestSuite"));
+        assertFalse(genericSaved.getDod().contains("MainBranchTestSuite"));
         assertFalse(genericSaved.getContent().contains("TelemetryMetricsService"));
         assertFalse(genericSaved.getContent().contains("InternalService"));
+
+        // Case 1b: blockingReason is blank -> neutral mvn test fallback without MainBranchTestSuite
+        when(spine.blockingReason()).thenReturn("   ");
+        ContinuousOrchestrationService.MainCiRecoveryResult blankReasonResult = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("TRIGGERED", blankReasonResult.status());
+        assertTrue(blankReasonResult.failingTests().isEmpty());
+        verify(wishlistRepository, times(2)).save(wishlistCaptor.capture());
+        WishlistEntity blankSaved = wishlistCaptor.getValue();
+        assertTrue(blankSaved.getContent().contains("main branch CI verification (mvn test)"));
+        assertFalse(blankSaved.getContent().contains("MainBranchTestSuite"));
+        assertFalse(blankSaved.getAcceptanceCriteria().contains("MainBranchTestSuite"));
+        assertFalse(blankSaved.getDod().contains("MainBranchTestSuite"));
 
         // Case 2: blockingReason names actual project tests
         when(spine.blockingReason()).thenReturn("WorkflowRunTest=failure, SecurityGateTest=failure");

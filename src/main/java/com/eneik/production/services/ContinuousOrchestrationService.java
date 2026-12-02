@@ -1112,7 +1112,13 @@ public class ContinuousOrchestrationService {
 
         // 1. Identify failing tests from evidence, check-runs, or surefire reports
         List<String> failingTests = extractFailingMainCiTests(project, flowSnapshot);
-        String failingSummary = failingTests.isEmpty() ? "MainBranchTestSuite" : String.join(", ", failingTests);
+        String blockingReason = (flowSnapshot != null && flowSnapshot.snapshot() != null
+                && flowSnapshot.snapshot().blockingReason() != null)
+                ? flowSnapshot.snapshot().blockingReason().trim()
+                : "";
+        String failingSummary = !failingTests.isEmpty()
+                ? String.join(", ", failingTests)
+                : (!blockingReason.isEmpty() ? blockingReason : "main branch CI verification (mvn test)");
 
         // 2. Check if a recovery task or wishlist is already in progress
         List<TaskEntity> recentTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
@@ -1162,16 +1168,29 @@ public class ContinuousOrchestrationService {
         wishlist.setLeanValue(com.eneik.production.models.persistence.LeanValue.essential);
         wishlist.setSixSigmaMetric("falsification_run_rate");
         wishlist.setCynefinDomain("clear");
-        wishlist.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing due to tests: "
-                + failingSummary + ". Construct a targeted falsification harness, repair test assertions and "
-                + "underlying services, verify clean in Docker Maven, "
-                + "and restore main branch CI to green.");
         wishlist.setJtbd("When main branch CI fails, I want automated targeted recovery tasks created and dispatched, "
                 + "so that the factory safely unblocks BLOCKED_BY_MAIN_CI without manual operator intervention.");
-        wishlist.setAcceptanceCriteria("Given failing tests on main branch (" + failingSummary + "), "
-                + "When targeted recovery is executed and verified by LocalVerificationRunner, "
-                + "Then all tests pass and main branch CI returns to success.");
-        wishlist.setDod("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): 100% of failing main branch tests (" + failingSummary + ") pass cleanly; zero failures on main CI.");
+        if (failingTests.isEmpty()) {
+            wishlist.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing ("
+                    + failingSummary + "). Diagnose and repair existing failing tests or build errors in the "
+                    + "repository using mvn test (do not invent non-existent test classes), repair underlying "
+                    + "services and assertions, verify clean in Docker Maven, and restore main branch CI to green.");
+            wishlist.setAcceptanceCriteria("Given main branch CI failure (" + failingSummary + "), "
+                    + "When existing tests and build are diagnosed and repaired (mvn test) and verified by "
+                    + "LocalVerificationRunner, Then all tests pass and main branch CI returns to success.");
+            wishlist.setDod("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): 100% of existing main branch tests "
+                    + "pass cleanly (mvn test; resolved: " + failingSummary + "); zero failures on main CI.");
+        } else {
+            wishlist.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing due to tests: "
+                    + failingSummary + ". Construct a targeted falsification harness, repair existing test assertions "
+                    + "and underlying services, verify clean in Docker Maven (mvn test), "
+                    + "and restore main branch CI to green.");
+            wishlist.setAcceptanceCriteria("Given failing tests on main branch (" + failingSummary + "), "
+                    + "When targeted recovery is executed and verified by LocalVerificationRunner, "
+                    + "Then all tests pass and main branch CI returns to success.");
+            wishlist.setDod("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): 100% of failing main branch tests ("
+                    + failingSummary + ") pass cleanly (mvn test); zero failures on main CI.");
+        }
 
         wishlistRepository.save(wishlist);
         log.warn("Popper D008: Created targeted MAIN_CI_RECOVERY wishlist {} for project {} (failing: {})",
