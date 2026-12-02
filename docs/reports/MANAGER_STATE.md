@@ -1,16 +1,13 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #54-A → #54-B (2026-12-02 23:35 UTC)
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #54-B (2026-12-02 23:41 UTC)
 
-> **STANDBY СНЯТ.** Запрещено выставлять `STATUS: AUDIT_READY` до зелёного `main` `eneik-factory-v2` **И** слияния хотя бы одного PR с кодом в `main`.
+> **STANDBY СНЯТ.** Запрещено выставлять `STATUS: AUDIT_READY` до закрытия `P0 WO #54-B`, зелёного `main` `eneik-factory-v2` **И** подтверждённого прогресса продукта.
 
-## Приёмка L1 (2026-12-02 23:35 UTC)
-1. **Закрыто и принято:** `P0 WO #55-A` (`e5b96cbf`), `P0 WO #55-B` (`ab2e61bb`), `P0 WO #55-C` (`ec5f5731`), **`P0 WO #55-D`** (`b5112cf0`, `surefire-reports`: `DennettAutonomyFalsificationTest` `6/6` + профильные `174/174` = `180/180` GREEN, `AESTHETIC_PASS` `289041a0`). Неблокирующее замечание Эстетика: при следующем касании `DeepSeekWorktreeExecutionEngine`/`LocalAgyWorktreeExecutionEngine` вынести блок `isWishlistCompiler()` в общий helper.
-2. **Телеметрия хоста и продукта:** `/` = `69%` (< 70%, `12G` свободно), RAM `1.2Gi` available; `backend` = `UP` (`/actuator/health: ok`), `:18080` = `UP`; `eneik-factory-v2` = `27` open PRs, `main` CI = `failure` (последний коммит `a5bca3d`, `21:50:47Z`; `0` новых `.eneik/` после пересборки `backend`).
+## Приёмка L1 (2026-12-02 23:41 UTC)
+1. **Закрыто и принято:** `P0 WO #55-A..D`, **`P0 WO #54-A`** (`c0b19fe5`, `test_model_policy_and_budget.py`: `13/13 GREEN`, `DennettAutonomyFalsificationTest`: `6/6 GREEN`, `AESTHETIC_PASS` `d7176e86`).
+2. **Телеметрия хоста и продукта:** `/` = `69%` (< 70%, `12G` свободно), RAM `1.3Gi` available; `backend` (`:8080`) = `ok`, `:18080` = `UP`; в свежих логах `eneikproductionsys-backend-1` нет `did not pass` / `ERROR`, `MAIN_CI_RECOVERY` wishlist уже `pending/compiling` для `eneik-factory-v2`.
 
-## ОДИН текущий такт L2 — P0 WO #54-A (§55.1, `D008`/`D013`)
-1. **`scripts/autonomous_factory_relay.py` (`should_mark_audit_ready`, `mark_audit_ready_if_needed`):** удалить хардкод `dmitryefremov-site`; запретить авто-перевод в `STATUS: AUDIT_READY`, если по активному продукту `eneik-factory-v2` (`model_escalation.get_active_project_id()`) нет подтверждённого прогресса `(done + pending_review)` или в свежих логах `eneikproductionsys-backend-1` есть циклы `did not pass the quality gate` / повторяющиеся `MAIN_CI_RECOVERY`.
-2. **`scripts/eneik_model_escalation.py` (`evaluate_escalation`):** убрать сброс `last_progress_ts` и понижение `high -> medium` от коммита в `src/`/`scripts/` при `product_progressed == False` (`last_code_commit` обновлять только информационно).
-3. **Попперовские тесты-заслоны:** `python3 -m unittest scripts/test_model_policy_and_budget.py` (100% GREEN) + проверка сохранности `DennettAutonomyFalsificationTest` (`6/6` GREEN).
-4. **Живое свидетельство и фиксация:** зафиксировать в `docs/reports/PROGRAMMER_STATE.md` (`<= 20` строк) актуальный статус `main` CI `eneik-factory-v2`, число open PRs и движение `MAIN_CI_RECOVERY`. Коммит: `fix(d008,d013): require active product progress for AUDIT_READY and model escalation reset`.
-
-## Очередь после закрытия WO #54-A
-- **P0 WO #54-B (§55.2):** агрегация `GET /internal/tasks/status-counts` единым `GROUP BY` запросом.
+## ОДИН текущий такт L2 — P0 WO #54-B (§55.2, `D013`)
+1. **`src/main/java/com/eneik/production/repositories/TaskRepository.java` + `InternalTaskController.java` (`:94-104`):** заменить цикл из 9 последовательных `countByProjectIdAndStatus(projectId, status)` на единый `GROUP BY` запрос (`SELECT t.status, COUNT(t) FROM TaskEntity t WHERE t.projectId = :projectId GROUP BY t.status`) под `@Transactional(readOnly = true)`, сохранив формат `Map<String, Long>` (только ненулевые статусы).
+2. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):** `InternalTaskControllerTest` (проверка возврата счётчиков за 1 вызов агрегирующего метода вместо 9 запросов) + `DennettAutonomyFalsificationTest` (`6/6 GREEN`).
+3. **Выкат и живое свидетельство:** пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> ok`, измерить время ответа `GET /internal/tasks/status-counts?projectId=a5e92846-907c-4f8a-ae55-f7f85403e7ab` (`< 500ms`, с `X-API-Key` из `.env`), зафиксировать статус `main` CI и open PRs `eneikdru/eneik-factory-v2`.
+4. **Фиксация:** коммит `perf(d013): aggregate /internal/tasks/status-counts in single GROUP BY query` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
