@@ -1425,6 +1425,23 @@ rounded-2xl, чистая микро-граница, естественная м
   2. Обогатить `extractFailingMainCiTests` / описание `MAIN_CI_RECOVERY` wishlist так, чтобы в постановке явно требовалась диагностика и починка **существующих** тестов/сборки (`mvn test`) без требования несуществующего `MainBranchTestSuite.java`.
   3. Попперовский тест-заслон (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `ContinuousOrchestrationServiceTest`): воспроизвести `recoverFailingMainCi()` при `isRed=true` и пустом `failingTests` и подтвердить, что созданный `MAIN_CI_RECOVERY` wishlist **не содержит** строку `"MainBranchTestSuite"` ни в `title`, ни в `description`.
   4. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP`, коммит `fix(d001,d003,d008): remove fictional MainBranchTestSuite referent from ContinuousOrchestrationService` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
-- **Следующий кандидат после WO #51:** `WO #52` (`DeepSeekWorktreeExecutionEngine` — обработка смешанного `SCOPE_INSUFFICIENT` с existing + greenfield файлами, если останется актуальным после снятия `MainBranchTestSuite`).
+- **Следующий кандидат после WO #51:** `WO #52` (`DeepSeekWorktreeExecutionEngine` — обработка смешанного `SCOPE_INSUFFICIENT` с existing + greenfield файлами, если останется актуальным после снятия `MainBranchTestSuite`). — **WO #51 ПРИНЯТО L1 (`cbc1e699`, `AESTHETIC_PASS`, 2026-12-02 20:07 UTC).**
+
+
+---
+
+## §53. P0 Work Order #52 (`D002`/`D008`/`D013` — Устранение провала смешанного `SCOPE_INSUFFICIENT` в `DeepSeekWorktreeExecutionEngine`, 2026-12-02 20:07 UTC)
+
+- **Основание (живые логи `eneikproductionsys-backend-1`, `20:04:34Z`, задача `a017a1ab-7631-4b7b-8170-e8a483b155b4`):**
+  - Когда воркер `DeepSeekWorktreeExecutionEngine` получает `SCOPE_INSUFFICIENT` со **смешанным** списком `missingFiles` (одновременно существующие в `repoFiles` и новые same-stack greenfield-файлы), на draft #1 срабатывает ветка read-only context expansion (`contextExpansionUsed = true`, [DeepSeekWorktreeExecutionEngine.java:221-242](file:///opt/EneikProductionSys/src/main/java/com/eneik/production/services/worker/DeepSeekWorktreeExecutionEngine.java#L221-L242)).
+  - На draft #2 (если воркер повторяет смешанный список) ветка greenfield retry ([DeepSeekWorktreeExecutionEngine.java:246](file:///opt/EneikProductionSys/src/main/java/com/eneik/production/services/worker/DeepSeekWorktreeExecutionEngine.java#L246)) требует `allMissingNonExistent == true`, из-за чего она **пропускается**, и задача немедленно умирает в `SCOPE_INSUFFICIENT` → `blocked (NEEDS_RECOMPILATION)`.
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` / `GILBERT_RAYL_03_CATEGORY_ERROR_SCAN`: смешанный запрос существующего контекста и нового greenfield-файла не равен терминальному отказу), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`), `D013` (`RUNTIME_DRIFT`).
+- **Обязательные изменения L2 (строго 1 механизм — `DeepSeekWorktreeExecutionEngine`, subtraction-first без лишних обёрток):**
+  1. Сохранить инвариант draft #1 read-only context expansion (`!contextExpansionUsed && !existingMissingPaths.isEmpty()`): `scopeExpanded` остаётся `false` (существующий тест `DeepSeekWorktreeExecutionEngineTest` на `verify(mockEnforcer, never()).enforce(eq(tempDir), eq(task), anyList())` обязан оставаться зелёным).
+  2. В ветке greenfield retry (`!poisonedCrossStack && !greenfieldRetryUsed`, `:246`) заменить жёсткое условие `allMissingNonExistent` на выделение именно отсутствующих в `repoFiles` путей (`nonExistentMissingPaths`) и их фильтрацию через `filterSafeGreenfieldPaths(...)`: если `safeGreenfieldPaths` не пуст (включая смешанный список на draft #2 после `contextExpansionUsed == true`), допускать `safeGreenfieldPaths` в `declaredScope` и выполнять ограниченный 1-шаговый greenfield retry (`maxAttempts <= MAX_DRAFT_ATTEMPTS`).
+  3. Сохранить `isCrossStackPoisonedScope` (Mechanism #13 / 4B, Belnap `FALSE`, 0 retries) и `DennettAutonomyFalsificationTest` `100% GREEN`.
+  4. Попперовский тест-заслон в `DeepSeekWorktreeExecutionEngineTest` (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`): воспроизвести смешанный `SCOPE_INSUFFICIENT` (existing + non-existent same-stack файл на draft #1 → смешанный `SCOPE_INSUFFICIENT` на draft #2 → `SUFFICIENT` на draft #3), подтвердить успешное восстановление и прохождение `DeepSeekWorktreeExecutionEngineTest` + `DennettAutonomyFalsificationTest`.
+  5. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP`, коммит `fix(d002,d008,d013): handle mixed existing and greenfield paths in SCOPE_INSUFFICIENT retry` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
 
 
