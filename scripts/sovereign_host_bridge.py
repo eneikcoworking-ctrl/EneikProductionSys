@@ -108,6 +108,10 @@ run().catch(err => {
 });
 """
 
+WORKER_AGY_MODELS = ("Gemini 4 Hydrogen (Medium)", "Gemini 4 Neon (Medium)")
+WORKER_AGY_MODELS_STRONG = ("Gemini 4 Neon (High)", "Gemini 4 Carbon (Medium)")
+
+
 def normalize_model_name(model_str):
     if not model_str:
         return "Gemini 4 Hydrogen (Medium)"
@@ -121,6 +125,15 @@ def normalize_model_name(model_str):
     if "flash" in m or "low" in m:
         return "Gemini 4 Hydrogen (Low)"
     return "Gemini 4 Hydrogen (Medium)"
+
+
+def select_agy_models(raw_model, payload):
+    """Philosopher-equivalent AGY cascade for workers: always weak-first (Hydrogen -> Neon)."""
+    attempt = int(payload.get("attempt") or payload.get("retryCount") or 1)
+    escalate = bool(payload.get("escalate", False)) or attempt >= 2
+    if escalate:
+        return list(WORKER_AGY_MODELS_STRONG)
+    return list(WORKER_AGY_MODELS)
 
 
 def select_deepseek_models(raw_model, payload):
@@ -382,7 +395,6 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             })
             return
 
-        budget_guard.record_agy_call(source="sovereign_bridge", is_worker_fallback=True, model=model)
         raw_bytes = raw_prompt.encode("utf-8")
         if len(raw_bytes) > 110000:
             head_part = raw_bytes[:95000].decode("utf-8", errors="ignore")
@@ -394,104 +406,127 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         os.chmod(sandbox_dir, 0o777)
 
         brain_base = "/root/.gemini/antigravity-cli/brain" if user == "root" else f"/home/{user}/.gemini/antigravity-cli/brain"
-        existing_brains = set( os.listdir(brain_base) ) if os.path.exists(brain_base) else set()
+        agy_cascade = select_agy_models(raw_model, payload)
+        last_agy_error = ""
+        last_exit_code = 1
+        last_stdout = ""
+        last_stderr = ""
+        timed_out_last = False
 
-        if user == "root":
-            cmd = ["/usr/local/bin/agy", "--model", model, "-p", prompt]
-        else:
-            bin_path = f"/home/{user}/.local/bin/agy"
-            cmd = ["sudo", "-n", "-u", user, bin_path, "--model", model, "-p", prompt]
+        for agy_model in agy_cascade:
+            attempt_start = time.time()
+            budget_guard.record_agy_call(source="sovereign_bridge", is_worker_fallback=True, model=agy_model)
+            if user == "root":
+                cmd = ["/usr/local/bin/agy", "--model", agy_model, "-p", prompt]
+            else:
+                bin_path = f"/home/{user}/.local/bin/agy"
+                cmd = ["sudo", "-n", "-u", user, bin_path, "--model", agy_model, "-p", prompt]
 
-        proc_obj = None
-        try:
-            proc_obj = subprocess.Popen(
-                cmd,
-                cwd=sandbox_dir,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True
-            )
+            proc_obj = None
+            try:
+                proc_obj = subprocess.Popen(
+                    cmd,
+                    cwd=sandbox_dir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True
+                )
 
-            captured_content = None
-            while (time.time() - start_time) < timeout_sec:
-                # Check any transcript_full.jsonl modified after start_time whose last step is DONE PLANNER_RESPONSE
-                if os.path.exists(brain_base):
-                    for b_id in os.listdir(brain_base):
-                        tf_path = os.path.join(brain_base, b_id, ".system_generated", "logs", "transcript_full.jsonl")
-                        if os.path.exists(tf_path) and os.path.getmtime(tf_path) >= start_time:
-                            try:
-                                with open(tf_path, "r", encoding="utf-8") as tf:
-                                    lines = [ln.strip() for ln in tf if ln.strip()]
-                                if lines:
-                                    last_obj = json.loads(lines[-1])
-                                    if (last_obj.get("type") == "PLANNER_RESPONSE"
-                                            and last_obj.get("status") == "DONE"
-                                            and not last_obj.get("tool_calls")):
-                                        content = last_obj.get("content", "")
-                                        if content and content.strip():
-                                            captured_content = content
-                            except Exception:
-                                pass
+                captured_content = None
+                while (time.time() - attempt_start) < timeout_sec:
+                    # Check any transcript_full.jsonl modified after attempt_start whose last step is DONE PLANNER_RESPONSE
+                    if os.path.exists(brain_base):
+                        for b_id in os.listdir(brain_base):
+                            tf_path = os.path.join(brain_base, b_id, ".system_generated", "logs", "transcript_full.jsonl")
+                            if os.path.exists(tf_path) and os.path.getmtime(tf_path) >= attempt_start:
+                                try:
+                                    with open(tf_path, "r", encoding="utf-8") as tf:
+                                        lines = [ln.strip() for ln in tf if ln.strip()]
+                                    if lines:
+                                        last_obj = json.loads(lines[-1])
+                                        if (last_obj.get("type") == "PLANNER_RESPONSE"
+                                                and last_obj.get("status") == "DONE"
+                                                and not last_obj.get("tool_calls")):
+                                            content = last_obj.get("content", "")
+                                            if content and content.strip():
+                                                captured_content = content
+                                except Exception:
+                                    pass
+                    if captured_content:
+                        break
+                    if proc_obj.poll() is not None:
+                        break
+                    time.sleep(0.5)
+
                 if captured_content:
-                    break
-                if proc_obj.poll() is not None:
-                    break
-                time.sleep(0.5)
+                    try:
+                        os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
+                    except Exception:
+                        pass
+                    duration_ms = int((time.time() - start_time) * 1000)
+                    sys.stderr.write(f"[SovereignBridge] Fast-path transcript capture for {user} ({agy_model}) in {duration_ms}ms ({len(captured_content)} chars)\n")
+                    self._send_json(200, {
+                        "exitCode": 0,
+                        "stdout": captured_content,
+                        "stderr": "",
+                        "durationMs": duration_ms,
+                        "provider": f"agy:{agy_model}",
+                    })
+                    return
 
-            if captured_content:
+                if proc_obj.poll() is not None:
+                    stdout_str, stderr_str = proc_obj.communicate(timeout=5)
+                    if proc_obj.returncode == 0 and stdout_str and stdout_str.strip():
+                        duration_ms = int((time.time() - start_time) * 1000)
+                        self._send_json(200, {
+                            "exitCode": 0,
+                            "stdout": stdout_str,
+                            "stderr": stderr_str,
+                            "durationMs": duration_ms,
+                            "provider": f"agy:{agy_model}",
+                        })
+                        return
+                    last_exit_code = proc_obj.returncode
+                    last_stdout = stdout_str or ""
+                    last_stderr = stderr_str or ""
+                    last_agy_error = f"{agy_model} exit={proc_obj.returncode}: {(stderr_str or stdout_str or '')[:200]}"
+                    sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} failed for {user}: {last_agy_error}\n")
+                    continue
+
+                # Timed out
                 try:
                     os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
                 except Exception:
                     pass
-                duration_ms = int((time.time() - start_time) * 1000)
-                sys.stderr.write(f"[SovereignBridge] Fast-path transcript capture for {user} in {duration_ms}ms ({len(captured_content)} chars)\n")
-                self._send_json(200, {
-                    "exitCode": 0,
-                    "stdout": captured_content,
-                    "stderr": "",
-                    "durationMs": duration_ms
-                })
-                return
+                timed_out_last = True
+                last_agy_error = f"{agy_model} timed out after {timeout_sec}s"
+                sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} timed out for {user}\n")
+            except Exception as e:
+                if proc_obj is not None:
+                    try:
+                        os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
+                    except Exception:
+                        pass
+                last_agy_error = f"{agy_model} exception: {e}"
+                sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} error: {e}\n")
 
-            if proc_obj.poll() is not None:
-                stdout_str, stderr_str = proc_obj.communicate(timeout=5)
-                duration_ms = int((time.time() - start_time) * 1000)
-                self._send_json(200, {
-                    "exitCode": proc_obj.returncode,
-                    "stdout": stdout_str,
-                    "stderr": stderr_str,
-                    "durationMs": duration_ms
-                })
-                return
-
-            # Timed out
-            try:
-                os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-            except Exception:
-                pass
-            duration_ms = int((time.time() - start_time) * 1000)
+        duration_ms = int((time.time() - start_time) * 1000)
+        if timed_out_last and not last_stderr:
             self._send_json(504, {
                 "exitCode": 124,
                 "stdout": "",
-                "stderr": f"Command timed out after {timeout_sec}s",
-                "durationMs": duration_ms
+                "stderr": last_agy_error or f"Command timed out after {timeout_sec}s",
+                "durationMs": duration_ms,
             })
-        except Exception as e:
-            if proc_obj is not None:
-                try:
-                    os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-                except Exception:
-                    pass
-            duration_ms = int((time.time() - start_time) * 1000)
-            sys.stderr.write(f"[SovereignBridge] 500 ERROR: {e}\n")
-            self._send_json(500, {
-                "exitCode": 1,
-                "stdout": "",
-                "stderr": f"Execution failed: {str(e)}",
-                "durationMs": duration_ms
-            })
+            return
+        self._send_json(200, {
+            "exitCode": last_exit_code or 1,
+            "stdout": last_stdout,
+            "stderr": last_stderr or last_agy_error,
+            "durationMs": duration_ms,
+        })
 
     def handle_verify_worktree(self, payload):
         worktree_path = str(payload.get("worktreePath", "")).strip()

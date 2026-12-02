@@ -75,6 +75,11 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         self.assertEqual(bridge.select_deepseek_models("gemini-4-neon-high", {}), ["deepseek-v4-pro", "deepseek-flash"])
         self.assertEqual(bridge.normalize_model_name("gemini-4-neon-high"), "Gemini 4 Neon (Medium)")
         self.assertEqual(bridge.normalize_model_name("gemini-4-hydrogen-high"), "Gemini 4 Hydrogen (Medium)")
+        # Worker AGY cascade matches philosopher weak-first cascade (Hydrogen -> Neon)
+        self.assertEqual(bridge.select_agy_models("gemini-3.8-pro", {}), ["Gemini 4 Hydrogen (Medium)", "Gemini 4 Neon (Medium)"])
+        self.assertEqual(bridge.select_agy_models("deepseek-flash", {"attempt": 1}), ["Gemini 4 Hydrogen (Medium)", "Gemini 4 Neon (Medium)"])
+        self.assertEqual(bridge.select_agy_models("deepseek-flash", {"attempt": 2}), ["Gemini 4 Neon (High)", "Gemini 4 Carbon (Medium)"])
+        self.assertEqual(bridge.select_agy_models("deepseek-flash", {"escalate": True}), ["Gemini 4 Neon (High)", "Gemini 4 Carbon (Medium)"])
 
     def test_deepseek_token_usage_breakdown_is_the_only_budget_unit(self):
         # Учёт реальных токенов по разбивке usage (директива Оператора 2026-12-01).
