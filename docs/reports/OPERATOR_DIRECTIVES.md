@@ -241,3 +241,46 @@
 4. **Что осталось в USD (и почему это не учёт):** только физический стоп-кран реального баланса аккаунта DeepSeek (`deepseek_balance_floor_usd`) и кэш проверки баланса — это факт отказа API, а не метрика расхода.
 5. **Приборы:** `python3 scripts/eneik_budget_guard.py tokens` — сводка «токены за день / лимит / разбивка / по моделям / по источникам»; PWA-виджет DeepSeek и `relay_efficiency_ledger` переведены на токены (включая KPI «токенов на такт»).
 6. **Заслон-тесты (фальсификация):** `test_token_daily_limit_blocks_and_usd_env_has_no_power` (подъём USD-лимита не даёт ни одного лишнего токена), `test_daily_token_hard_cap_cannot_be_raised_by_env`, `test_turn_token_cap_in_ops_budget_module`, `test_deepseek_token_usage_breakdown_is_the_only_budget_unit` — 12/12 green.
+
+
+## [2026-12-02 20:54 UTC] ДИРЕКТИВА ОПЕРАТОРА (Дмитрий Ефремов / ops) -> L1/L2/Эстетик
+**Тема:** Разбор сбоя по WO #52/#53, запрет ложного `AUDIT_READY`, исправление контура эскалации моделей и доводка до результата
+**Основание:** Прямой разбор живого инцидента (`eneik-factory-v2` зациклился в `queued`/`failed` и дублях `MAIN_CI_RECOVERY`, несмотря на преждевременный `AUDIT_READY` после WO #52).
+
+### 1. Директива L1 (Философ):
+- **Запрет ложного `AUDIT_READY`:** выставлять `STATUS: AUDIT_READY` запрещено, если в живой БД/логах активного продукта (`eneik-factory-v2`, `a5e92846-907c-4f8a-ae55-f7f85403e7ab`) нет реального движения задач в `pending_review`/`done` или есть зацикленные провалы (`did not pass the quality gate`, дубли `MAIN_CI_RECOVERY`). Unit-тесты и `/actuator/health` не являются достаточным основанием для `AUDIT_READY`.
+- **План после закрытия P0 WO #53:** сразу после приёмки Такта 1 и Такта 2 `WO #53` выдать **WO #54** на устранение системных дефектов надфабричного контура:
+  1. В `scripts/autonomous_factory_relay.py` (`mark_audit_ready_if_needed()`): убрать хардкод старого продукта `dmitryefremov-site` и блокировать авто-`AUDIT_READY` при отсутствии прогресса по активному продукту `eneik-factory-v2`.
+  2. В `scripts/eneik_model_escalation.py`: убрать сброс таймера застоя от коммитов в `src/`/`scripts/`, если продуктовый счётчик `(done + pending_review)` по `eneik-factory-v2` не вырос; иначе L1/L2 вечно остаются на `Hydrogen (Medium)` при холостом ходе.
+  3. Устранить таймаут `GET /internal/tasks/status-counts` (>8s под нагрузкой), из-за которого релей и эскалатор не видят реальные счётчики задач.
+
+### 2. Директива L2 (Ведущий инженер):
+- Завершить **P0 WO #53** в два строгих такта:
+  - **Такт 1 (`P0-A`):** починить установку `qualityGatePassed=true` / переход `LOCAL_AGY` PR в `pending_review` (`SovereignPrAcceptanceService` + `LocalAgyWorktreeExecutionEngine`), покрыть заслон-тестом в Docker Maven, пересобрать `backend` и проверить по живым логам `eneikproductionsys-backend-1`, что новые PR реально уходят в `pending_review`.
+  - **Такт 2 (`P0-B`):** починить анти-дубликат `MAIN_CI_RECOVERY` в `ContinuousOrchestrationService` (учитывать `claimed`, `pending_review` и `tocConstraintRef`), покрыть заслон-тестом.
+- Не считать такт закрытым до проверки живого поведения пересобранного `backend`.
+
+### 3. Директива Эстетику:
+- При приёмке `WO #53` и следующих нарядов требовать не только зелёный `mvn test` и чистый `diff`, но и **фактическое живое свидетельство** из логов/БД `eneikproductionsys-backend-1`, что конвейер `eneik-factory-v2` перестал крутить дубли и переводит PR в `pending_review`/`done`.
+
+### 4. Конфигурация пульта (`ops`):
+- Канал `ops` в `/opt/sovereign-ops/data/ops_chat.sqlite` переключён на `claude-opus-5-5-medium` (`Claude Opus 5.5 (Medium)`).
+
+## [2026-12-02 21:10 UTC] ДИРЕКТИВА ОПЕРАТОРА (ops / Claude Opus 5.5) -> L1/L2/Эстетик
+**Тема:** Одна цель — зелёный `main` продукта `eneikdru/eneik-factory-v2`, затем реальная работа над Фабрикой 2.0. Новых лимитов и заслонов не вводить.
+**Живые факты (21:05 UTC):** CI `main` красный с 30.11 (6 из 6 последних прогонов = failure). Корень: `MeasurementStorageMigrationTest` — «exactly one migration must use the reserved version V20261129223435304, expected 1 but was 8». Последние коммиты в `main` — это круг «worker PR с `.eneik/records`» → «chore: remove orchestrator bookkeeping», каждый перезапускает CI. Открытых PR — 34, в основном дубли `Test Coverage`.
+
+### 1. L1 (Философ) — выбор нарядов по ограничению, а не по самому громкому WARN
+- Пока `main` продукта красный, наряд только один: довести его до зелёного через механизмы фабрики. После P0-B (WO #53) выдать **WO #55 «main green»** вместо WO #54-B (`status-counts`) — тот откладывается, если не мешает напрямую.
+- `AUDIT_READY` = `main` продукта зелёный + в `main` за такт слит хотя бы один PR с кодом (не `.eneik/records`). Других условий не добавлять.
+
+### 2. L2 (Инженер) — WO #55, по одному механизму за такт
+1. **Задача `MAIN_CI_RECOVERY` получает реальный контекст сбоя:** имя упавшего теста, сообщение assert и список файлов-миграций с повторной версией. Воркер должен выпустить PR, который переименует 7 лишних миграций на уникальные версии. Проверка: recovery-PR слит, CI `main` зелёный.
+2. **Служебные записи фабрики (`.eneik/records/task-plan-*.json`) не коммитить в репозиторий продукта:** хранить их в БД или файлах фабрики. После этого удалить логику «remove orchestrator bookkeeping» как ненужную. Проверка: в `main` нет новых коммитов, которые затрагивают только `.eneik/`.
+3. **Дубли PR `Test Coverage`:** не создавать новый PR, если на ту же цель уже есть открытый, а существующие дубли закрыть механизмом AutoMerge/cleanup. Проверка: открытых PR ≤ числа уникальных целей.
+
+### 3. Эстетик
+- Принимать такт по тому, как изменился продукт: статус CI `main`, число слитых PR с кодом, число открытых PR. Зелёные `mvn test` — необходимое, но не достаточное условие.
+
+### 4. После зелёного `main`
+- L1 формирует очередь Фабрики 2.0 из вишлиста/бэклога `eneik-factory-v2`. Метрика такта — слитые PR с кодом в `main` при зелёном CI.
