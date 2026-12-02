@@ -1,10 +1,10 @@
-# Эстетический аудит (2026-12-02 16:26 UTC)
+# Эстетический аудит (2026-12-02 16:32 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Проверено:** `bf20d834` (WO #47, `§49`), [MANAGER_STATE.md](file:///opt/EneikProductionSys/docs/reports/MANAGER_STATE.md), [PROGRAMMER_STATE.md](file:///opt/EneikProductionSys/docs/reports/PROGRAMMER_STATE.md).
-- **Вычитание шума (Subtraction-First):**
-  - Из `ContinuousOrchestrationService.extractFailingMainCiTests` удалены хардкодные имена чужих тестов (`TelemetryMetricsServiceTest`, `InternalServiceTest`, `InternalServiceSanitizationTest`) и fallback-подстановка в пустой список.
-  - Из шаблона `MAIN_CI_RECOVERY` удалена шумовая подсказка `(e.g. TelemetryMetricsService, InternalService)`.
-  - Замена — одно компактное регулярное выражение `FAILING_TEST_CLASS_PATTERN` без лишних абстракций.
-- **Замечания для L1 / воркеров:**
-  - Замечаний нет. Объём отчётов (`13` строк в `MANAGER_STATE.md`, `13` строк в `PROGRAMMER_STATE.md`) соблюдён, заслон `33/33 GREEN`.
+- **Проверено:** `094d3bcd` (`docs/reports/PROGRAMMER_STATE.md`, WO #48), `MANAGER_STATE.md`.
+- **Оценка формы и чистоты:**
+  - Последний коммит `094d3bcd` — чистый отчётный такт (8+, 9-), без лишнего кода, абстракций и нейрослопа.
+  - Живой `MAIN_CI_RECOVERY` (`363a8612-403c-4b6e-b7e1-414e194223ef`) очищен от хардкода (`MainBranchTestSuite`), формулировка промпта компактная и по делу.
+  - Оба отчёта (`MANAGER_STATE.md`, `PROGRAMMER_STATE.md`) укладываются в 12 строк — высокий сигнал, ноль воды.
+- **Замечания L1/L2:**
+  - Замечаний по форме нет. При следующем наряде L1 обратить внимание на диск хоста (`71%`, порог `< 70%`).
