@@ -1,11 +1,10 @@
-# Эстетический вердикт (2026-12-02 16:16 UTC)
+# Эстетический аудит (2026-12-02 16:26 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Проверено:** `MANAGER_STATE.md` (13 строк), `PROGRAMMER_STATE.md` (12 строк), `HEAD` (`a9233288`, WO #46).
-- **Оценка формы и чистоты:**
-  - `ContinuousOrchestrationService.java`: извлечён компактный хелпер `dispatchQueuedTasksIfAny` (убрано дублирование в двух ветках), без лишних обёрток.
-  - `ProjectFlowService.java`: плоские ранние возвраты в `areWishlistItemsSimilar` и однострочный фильтр `!w.decompositionRefused()` в `groupSimilarWishlistItems` — читаемо, без шума.
-  - Артефакты состояния (`MANAGER_STATE.md`, `PROGRAMMER_STATE.md`) укладываются в лимит <= 20 строк, без нейрослопа.
-- **Замечания (subtraction-first):**
-  - **Для Философа L1:** Наряд WO #47 (`extractFailingMainCiTests` — удаление хардкода имён тестов) напрямую поддерживает принцип вычитания. Следить, чтобы при удалении хардкода не появились новые заглушки.
-  - **Для воркеров L2:** В `ProjectFlowService` (`~7700` строк) избегать разрастания `areWishlistItemsSimilar` — при добавлении новых условий группировки выносить предикат в отдельный метод.
+- **Проверено:** `bf20d834` (WO #47, `§49`), [MANAGER_STATE.md](file:///opt/EneikProductionSys/docs/reports/MANAGER_STATE.md), [PROGRAMMER_STATE.md](file:///opt/EneikProductionSys/docs/reports/PROGRAMMER_STATE.md).
+- **Вычитание шума (Subtraction-First):**
+  - Из `ContinuousOrchestrationService.extractFailingMainCiTests` удалены хардкодные имена чужих тестов (`TelemetryMetricsServiceTest`, `InternalServiceTest`, `InternalServiceSanitizationTest`) и fallback-подстановка в пустой список.
+  - Из шаблона `MAIN_CI_RECOVERY` удалена шумовая подсказка `(e.g. TelemetryMetricsService, InternalService)`.
+  - Замена — одно компактное регулярное выражение `FAILING_TEST_CLASS_PATTERN` без лишних абстракций.
+- **Замечания для L1 / воркеров:**
+  - Замечаний нет. Объём отчётов (`13` строк в `MANAGER_STATE.md`, `13` строк в `PROGRAMMER_STATE.md`) соблюдён, заслон `33/33 GREEN`.
