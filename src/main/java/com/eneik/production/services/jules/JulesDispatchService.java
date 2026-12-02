@@ -24,6 +24,7 @@ import com.eneik.production.services.EmsFlowStage;
 import com.eneik.production.services.RoleCapabilityLoader;
 import com.eneik.production.services.github.GitHubPullRequestService;
 import com.eneik.production.services.task.TaskTitleBuilder;
+import com.eneik.production.services.worker.SovereignPrAcceptanceService;
 import com.eneik.production.repositories.RoleRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.Map;
@@ -542,7 +543,7 @@ public class JulesDispatchService {
     private com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    private com.eneik.production.services.worker.SovereignPrAcceptanceService sovereignPrAcceptanceService;
+    private SovereignPrAcceptanceService sovereignPrAcceptanceService;
 
     private java.util.concurrent.ExecutorService sovereignWorkerExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(8);
@@ -571,14 +572,13 @@ public class JulesDispatchService {
         }
     }
 
-    public void setSovereignPrAcceptanceService(
-            com.eneik.production.services.worker.SovereignPrAcceptanceService sovereignPrAcceptanceService) {
+    public void setSovereignPrAcceptanceService(SovereignPrAcceptanceService sovereignPrAcceptanceService) {
         this.sovereignPrAcceptanceService = sovereignPrAcceptanceService;
     }
 
-    private com.eneik.production.services.worker.SovereignPrAcceptanceService resolveSovereignPrAcceptanceService() {
+    private SovereignPrAcceptanceService resolveSovereignPrAcceptanceService() {
         if (sovereignPrAcceptanceService == null) {
-            sovereignPrAcceptanceService = new com.eneik.production.services.worker.SovereignPrAcceptanceService(
+            sovereignPrAcceptanceService = new SovereignPrAcceptanceService(
                     julesSessionRepository, taskRepository, claimService, systemProgressTracker);
         }
         return sovereignPrAcceptanceService;
@@ -808,16 +808,9 @@ public class JulesDispatchService {
                                         activeSovereignSessionIds.add(engineSessionId);
                                     }
                                     JulesSessionEntity finished = julesSessionRepository.findById(preSavedId).orElse(null);
-                                    // Defensive fallback only: close preSaved as superseded if an external/mock engine returned a different sessionId
                                     if (asyncResult != null && asyncResult.sessionId() != null && !asyncResult.sessionId().equals(preSavedId)) {
-                                        if (finished != null && ("running".equalsIgnoreCase(finished.getStatus()) || "queued".equalsIgnoreCase(finished.getStatus()))) {
-                                            finished.setStatus("superseded");
-                                            finished.setClosureReason("Superseded by engine session " + asyncResult.sessionId());
-                                            finished.setClosedAt(Instant.now());
-                                            finished.setUpdatedAt(Instant.now());
-                                            julesSessionRepository.save(finished);
-                                        }
-                                        finished = julesSessionRepository.findById(asyncResult.sessionId()).orElse(finished);
+                                        log.error("Sovereign worker returned unexpected sessionId {} differing from canonical preSavedId {} for task {}",
+                                                asyncResult.sessionId(), preSavedId, task.getId());
                                     }
                                     if (finished != null) {
                                         String st = finished.getStatus();

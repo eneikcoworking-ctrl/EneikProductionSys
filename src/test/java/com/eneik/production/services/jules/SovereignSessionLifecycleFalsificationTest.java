@@ -367,6 +367,41 @@ class SovereignSessionLifecycleFalsificationTest {
                 "activeSovereignSessionIds and activeSovereignTaskIds must be cleared on submit rejection");
     }
 
+    @Test
+    @DisplayName("Mismatched asyncResult sessionId never writes superseded status to canonical preSaved session")
+    void mismatchedAsyncSessionIdNeverWritesSupersededStatus() {
+        when(settingsService.effectiveValue("worker_engine_mode")).thenReturn("LOCAL_AGY");
+        LocalAgyWorktreeExecutionEngine mockLocalAgyEngine = mock(LocalAgyWorktreeExecutionEngine.class);
+        UUID foreignSessionId = UUID.randomUUID();
+        when(mockLocalAgyEngine.dispatch(any(), any(), any(), any())).thenReturn(
+                com.eneik.production.services.worker.WorkerDispatchResult.failed(
+                        foreignSessionId, "engine error", com.eneik.production.services.worker.WorkerEngineType.LOCAL_AGY));
+        WorkerExecutionRouter router = new WorkerExecutionRouter(
+                mock(DeepSeekWorktreeExecutionEngine.class),
+                mock(JulesExecutionEngine.class),
+                mockLocalAgyEngine,
+                settingsService,
+                accountRepository,
+                sessionRepository);
+        dispatchService.setWorkerExecutionRouter(router);
+
+        TaskEntity task = createTask();
+        AccountEntity localAccount = createAccount("remotecli3", "LOCAL_AGY");
+        when(accountRepository.findById(localAccount.getId())).thenReturn(Optional.of(localAccount));
+        when(taskRepository.findById(task.getId())).thenReturn(Optional.of(task));
+
+        JulesDispatchResult dispatchResult = dispatchService.dispatch(task, localAccount.getId(), "IMPLEMENTER");
+
+        assertNotNull(dispatchResult);
+        assertEquals(1, sessionStore.size());
+        assertFalse(observedStatuses.contains("superseded"),
+                "Legacy superseded status must never be written even on mismatched sessionId");
+        JulesSessionEntity canonical = sessionStore.values().iterator().next();
+        assertEquals("failed", canonical.getStatus());
+        verify(claimService).releaseClaimToQueue(eq(task.getId()), eq("engine error"));
+        assertFalse(dispatchService.isSovereignSessionActive(canonical));
+    }
+
     private TaskEntity createTask() {
         ProjectEntity project = new ProjectEntity();
         project.setId(UUID.randomUUID());

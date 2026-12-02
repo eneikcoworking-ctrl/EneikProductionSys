@@ -226,7 +226,7 @@ class DeepSeekWorktreeExecutionEngineTest {
         preSaved.setExternalSessionId("local-agy-" + UUID.randomUUID());
         preSaved.setWorkerEngine("HYBRID");
 
-        when(mockSessionRepo.findByTaskId(taskId)).thenReturn(List.of(preSaved));
+        when(mockSessionRepo.findById(preSavedId)).thenReturn(Optional.of(preSaved));
         when(mockSessionRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
         when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
@@ -250,13 +250,14 @@ class DeepSeekWorktreeExecutionEngineTest {
         task.setTitle("Reuse session");
         task.setProject(project);
 
-        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER", preSavedId);
 
         assertTrue(result.success());
         assertEquals(preSavedId, result.sessionId(), "Must reuse pre-saved session ID");
         assertEquals("pr_opened", preSaved.getStatus());
         assertEquals("DEEPSEEK_WORKTREE", preSaved.getWorkerEngine());
         assertTrue(preSaved.getExternalSessionId().startsWith("deepseek-"));
+        verify(mockSessionRepo, never()).findByTaskId(any());
     }
 
     @Test

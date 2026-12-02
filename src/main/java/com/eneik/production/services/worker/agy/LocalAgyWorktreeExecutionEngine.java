@@ -7,6 +7,7 @@ import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
 import com.eneik.production.services.github.GitHubPullRequestService;
 import com.eneik.production.services.worker.BelnapStatus;
+import com.eneik.production.services.worker.SovereignSessionResolver;
 import com.eneik.production.services.worker.SovereignWorkerContextAssembler;
 import com.eneik.production.services.worker.WorkerDispatchResult;
 import com.eneik.production.services.worker.WorkerEngineType;
@@ -110,66 +111,11 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
         log.info("LocalAgyWorktreeEngine: dispatching task {} [Cynefin: {}, Mode: {}, existingSessionId: {}]",
                 taskId, task.getCynefinDomain(), mode, existingSessionId);
 
-        // 1. Reuse canonical session by existingSessionId (or fallback pre-dispatched lookup), else create new
-        JulesSessionEntity session = null;
-        UUID worktreeToken = null;
-        if (existingSessionId != null) {
-            session = sessionRepository.findById(existingSessionId).orElse(null);
-            if (session != null) {
-                worktreeToken = extractWorktreeToken(session.getExternalSessionId());
-                Instant now = Instant.now();
-                session.setWorkerEngine("LOCAL_AGY");
-                session.setExternalSessionId("local-agy-" + worktreeToken);
-                if (account != null) {
-                    session.setAccountId(account.getId());
-                }
-                session.setStatus("running");
-                session.setBelnapStatus(BelnapStatus.NEITHER.name());
-                session.setClosureReason(null);
-                session.setClosedAt(null);
-                session.setWorktreePath(null);
-                session.setUpdatedAt(now);
-                session.setLastProgressAt(now);
-                JulesSessionEntity saved = sessionRepository.save(session);
-                if (saved != null) {
-                    session = saved;
-                }
-            }
-        }
-        if (session == null && existingSessionId == null) {
-            List<JulesSessionEntity> existingSessions = sessionRepository.findByTaskId(taskId);
-            if (existingSessions != null) {
-                for (JulesSessionEntity s : existingSessions) {
-                    if (("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus()))
-                            && s.getExternalSessionId() != null
-                            && s.getExternalSessionId().startsWith("local-agy-")
-                            && s.getWorktreePath() == null) {
-                        try {
-                            worktreeToken = UUID.fromString(s.getExternalSessionId().substring("local-agy-".length()));
-                            session = s;
-                            break;
-                        } catch (IllegalArgumentException ignored) {
-                        }
-                    }
-                }
-            }
-        }
-        if (session == null || worktreeToken == null) {
-            session = new JulesSessionEntity();
-            session.setTaskId(taskId);
-            if (account != null) {
-                session.setAccountId(account.getId());
-            }
-            worktreeToken = UUID.randomUUID();
-            session.setWorkerEngine("LOCAL_AGY");
-            session.setExternalSessionId("local-agy-" + worktreeToken);
-            session.setStatus("queued");
-            session.setBelnapStatus(BelnapStatus.NEITHER.name());
-            session.setCreatedAt(Instant.now());
-            session.setUpdatedAt(Instant.now());
-            session.setLastProgressAt(Instant.now());
-            session = sessionRepository.save(session);
-        }
+        // 1. Resolve canonical session by existingSessionId or create a fresh session
+        SovereignSessionResolver.ResolvedSession resolved = SovereignSessionResolver.resolveOrCreateSession(
+                sessionRepository, taskId, account, existingSessionId, "LOCAL_AGY", "local-agy-");
+        JulesSessionEntity session = resolved.session();
+        UUID worktreeToken = resolved.worktreeToken();
         UUID sessionId = session.getId();
 
         Path baseRepo = null;
@@ -567,20 +513,5 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
         if (output == null) return "";
         if (output.length() <= maxChars) return output;
         return output.substring(output.length() - maxChars);
-    }
-
-    private static UUID extractWorktreeToken(String externalSessionId) {
-        if (externalSessionId != null) {
-            for (String prefix : List.of("local-agy-", "deepseek-", "sovereign-")) {
-                if (externalSessionId.startsWith(prefix)) {
-                    try {
-                        return UUID.fromString(externalSessionId.substring(prefix.length()));
-                    } catch (IllegalArgumentException ignored) {
-                        return UUID.randomUUID();
-                    }
-                }
-            }
-        }
-        return UUID.randomUUID();
     }
 }

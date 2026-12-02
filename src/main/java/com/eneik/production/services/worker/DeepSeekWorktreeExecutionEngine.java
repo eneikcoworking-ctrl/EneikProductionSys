@@ -131,73 +131,11 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
         log.info("DeepSeekWorktreeEngine: dispatching task {} [Cynefin: {}, Mode: {}, existingSessionId: {}]",
                 taskId, task.getCynefinDomain(), mode, existingSessionId);
 
-        // 1. Reuse canonical session by existingSessionId (or fallback pre-dispatched lookup), else create new
-        JulesSessionEntity session = null;
-        UUID worktreeToken = null;
-        if (existingSessionId != null) {
-            session = sessionRepository.findById(existingSessionId).orElse(null);
-            if (session != null) {
-                worktreeToken = extractWorktreeToken(session.getExternalSessionId());
-                Instant now = Instant.now();
-                session.setWorkerEngine("DEEPSEEK_WORKTREE");
-                session.setExternalSessionId("deepseek-" + worktreeToken);
-                if (account != null) {
-                    session.setAccountId(account.getId());
-                }
-                session.setStatus("running");
-                session.setBelnapStatus(BelnapStatus.NEITHER.name());
-                session.setClosureReason(null);
-                session.setClosedAt(null);
-                session.setWorktreePath(null);
-                session.setUpdatedAt(now);
-                session.setLastProgressAt(now);
-                JulesSessionEntity saved = sessionRepository.save(session);
-                if (saved != null) {
-                    session = saved;
-                }
-            }
-        }
-        if (session == null && existingSessionId == null) {
-            List<JulesSessionEntity> existingSessions = sessionRepository.findByTaskId(taskId);
-            if (existingSessions != null) {
-                for (JulesSessionEntity s : existingSessions) {
-                    if (("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus()))
-                            && s.getWorktreePath() == null
-                            && s.getExternalSessionId() != null
-                            && (s.getExternalSessionId().startsWith("local-agy-")
-                            || s.getExternalSessionId().startsWith("deepseek-")
-                            || s.getExternalSessionId().startsWith("sovereign-"))) {
-                        worktreeToken = extractWorktreeToken(s.getExternalSessionId());
-                        session = s;
-                        session.setWorkerEngine("DEEPSEEK_WORKTREE");
-                        session.setExternalSessionId("deepseek-" + worktreeToken);
-                        if (account != null) {
-                            session.setAccountId(account.getId());
-                        }
-                        session.setUpdatedAt(Instant.now());
-                        session.setLastProgressAt(Instant.now());
-                        session = sessionRepository.save(session);
-                        break;
-                    }
-                }
-            }
-        }
-        if (session == null) {
-            worktreeToken = UUID.randomUUID();
-            session = new JulesSessionEntity();
-            session.setTaskId(taskId);
-            if (account != null) {
-                session.setAccountId(account.getId());
-            }
-            session.setWorkerEngine("DEEPSEEK_WORKTREE");
-            session.setExternalSessionId("deepseek-" + worktreeToken);
-            session.setStatus("queued");
-            session.setBelnapStatus(BelnapStatus.NEITHER.name());
-            session.setCreatedAt(Instant.now());
-            session.setUpdatedAt(Instant.now());
-            session.setLastProgressAt(Instant.now());
-            session = sessionRepository.save(session);
-        }
+        // 1. Resolve canonical session by existingSessionId or create a fresh session
+        SovereignSessionResolver.ResolvedSession resolved = SovereignSessionResolver.resolveOrCreateSession(
+                sessionRepository, taskId, account, existingSessionId, "DEEPSEEK_WORKTREE", "deepseek-");
+        JulesSessionEntity session = resolved.session();
+        UUID worktreeToken = resolved.worktreeToken();
         UUID sessionId = session.getId();
 
         Path baseRepo = null;
@@ -894,20 +832,5 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
     private String truncateLogs(String text, int maxLength) {
         if (text == null) return "";
         return text.length() <= maxLength ? text : text.substring(0, maxLength) + "...";
-    }
-
-    private static UUID extractWorktreeToken(String externalSessionId) {
-        if (externalSessionId != null) {
-            for (String prefix : List.of("deepseek-", "local-agy-", "sovereign-")) {
-                if (externalSessionId.startsWith(prefix)) {
-                    try {
-                        return UUID.fromString(externalSessionId.substring(prefix.length()));
-                    } catch (IllegalArgumentException ignored) {
-                        return UUID.randomUUID();
-                    }
-                }
-            }
-        }
-        return UUID.randomUUID();
     }
 }
