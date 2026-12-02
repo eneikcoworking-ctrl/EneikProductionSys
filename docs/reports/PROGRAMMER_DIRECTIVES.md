@@ -1210,6 +1210,33 @@ rounded-2xl, чистая микро-граница, естественная м
      - (d) `DennettAutonomyFalsificationTest` — `100% green`.
   6. **Фиксация:** семантический коммит `fix(d010,d003): fail honestly on push and PR errors with mirror resync in LocalAgyWorktreeExecutionEngine` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **Следующая очередь по приёмке воркеров (по 1 механизму за такт, НЕ трогать в WO #40):**
-  - **WO #41:** устранение гонки и дублирования `preSaved` (`local-agy-*`) vs `engineSessionId` (`superseded`) в `JulesDispatchService.java:746-827`.
+  - **WO #41:** см. §43 ниже.
   - **WO #42:** отвязка `handlePrOpenedWorkflow` и приёмки суверенных PR (`LOCAL_AGY`, `DEEPSEEK_WORKTREE`) от legacy `JulesDispatchService` / `JulesApiClient`.
+
+---
+
+## §43. P0 Work Order #41 (Механизм №43, `D002`/`D010`/`D013`/`D008` — Устранение гонки и дублирования `preSaved` / `superseded` в `JulesDispatchService`, 2026-12-02 00:27 UTC)
+
+- **Основание:** Поручение Оператора `2026-12-01` (*«Убери все призраки и баги!! Особенно всякие баги и артефакты, которые мешают приёмке работы воркеров!»*) и форензика L1 по `JulesDispatchService.java:744-828`.
+- **Эмпирический дефект (аудит L1 `2026-12-02 00:27 UTC`, `main = 56f9d8c4`):**
+  - В `JulesDispatchService.java:746-781` перед асинхронным запуском создаётся синтетическая строка `preSaved` (`externalSessionId = "local-agy-" + worktreeToken`, даже для `DEEPSEEK_WORKTREE`/`HYBRID`), а внутри `sovereignWorkerExecutor.submit(...)` вызов `workerExecutionRouter.dispatch(task, account, mode)` создаёт **вторую** строку `JulesSessionEntity` (`engineSessionId`).
+  - Во время работы воркера в БД одновременно существуют 2 `running`-сессии на одну задачу; `engineSessionId` попадает в `activeSovereignSessionIds` только **после** завершения `dispatch(...)` (`:768`), после чего `preSaved` получает статус `"superseded"`, засоряя `jules_sessions`, WIP-счётчики и приёмку.
+  - При `RejectedExecutionException` (или сбое `sovereignWorkerExecutor.submit(...)`) `preSavedId` и `activeTaskId` не удаляются из `activeSovereignSessionIds`/`activeSovereignTaskIds`, а `preSaved` зависает в `"running"`.
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — запрет на двойное состояние одной задачи), `D010` (`ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK` — единая линия происхождения сессии без `superseded`-призраков), `D013` (`RUNTIME_DRIFT`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — единый жизненный цикл суверенной сессии, БЕЗ снятия `/etc/eneik/FACTORY_FROZEN` и без запуска `backend`/`patrol`/`watchdog`):**
+  1. **Переиспользование канонической сессии (`existingSessionId`):**
+     - В `WorkerExecutionEngine` добавить default-перегрузку `WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode, UUID existingSessionId)` (по умолчанию делегирует в `dispatch(task, account, mode)`).
+     - В `WorkerExecutionRouter`, `LocalAgyWorktreeExecutionEngine` и `DeepSeekWorktreeExecutionEngine` поддержать `existingSessionId`: если передан и найден в `sessionRepository`, обновлять существующую `JulesSessionEntity` in-place (`workerEngine`, `externalSessionId`, `status`, `updatedAt`, `lastProgressAt`), не создавая дубль. В режиме `HYBRID` при failover `DeepSeek → LOCAL_AGY` передавать тот же `existingSessionId` (ровно **1** строка в `jules_sessions`, `0` `"superseded"`).
+  2. **Атомарная регистрация и защита `submit` в `JulesDispatchService.java:744-828`:**
+     - Передавать `preSavedId` в `workerExecutionRouter.dispatch(task, account, mode, preSavedId)`.
+     - Обернуть `sovereignWorkerExecutor.submit(...)` в `try/catch (RuntimeException ex)`: при сбое постановки в пул немедленно очищать `activeSovereignSessionIds`/`activeSovereignTaskIds`, переводить `preSaved` в `"failed"` (`closedAt`/`updatedAt`/`closureReason`) и вызывать `claimService.releaseClaimToQueue(task.getId(), err)`.
+     - Сохранить защитное закрытие `superseded` только как fallback, если внешний/mock-движок вернул отличный `sessionId`.
+  3. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - (a) Асинхронный dispatch через `LocalAgyWorktreeExecutionEngine` / `DeepSeekWorktreeExecutionEngine` переиспользует `preSavedId` (`1` сессия, `0` `"superseded"`, при `pr_opened` вызывается `handlePrOpenedWorkflow`).
+     - (b) В `HYBRID` при failover `DeepSeek → LOCAL_AGY` с `existingSessionId` сохраняется тот же `sessionId` (`0` дублей).
+     - (c) При `RejectedExecutionException` от `sovereignWorkerExecutor` `preSaved` переходит в `"failed"`, вызывается `releaseClaimToQueue`, а `activeSovereignSessionIds`/`activeSovereignTaskIds` очищаются.
+     - (d) `DennettAutonomyFalsificationTest` — `100% green`.
+  4. **Фиксация:** семантический коммит `fix(d002,d010): unify sovereign session lifecycle and eliminate preSaved/superseded race in JulesDispatchService` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **Следующий такт (НЕ трогать в WO #41):** **WO #42** — вынос `handlePrOpenedWorkflow` и приёмки суверенных PR из legacy `JulesDispatchService`.
+
 
