@@ -15,15 +15,16 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
  * HTTP client for the host-side DeepSeek budget guard endpoints exposed by sovereign_host_bridge.
- * Enforces daily spend limits, balance floors, and exhaustion cooldowns across Java and Python contours.
+ * Enforces daily token limits, balance floors, and exhaustion cooldowns across Java and Python contours.
  */
 @Component
 public class DeepSeekBudgetGuardClient {
+
+    public static final int DEFAULT_ESTIMATED_TOKENS = 32_000;
 
     private static final Logger log = LoggerFactory.getLogger(DeepSeekBudgetGuardClient.class);
     private static final Duration BRIDGE_TIMEOUT = Duration.ofSeconds(3);
@@ -60,8 +61,8 @@ public class DeepSeekBudgetGuardClient {
         }
     }
 
-    public BudgetDecision canUseDeepSeek(double estimatedUsd) {
-        String query = String.format(Locale.ROOT, "/budget/deepseek/can-use?estimated_usd=%.4f", Math.max(0.0, estimatedUsd));
+    public BudgetDecision canUseDeepSeek(int estimatedTokens) {
+        String query = "/budget/deepseek/can-use?estimated_tokens=" + Math.max(0, estimatedTokens);
         for (String baseUrl : bridgeBaseUrls) {
             try {
                 HttpRequest request = HttpRequest.newBuilder()

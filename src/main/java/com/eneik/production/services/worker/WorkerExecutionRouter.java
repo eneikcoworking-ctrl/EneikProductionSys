@@ -191,7 +191,7 @@ public class WorkerExecutionRouter {
         if (budgetGuardClient == null) {
             return new DeepSeekBudgetGuardClient.BudgetDecision(true, "budget_guard_client_absent");
         }
-        return budgetGuardClient.canUseDeepSeek(0.03);
+        return budgetGuardClient.canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS);
     }
 
     private void notifyBudgetGuardExhausted(DeepSeekQuotaExhaustedException e) {

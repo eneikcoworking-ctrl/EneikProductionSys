@@ -353,8 +353,8 @@ class WorkerExecutionRouterTest {
 
         when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("HYBRID");
         when(mockSettings.effectiveValue("deepseek_api_key")).thenReturn("sk-global-deepseek-key");
-        when(mockBudgetGuard.canUseDeepSeek(0.03))
-                .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(false, "deepseek_daily_usd_limit(1.500/1.5)"));
+        when(mockBudgetGuard.canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS))
+                .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(false, "deepseek_daily_tokens_limit(4000000/4000000)"));
 
         AccountEntity localAgyAccount = new AccountEntity();
         localAgyAccount.setId(UUID.randomUUID());
@@ -370,6 +370,7 @@ class WorkerExecutionRouterTest {
 
         assertTrue(result.success());
         assertEquals(WorkerEngineType.LOCAL_AGY, result.engineType());
+        verify(mockBudgetGuard).canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS);
         verify(mockDeepSeek, never()).dispatch(any(), any(), any());
         verify(mockLocalAgy).dispatch(task, localAgyAccount, "IMPLEMENTER");
     }
@@ -389,14 +390,16 @@ class WorkerExecutionRouterTest {
         );
 
         when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("DEEPSEEK_WORKTREE");
-        when(mockBudgetGuard.canUseDeepSeek(0.03))
-                .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(false, "deepseek_balance_exhausted_cooldown(600s)"));
+        when(mockBudgetGuard.canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS))
+                .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(false, "deepseek_daily_tokens_limit(4000000/4000000)"));
 
         WorkerDispatchResult result = guardedRouter.dispatch(task, null, "IMPLEMENTER");
 
         assertFalse(result.success());
         assertEquals(WorkerEngineType.DEEPSEEK_WORKTREE, result.engineType());
         assertTrue(result.errorMessage().startsWith("DEEPSEEK_BUDGET_GUARD_BLOCKED:"));
+        assertTrue(result.errorMessage().contains("deepseek_daily_tokens_limit(4000000/4000000)"));
+        verify(mockBudgetGuard).canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS);
         verify(mockDeepSeek, never()).dispatch(any(), any(), any());
     }
 
@@ -416,7 +419,7 @@ class WorkerExecutionRouterTest {
 
         when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("HYBRID");
         when(mockSettings.effectiveValue("deepseek_api_key")).thenReturn("sk-global-deepseek-key");
-        when(mockBudgetGuard.canUseDeepSeek(0.03))
+        when(mockBudgetGuard.canUseDeepSeek(DeepSeekBudgetGuardClient.DEFAULT_ESTIMATED_TOKENS))
                 .thenReturn(new DeepSeekBudgetGuardClient.BudgetDecision(true, "ok"));
         when(mockDeepSeek.dispatch(eq(task), any(), eq("IMPLEMENTER")))
                 .thenThrow(new DeepSeekQuotaExhaustedException("Insufficient Balance", 402));
