@@ -1012,6 +1012,70 @@ class ContinuousOrchestrationServiceTest {
     }
 
     @Test
+    void mainCiRecoveryDoesNotInjectHardcodedForeignTestNames() {
+        ProjectRepository projectRepository = mock(ProjectRepository.class);
+        TaskRepository taskRepository = mock(TaskRepository.class);
+        WishlistRepository wishlistRepository = mock(WishlistRepository.class);
+        ProjectFlowService projectFlowService = mock(ProjectFlowService.class);
+
+        ProjectEntity project = project(UUID.randomUUID(), "eneik-factory-v2", ProjectStatus.active);
+
+        ContinuousOrchestrationService service = new ContinuousOrchestrationService(
+                projectRepository,
+                projectFlowService,
+                mock(AccountRepository.class),
+                mock(JulesSessionRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                wishlistRepository,
+                mock(TechnicalLeadCompiler.class),
+                mock(MLPredictionServiceClient.class),
+                taskRepository,
+                new SystemProgressTracker(),
+                mock(SystemSettingsService.class),
+                mock(PlannedWorkRecoveryService.class),
+                mock(BranchGarbageCollectorService.class),
+                mock(GitHubPullRequestService.class),
+                mock(OperationalPolicyService.class),
+                mock(com.eneik.production.services.accounts.AccountHealthService.class),
+                mock(com.eneik.production.services.runtime.ProductLaunchabilityService.class),
+                mock(com.eneik.production.services.runtime.ClientRuntimeObservabilityService.class),
+                mock(com.eneik.production.services.judgment.DeliveredWorkJudgmentService.class),
+                mock(com.eneik.production.services.toc.TocSubordinationLever.class)
+        );
+
+        FlowCoreDto flowSnapshot = mock(FlowCoreDto.class);
+        FlowSpineDto spine = mock(FlowSpineDto.class);
+        FlowSpineDto.FlowCounts counts = mock(FlowSpineDto.FlowCounts.class);
+        when(flowSnapshot.snapshot()).thenReturn(spine);
+        when(spine.currentState()).thenReturn("BLOCKED_BY_MAIN_CI");
+        when(spine.counts()).thenReturn(counts);
+        when(counts.mainCiStatus()).thenReturn("failure");
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of());
+        when(taskRepository.countByProjectIdAndStatus(project.getId(), TaskStatus.queued)).thenReturn(0L);
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of());
+
+        // Case 1: blockingReason has no *Test class names and workspacePath is null
+        when(spine.blockingReason()).thenReturn("Main branch CI is failing");
+        ContinuousOrchestrationService.MainCiRecoveryResult genericResult = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("TRIGGERED", genericResult.status());
+        assertTrue(genericResult.failingTests().isEmpty());
+
+        ArgumentCaptor<WishlistEntity> wishlistCaptor = ArgumentCaptor.forClass(WishlistEntity.class);
+        verify(wishlistRepository).save(wishlistCaptor.capture());
+        WishlistEntity genericSaved = wishlistCaptor.getValue();
+        assertTrue(genericSaved.getContent().contains("MainBranchTestSuite"));
+        assertFalse(genericSaved.getContent().contains("TelemetryMetricsService"));
+        assertFalse(genericSaved.getContent().contains("InternalService"));
+
+        // Case 2: blockingReason names actual project tests
+        when(spine.blockingReason()).thenReturn("WorkflowRunTest=failure, SecurityGateTest=failure");
+        ContinuousOrchestrationService.MainCiRecoveryResult specificResult = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals(List.of("WorkflowRunTest", "SecurityGateTest"), specificResult.failingTests());
+    }
+
+    @Test
     void testNiklasLuhmann01PerpetualAutopoiesisEvolution() {
         ProjectRepository projectRepository = mock(ProjectRepository.class);
         TaskRepository taskRepository = mock(TaskRepository.class);

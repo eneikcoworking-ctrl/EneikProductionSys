@@ -36,10 +36,13 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 public class ContinuousOrchestrationService {
     private static final Logger log = LoggerFactory.getLogger(ContinuousOrchestrationService.class);
+    private static final Pattern FAILING_TEST_CLASS_PATTERN = Pattern.compile("\\b[A-Z][A-Za-z0-9_]*Test\\b");
 
     private final ProjectRepository projectRepository;
     private final ProjectFlowService projectFlowService;
@@ -1161,7 +1164,7 @@ public class ContinuousOrchestrationService {
         wishlist.setCynefinDomain("clear");
         wishlist.setContent("KARL_POPPER_01_FALSIFICATION_HARNESS (D008): Main branch CI is failing due to tests: "
                 + failingSummary + ". Construct a targeted falsification harness, repair test assertions and "
-                + "underlying services (e.g. TelemetryMetricsService, InternalService), verify clean in Docker Maven, "
+                + "underlying services, verify clean in Docker Maven, "
                 + "and restore main branch CI to green.");
         wishlist.setJtbd("When main branch CI fails, I want automated targeted recovery tasks created and dispatched, "
                 + "so that the factory safely unblocks BLOCKED_BY_MAIN_CI without manual operator intervention.");
@@ -1201,9 +1204,13 @@ public class ContinuousOrchestrationService {
         }
 
         if (detail != null && !detail.isBlank()) {
-            if (detail.contains("TelemetryMetricsServiceTest")) tests.add("TelemetryMetricsServiceTest");
-            if (detail.contains("InternalServiceTest")) tests.add("InternalServiceTest");
-            if (detail.contains("InternalServiceSanitizationTest")) tests.add("InternalServiceSanitizationTest");
+            Matcher matcher = FAILING_TEST_CLASS_PATTERN.matcher(detail);
+            while (matcher.find()) {
+                String testName = matcher.group();
+                if (!tests.contains(testName)) {
+                    tests.add(testName);
+                }
+            }
         }
 
         if (project != null && project.getWorkspacePath() != null) {
@@ -1231,10 +1238,6 @@ public class ContinuousOrchestrationService {
             }
         }
 
-        if (tests.isEmpty()) {
-            tests.add("TelemetryMetricsServiceTest");
-            tests.add("InternalServiceTest");
-        }
         return tests;
     }
 
