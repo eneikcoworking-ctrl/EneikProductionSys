@@ -1312,6 +1312,20 @@ rounded-2xl, чистая микро-граница, естественная м
   3. **Фиксация:** семантический коммит `fix(d010,d002): eliminate remaining /pull/mock- simulacra in review verdict handlers` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **После закрытия WO #44 (в следующем такте L1):** финальный аудит L1 и перевод контура в `STATUS: AUDIT_READY — ВСЕ АКТИВНЫЕ НАРЯДЫ ЗАКРЫТЫ` (при `0` `/pull/mock-` и `100% green` заслонов).
 
+---
+
+## §47. P0 Work Order #45 (`D003`/`D008` — Синхронизация 4-аргументного контракта `dispatch(..., UUID)` в тестах и пересборка `backend` перед разморозкой, 2026-12-02 15:09 UTC)
+
+- **Основание:** Поручение Оператора (*«Делай то что необходимо»*) и полный прогон `mvn test -B` (`2668` тестов, `2666/2668`), выявивший 2 стабильных падения при переходе `WorkerExecutionRouter` / `LocalAgyWorktreeExecutionEngine` на 4-аргументный `dispatch(TaskEntity, AccountEntity, String, UUID)`.
+- **Эмпирический дефект (подтверждено изолированным прогоном в Docker Maven, `2026-12-02 15:08 UTC`):**
+  1. `src/test/java/com/eneik/production/services/jules/JulesDispatchServiceFalsificationTest.java:307-308` (`gate19_1_activeFallbackLocalAgySessionIsNotFalselyKilledByPollStatus`) переопределяет 3-аргументный `dispatch(TaskEntity, AccountEntity, String)`, тогда как `JulesDispatchService` вызывает 4-аргументный `dispatch(TaskEntity, AccountEntity, String, UUID)`.
+  2. `src/test/java/com/eneik/production/services/OrchestrationStatusTest.java:34-37` (`testFullTaskLifecycleWithReview`) ставит Mockito-заглушку на 3-аргументный `localAgyWorktreeExecutionEngine.dispatch(any(), any(), any())`, из-за чего 4-аргументный вызов из `WorkerExecutionRouter` возвращает `null` и тест падает по `ConditionTimeoutException` (`line 136`).
+- **Обязательные шаги L2 (строго сохраняя `/etc/eneik/FACTORY_FROZEN`, без запуска `patrol`/`watchdog` и без активации `eneik-factory-v2`):**
+  1. **Синхронизация 4-аргументного контракта в обоих тестах:** обновить `@Override` в `JulesDispatchServiceFalsificationTest` и Mockito-стаб в `OrchestrationStatusTest` под 4-аргументный `dispatch(..., UUID)` (сохранив 3-аргументную совместимость только если она реально вызывается, без ослабления ассертов).
+  2. **Полный прогон `mvn test -B` (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):** подтвердить `0` failures, `0` errors, `0` skipped по всему сьюту (`2668/2668 GREEN`). Зафиксировать коммит `fix(d003): align 4-arg dispatch contract in falsification and lifecycle tests`.
+  3. **Пересборка и префлайт `backend` (`remotecli` владеет `.env`):** выполнить `docker compose up -d --build backend`, проверить `GET http://127.0.0.1:8080/actuator/health -> UP` и убедиться, что `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) остаётся в `status=frozen` без ошибок запуска и с сохранённым `repository_url`.
+  4. **Отчёт:** краткая запись (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
 
 
 
