@@ -13,14 +13,14 @@ class LocalAgyCommandBuilderTest {
     private final LocalAgyCommandBuilder builder = new LocalAgyCommandBuilder();
 
     @Test
-    @DisplayName("Cynefin Model Routing: 'complex' maps to gemini-3.8-pro; 'clear' and 'complicated' map to gemini-3.8-flash-medium")
+    @DisplayName("Cynefin Model Routing: 'complex' maps to Gemini 4 Neon (Medium); 'clear' and 'complicated' map to Gemini 4 Hydrogen (Medium)")
     void testCynefinRouting() {
-        assertEquals("gemini-3.8-pro", builder.resolveModel("complex"));
-        assertEquals("gemini-3.8-pro", builder.resolveModel("COMPLEX"));
-        assertEquals("gemini-3.8-flash-medium", builder.resolveModel("clear"));
-        assertEquals("gemini-3.8-flash-medium", builder.resolveModel("complicated"));
-        assertEquals("gemini-3.8-flash-medium", builder.resolveModel("simple"));
-        assertEquals("gemini-3.8-flash-medium", builder.resolveModel(null));
+        assertEquals("Gemini 4 Neon (Medium)", builder.resolveModel("complex"));
+        assertEquals("Gemini 4 Neon (Medium)", builder.resolveModel("COMPLEX"));
+        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel("clear"));
+        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel("complicated"));
+        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel("simple"));
+        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel(null));
     }
 
     @Test
@@ -34,7 +34,7 @@ class LocalAgyCommandBuilderTest {
         assertEquals("remotecli3", cmd.get(3));
         assertEquals("/home/remotecli3/.local/bin/agy", cmd.get(4));
         assertTrue(cmd.contains("--model"));
-        assertTrue(cmd.contains("gemini-3.8-flash-medium"));
+        assertTrue(cmd.contains("Gemini 4 Hydrogen (Medium)"));
         assertTrue(cmd.contains("--dangerously-skip-permissions"));
         assertTrue(cmd.contains("-p"));
         assertTrue(cmd.contains("Refactor backend service"));
@@ -47,7 +47,7 @@ class LocalAgyCommandBuilderTest {
 
         assertEquals("/usr/local/bin/agy", cmd.get(0));
         assertTrue(cmd.contains("--model"));
-        assertTrue(cmd.contains("gemini-3.8-pro"));
+        assertTrue(cmd.contains("Gemini 4 Neon (Medium)"));
         assertTrue(cmd.contains("--dangerously-skip-permissions"));
         assertTrue(cmd.contains("-p"));
         assertTrue(cmd.contains("Architectural redesign"));

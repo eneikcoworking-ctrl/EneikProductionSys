@@ -79,11 +79,11 @@ public class WorkerExecutionRouter {
         if (settingsService != null) {
             String modeStr = settingsService.effectiveValue("worker_engine_mode");
             if (modeStr != null && !modeStr.isBlank()) {
-                return WorkerEngineType.parse(modeStr, WorkerEngineType.HYBRID);
+                return WorkerEngineType.parse(modeStr, WorkerEngineType.LOCAL_AGY);
             }
         }
         String envMode = System.getenv("WORKER_ENGINE_MODE");
-        return WorkerEngineType.parse(envMode, WorkerEngineType.HYBRID);
+        return WorkerEngineType.parse(envMode, WorkerEngineType.LOCAL_AGY);
     }
 
     public WorkerExecutionEngine resolveEngine(TaskEntity task) {

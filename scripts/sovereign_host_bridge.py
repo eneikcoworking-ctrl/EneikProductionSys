@@ -26,7 +26,7 @@ import eneik_budget_guard as budget_guard
 HOST = "0.0.0.0"
 PORT = 8095
 DEEPSEEK_API_URL = os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/chat/completions")
-BRIDGE_PRIMARY_PROVIDER = os.environ.get("SOVEREIGN_BRIDGE_PROVIDER", "deepseek_first").strip().lower()
+BRIDGE_PRIMARY_PROVIDER = os.environ.get("SOVEREIGN_BRIDGE_PROVIDER", "agy_only").strip().lower()
 
 FORBIDDEN_USERS = {"remotecli", "remotecli2"}
 ALLOWED_WORKER_USERS = {f"remotecli{i}" for i in range(3, 11)} | {"root"}

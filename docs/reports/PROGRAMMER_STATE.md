@@ -1,12 +1,15 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 20:15 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 20:26 UTC)
 
-- **Закрыто — P0 WO #52 (`D002`/`D008`/`D013`, `DeepSeekWorktreeExecutionEngine.java`):**
-  - В `DeepSeekWorktreeExecutionEngine` сохранено read-only context expansion на draft #1 (`scopeExpanded=false`).
-  - В ветке bounded 1-step greenfield retry жёсткое условие `allMissingNonExistent` заменено выделением отсутствующих в `repoFiles` путей через `resolveNonExistentMissingPaths(...)` (с общим индексом `RepoPathIndex`) и фильтрацией через `filterSafeGreenfieldPaths(...)`.
-  - Сохранена защита Mechanism #13 (4B): `isCrossStackPoisonedScope(nonExistentMissingPaths, repoFiles, declaredScope)` блокирует неавторизованные foreign-stack пути даже в смешанных списках (`BelnapStatus.FALSE`).
-  - `eneikproductionsys-backend-1` пересобран и перезапущен (`docker compose up -d --build backend`), `/actuator/health -> {"status":"UP"}`.
+- **Закрыто — P0 WO #52 (`D001`/`D003`/`D013`, перевод воркеров на каскад Философа `LOCAL_AGY`):**
+  - `docker-compose.yml`: дефолты переключены на `WORKER_ENGINE_MODE:-LOCAL_AGY` и `DEEPSEEK_ENABLED:-false`.
+  - `WorkerExecutionRouter.resolveEngineMode()`: дефолтный fallback без настройки в БД/env переключён на `WorkerEngineType.LOCAL_AGY`.
+  - `scripts/sovereign_host_bridge.py`: дефолт `SOVEREIGN_BRIDGE_PROVIDER` переключён с `"deepseek_first"` на `"agy_only"` (`Gemini 4 Hydrogen (Medium)` -> `Gemini 4 Neon (Medium)`).
+  - `LocalAgyCommandBuilder.java`: `DEFAULT_FLASH_MODEL = "Gemini 4 Hydrogen (Medium)"`, `DEFAULT_PRO_MODEL = "Gemini 4 Neon (Medium)"`.
+  - Выкат: `docker compose up -d --build backend` выполнен (`localhost:8080/actuator/health -> UP`), `eneik-sovereign-bridge.service` перезапущен (`active`).
+  - Примечание по БД: `GET /api/settings` показывает `worker_engine_mode=HYBRID` и `deepseek_enabled=true` с `source=database`; `PUT /api/settings` требует операторский ключ (`401 UNAUTHORIZED`).
 - **Тесты-заслоны (`100% GREEN`):**
-  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `mvn test -B -Dtest=DeepSeekWorktreeExecutionEngineTest,DennettAutonomyFalsificationTest`): **`27/27 GREEN`** (`DeepSeekWorktreeExecutionEngineTest`: `21/21`, `DennettAutonomyFalsificationTest`: `6/6`, `Failures: 0`, `Errors: 0`, `Skipped: 0`), включая новые попперовские тесты `mixedScopeInsufficientRecoversViaContextExpansionThenGreenfieldRetry` и `mixedScopeInsufficientWithUnauthorizedForeignStackRemainsPoisoned`.
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=WorkerExecutionRouterTest,LocalAgyCommandBuilderTest,CynefinModelRoutingTest,DennettAutonomyFalsificationTest`): **`37/37 GREEN`** (`Failures: 0, Errors: 0, Skipped: 0`).
+  - `python3 -m py_compile scripts/sovereign_host_bridge.py`: `OK`.
 - **Очередь:**
   - [x] **P0 WO #50, WO #51, WO #52** — закрыты.
   - [ ] **Следующий такт:** ожидание нового наряда L1 в `docs/reports/MANAGER_STATE.md`.

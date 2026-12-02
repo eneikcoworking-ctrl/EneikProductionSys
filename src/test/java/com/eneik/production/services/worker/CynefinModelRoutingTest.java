@@ -1,5 +1,6 @@
 package com.eneik.production.services.worker;
 
+import com.eneik.production.services.worker.agy.LocalAgyCommandBuilder;
 import com.eneik.production.services.worker.deepseek.DeepSeekApiClient;
 import com.eneik.production.services.worker.deepseek.DeepSeekPatchParser;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,6 +17,7 @@ class CynefinModelRoutingTest {
             new DeepSeekPatchParser(),
             null
     );
+    private final LocalAgyCommandBuilder agyBuilder = new LocalAgyCommandBuilder();
 
     @ParameterizedTest
     @CsvSource({
@@ -31,5 +33,20 @@ class CynefinModelRoutingTest {
     void testCynefinModelRouting(String domain, String expectedModel) {
         String model = client.resolveModel(domain);
         assertEquals(expectedModel, model);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "clear, Gemini 4 Hydrogen (Medium)",
+            "simple, Gemini 4 Hydrogen (Medium)",
+            "complicated, Gemini 4 Hydrogen (Medium)",
+            "COMPLICATED, Gemini 4 Hydrogen (Medium)",
+            "complex, Gemini 4 Neon (Medium)",
+            "COMPLEX, Gemini 4 Neon (Medium)",
+            "'', Gemini 4 Hydrogen (Medium)"
+    })
+    @DisplayName("Cynefin Framework Routing: routes domain to Philosopher AGY cascade (Gemini 4 Hydrogen/Neon)")
+    void testAgyCynefinModelRouting(String domain, String expectedModel) {
+        assertEquals(expectedModel, agyBuilder.resolveModel(domain));
     }
 }

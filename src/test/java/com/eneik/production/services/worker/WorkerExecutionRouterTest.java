@@ -473,4 +473,29 @@ class WorkerExecutionRouterTest {
         verify(mockDeepSeek, never()).dispatch(any(), any(), any());
         verify(mockLocalAgy, never()).dispatch(any(), any(), any());
     }
+
+    @Test
+    @DisplayName("WO #52 (D001/D013): unset worker_engine_mode defaults to LOCAL_AGY and routes directly to LocalAgy without DeepSeek")
+    void unsetWorkerEngineModeDefaultsToLocalAgy() {
+        when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn(null);
+
+        AccountEntity localAgyAccount = new AccountEntity();
+        localAgyAccount.setId(UUID.randomUUID());
+        localAgyAccount.setName("remotecli3");
+        localAgyAccount.setProvider("LOCAL_AGY");
+        localAgyAccount.setStatus(AccountStatus.idle);
+        localAgyAccount.setEnabled(true);
+
+        when(mockLocalAgy.dispatch(task, localAgyAccount, "IMPLEMENTER"))
+                .thenReturn(WorkerDispatchResult.ok(UUID.randomUUID(), "local-agy-default", WorkerEngineType.LOCAL_AGY, null));
+
+        assertEquals(WorkerEngineType.LOCAL_AGY, router.resolveEngineMode());
+
+        WorkerDispatchResult result = router.dispatch(task, localAgyAccount, "IMPLEMENTER");
+        assertTrue(result.success());
+        assertEquals(WorkerEngineType.LOCAL_AGY, result.engineType());
+        verify(mockLocalAgy).dispatch(task, localAgyAccount, "IMPLEMENTER");
+        verifyNoInteractions(mockDeepSeek);
+        verifyNoInteractions(mockJules);
+    }
 }

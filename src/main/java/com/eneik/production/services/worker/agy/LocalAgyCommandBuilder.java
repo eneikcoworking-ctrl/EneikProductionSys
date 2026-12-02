@@ -13,16 +13,16 @@ import java.util.List;
 @Component
 public class LocalAgyCommandBuilder {
 
-    public static final String DEFAULT_FLASH_MODEL = "gemini-3.8-flash-medium";
-    public static final String DEFAULT_PRO_MODEL = "gemini-3.8-pro";
+    public static final String DEFAULT_FLASH_MODEL = "Gemini 4 Hydrogen (Medium)";
+    public static final String DEFAULT_PRO_MODEL = "Gemini 4 Neon (Medium)";
     public static final String DEFAULT_REMOTECLI3_BIN = "/home/remotecli3/.local/bin/agy";
     public static final String DEFAULT_ROOT_BIN = "/usr/local/bin/agy";
     public static final int DEFAULT_TIMEOUT_SECONDS = 180;
 
     /**
      * Resolves the appropriate model name according to Dave Snowden's Cynefin framework:
-     * - 'complex' -> gemini-3.8-pro
-     * - 'clear', 'simple', 'complicated', or default -> gemini-3.8-flash-medium
+     * - 'complex' -> Gemini 4 Neon (Medium)
+     * - 'clear', 'simple', 'complicated', or default -> Gemini 4 Hydrogen (Medium)
      */
     public String resolveModel(String cynefinDomain) {
         if ("complex".equalsIgnoreCase(cynefinDomain)) {
