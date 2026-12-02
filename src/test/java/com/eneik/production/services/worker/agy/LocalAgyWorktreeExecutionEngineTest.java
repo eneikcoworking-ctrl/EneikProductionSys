@@ -7,6 +7,8 @@ import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
 import com.eneik.production.services.github.GitHubPullRequestService;
+import com.eneik.production.services.worker.BelnapStatus;
+import com.eneik.production.services.worker.WorkerEngineType;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
 import com.eneik.production.services.worker.deepseek.ScopeStatus;
 import com.eneik.production.services.worker.verification.LocalVerificationRunner;
@@ -20,6 +22,7 @@ import org.mockito.ArgumentCaptor;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -96,5 +99,210 @@ class LocalAgyWorktreeExecutionEngineTest {
         assertNotNull(result);
         assertNotNull(result.externalSessionId());
         assertTrue(result.externalSessionId().startsWith("local-agy-"));
+    }
+
+    @Test
+    @DisplayName("dispatch fails honestly with push_failed and resyncs mirror without opening PR when git push throws")
+    void dispatchFailsHonestlyWhenPushThrows(@TempDir Path tempDir) throws Exception {
+        LocalAgyCliClient agyClient = mock(LocalAgyCliClient.class);
+        GitWorktreeExecutionManager worktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer fileScopeEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner verificationRunner = mock(LocalVerificationRunner.class);
+        JulesSessionRepository sessionRepository = mock(JulesSessionRepository.class);
+        AccountRepository accountRepository = mock(AccountRepository.class);
+        GitHubPullRequestService githubPrService = mock(GitHubPullRequestService.class);
+
+        LocalAgyWorktreeExecutionEngine engine = new LocalAgyWorktreeExecutionEngine(
+                agyClient, worktreeManager, fileScopeEnforcer, verificationRunner, sessionRepository, accountRepository, githubPrService
+        );
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("test-product");
+        TaskEntity task = buildCarrierTask(project);
+        AccountEntity account = new AccountEntity();
+        account.setName("remotecli3");
+
+        stubHappyDraftExecution(tempDir, agyClient, worktreeManager, fileScopeEnforcer, sessionRepository);
+        doThrow(new RuntimeException("remote rejected non-fast-forward"))
+                .when(worktreeManager).push(eq(tempDir), anyString());
+
+        var result = engine.dispatch(task, account, "NORMAL");
+
+        assertFalse(result.success());
+        assertEquals(WorkerEngineType.LOCAL_AGY, result.engineType());
+        assertNull(result.prUrl());
+        assertTrue(result.errorMessage().contains("PUSH_FAILED"));
+        verify(githubPrService, never()).createPullRequest(any(), any(), any(), any(), any());
+        verify(worktreeManager).resyncMirrorWithOriginMain(project);
+
+        ArgumentCaptor<JulesSessionEntity> captor = ArgumentCaptor.forClass(JulesSessionEntity.class);
+        verify(sessionRepository, atLeastOnce()).save(captor.capture());
+        JulesSessionEntity finalSaved = captor.getAllValues().get(captor.getAllValues().size() - 1);
+        assertEquals("push_failed", finalSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), finalSaved.getBelnapStatus());
+        assertNull(finalSaved.getPrUrl());
+        assertNotNull(finalSaved.getClosedAt());
+    }
+
+    @Test
+    @DisplayName("dispatch fails honestly with pr_creation_failed and resyncs mirror when GitHub PR returns empty")
+    void dispatchFailsHonestlyWhenPullRequestCreationReturnsEmpty(@TempDir Path tempDir) throws Exception {
+        LocalAgyCliClient agyClient = mock(LocalAgyCliClient.class);
+        GitWorktreeExecutionManager worktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer fileScopeEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner verificationRunner = mock(LocalVerificationRunner.class);
+        JulesSessionRepository sessionRepository = mock(JulesSessionRepository.class);
+        AccountRepository accountRepository = mock(AccountRepository.class);
+        GitHubPullRequestService githubPrService = mock(GitHubPullRequestService.class);
+
+        LocalAgyWorktreeExecutionEngine engine = new LocalAgyWorktreeExecutionEngine(
+                agyClient, worktreeManager, fileScopeEnforcer, verificationRunner, sessionRepository, accountRepository, githubPrService
+        );
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("test-product");
+        TaskEntity task = buildCarrierTask(project);
+        AccountEntity account = new AccountEntity();
+        account.setName("remotecli3");
+
+        stubHappyDraftExecution(tempDir, agyClient, worktreeManager, fileScopeEnforcer, sessionRepository);
+        when(githubPrService.createPullRequest(any(), any(), any(), any(), any())).thenReturn(Optional.empty());
+
+        var result = engine.dispatch(task, account, "NORMAL");
+
+        assertFalse(result.success());
+        assertEquals(WorkerEngineType.LOCAL_AGY, result.engineType());
+        assertNull(result.prUrl());
+        assertTrue(result.errorMessage().contains("PR_CREATION_FAILED"));
+        verify(worktreeManager).push(eq(tempDir), anyString());
+        verify(worktreeManager).resyncMirrorWithOriginMain(project);
+
+        ArgumentCaptor<JulesSessionEntity> captor = ArgumentCaptor.forClass(JulesSessionEntity.class);
+        verify(sessionRepository, atLeastOnce()).save(captor.capture());
+        JulesSessionEntity finalSaved = captor.getAllValues().get(captor.getAllValues().size() - 1);
+        assertEquals("pr_creation_failed", finalSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), finalSaved.getBelnapStatus());
+        assertNull(finalSaved.getPrUrl());
+        assertNotNull(finalSaved.getClosedAt());
+    }
+
+    @Test
+    @DisplayName("dispatch rejects orphan history before push or PR and resyncs mirror")
+    void dispatchRejectsOrphanHistoryBeforePushAndPullRequest(@TempDir Path tempDir) throws Exception {
+        LocalAgyCliClient agyClient = mock(LocalAgyCliClient.class);
+        GitWorktreeExecutionManager worktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer fileScopeEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner verificationRunner = mock(LocalVerificationRunner.class);
+        JulesSessionRepository sessionRepository = mock(JulesSessionRepository.class);
+        AccountRepository accountRepository = mock(AccountRepository.class);
+        GitHubPullRequestService githubPrService = mock(GitHubPullRequestService.class);
+
+        LocalAgyWorktreeExecutionEngine engine = new LocalAgyWorktreeExecutionEngine(
+                agyClient, worktreeManager, fileScopeEnforcer, verificationRunner, sessionRepository, accountRepository, githubPrService
+        );
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("test-product");
+        TaskEntity task = buildCarrierTask(project);
+        AccountEntity account = new AccountEntity();
+        account.setName("remotecli3");
+
+        stubHappyDraftExecution(tempDir, agyClient, worktreeManager, fileScopeEnforcer, sessionRepository);
+        doThrow(new IllegalStateException("No common history with origin/main"))
+                .when(worktreeManager).verifyCommonHistoryWithBase(eq(tempDir), eq("main"));
+
+        var result = engine.dispatch(task, account, "NORMAL");
+
+        assertFalse(result.success());
+        assertEquals(WorkerEngineType.LOCAL_AGY, result.engineType());
+        assertNull(result.prUrl());
+        assertTrue(result.errorMessage().contains("PR_CREATION_FAILED"));
+        verify(worktreeManager, never()).push(any(), anyString());
+        verify(githubPrService, never()).createPullRequest(any(), any(), any(), any(), any());
+        verify(worktreeManager).resyncMirrorWithOriginMain(project);
+
+        ArgumentCaptor<JulesSessionEntity> captor = ArgumentCaptor.forClass(JulesSessionEntity.class);
+        verify(sessionRepository, atLeastOnce()).save(captor.capture());
+        JulesSessionEntity finalSaved = captor.getAllValues().get(captor.getAllValues().size() - 1);
+        assertEquals("pr_creation_failed", finalSaved.getStatus());
+        assertEquals(BelnapStatus.FALSE.name(), finalSaved.getBelnapStatus());
+        assertNull(finalSaved.getPrUrl());
+    }
+
+    @Test
+    @DisplayName("poll treats push_failed and pr_creation_failed statuses as terminal failures")
+    void pollRecognizesPushFailedAndPrCreationFailedAsTerminalFailures() {
+        JulesSessionRepository sessionRepository = mock(JulesSessionRepository.class);
+        LocalAgyWorktreeExecutionEngine engine = new LocalAgyWorktreeExecutionEngine(
+                mock(LocalAgyCliClient.class),
+                mock(GitWorktreeExecutionManager.class),
+                mock(FileScopeEnforcer.class),
+                mock(LocalVerificationRunner.class),
+                sessionRepository,
+                mock(AccountRepository.class),
+                mock(GitHubPullRequestService.class)
+        );
+
+        UUID pushFailedId = UUID.randomUUID();
+        JulesSessionEntity pushFailed = new JulesSessionEntity();
+        pushFailed.setId(pushFailedId);
+        pushFailed.setStatus("push_failed");
+        pushFailed.setBelnapStatus(BelnapStatus.NEITHER.name());
+        pushFailed.setClosureReason("PUSH_FAILED: rejected");
+        when(sessionRepository.findById(pushFailedId)).thenReturn(Optional.of(pushFailed));
+
+        var pushPoll = engine.poll(pushFailedId);
+        assertTrue(pushPoll.isFailed());
+        assertFalse(pushPoll.isCompleted());
+        assertEquals("PUSH_FAILED: rejected", pushPoll.errorMessage());
+
+        UUID prFailedId = UUID.randomUUID();
+        JulesSessionEntity prFailed = new JulesSessionEntity();
+        prFailed.setId(prFailedId);
+        prFailed.setStatus("pr_creation_failed");
+        prFailed.setBelnapStatus(BelnapStatus.NEITHER.name());
+        prFailed.setClosureReason("PR_CREATION_FAILED: 422");
+        when(sessionRepository.findById(prFailedId)).thenReturn(Optional.of(prFailed));
+
+        var prPoll = engine.poll(prFailedId);
+        assertTrue(prPoll.isFailed());
+        assertFalse(prPoll.isCompleted());
+        assertEquals("PR_CREATION_FAILED: 422", prPoll.errorMessage());
+    }
+
+    private TaskEntity buildCarrierTask(ProjectEntity project) {
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Compiler Task");
+        task.setFileScope("[\".eneik/records/task-plan-1.json\"]");
+        task.setProject(project);
+        ObjectMapper mapper = new ObjectMapper();
+        var payload = mapper.createObjectNode();
+        payload.put(TaskEntity.CARRIER_PAYLOAD_KEY, TaskEntity.WISHLIST_COMPILER_TASK_TYPE);
+        task.setPayload(payload);
+        return task;
+    }
+
+    private void stubHappyDraftExecution(
+            Path tempDir,
+            LocalAgyCliClient agyClient,
+            GitWorktreeExecutionManager worktreeManager,
+            FileScopeEnforcer fileScopeEnforcer,
+            JulesSessionRepository sessionRepository) throws Exception {
+        when(sessionRepository.save(any(JulesSessionEntity.class))).thenAnswer(invocation -> {
+            JulesSessionEntity s = invocation.getArgument(0);
+            if (s.getId() == null) {
+                s.setId(UUID.randomUUID());
+            }
+            return s;
+        });
+        when(worktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(worktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(fileScopeEnforcer.parseDeclaredScope(any())).thenReturn(List.of(".eneik/records/task-plan-1.json"));
+        when(worktreeManager.readScopedFiles(any(), any())).thenReturn("{}");
+        DeepSeekResponse mockResponse = new DeepSeekResponse(
+                "Compiled", "OK", ScopeStatus.SUFFICIENT, List.of(), List.of(), 0, 0, 0, "gemini", "{}"
+        );
+        when(agyClient.generateSolution(any(), any(), any(), any())).thenReturn(mockResponse);
     }
 }

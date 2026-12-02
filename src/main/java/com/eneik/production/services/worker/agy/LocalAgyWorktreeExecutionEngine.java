@@ -286,15 +286,28 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
             if (success) {
                 String workerBranch = "worker/" + worktreeToken;
                 worktreeManager.commit(worktreePath, "feat(" + (task.getTitle() != null ? task.getTitle() : "worker") + "): implement task " + taskId);
+
+                try {
+                    worktreeManager.verifyCommonHistoryWithBase(worktreePath, startingBranch);
+                } catch (Exception orphanEx) {
+                    log.error("Task {}: Orphan history detected before PR creation: {}", taskId, orphanEx.getMessage());
+                    return failPublication(session, task, "pr_creation_failed",
+                            "PR_CREATION_FAILED: " + orphanEx.getMessage());
+                }
+
                 try {
                     worktreeManager.push(worktreePath, workerBranch);
-                } catch (Exception pe) {
-                    log.warn("worktreeManager.push failed for branch {}: {}", workerBranch, pe.getMessage());
+                } catch (Exception pushEx) {
+                    log.error("Task {}: Git push failed for branch {}: {}", taskId, workerBranch, pushEx.getMessage());
+                    return failPublication(session, task, "push_failed",
+                            "PUSH_FAILED: " + pushEx.getMessage());
                 }
 
                 pullRequestUrl = openPullRequest(task, workerBranch, startingBranch);
                 if (pullRequestUrl == null || pullRequestUrl.isBlank()) {
-                    throw new RuntimeException("Failed to open GitHub Pull Request for branch " + workerBranch);
+                    String err = "PR_CREATION_FAILED: Failed to open GitHub Pull Request for branch " + workerBranch;
+                    log.error("LocalAgyWorktreeEngine: Task {} PR creation FAILED: {}", taskId, err);
+                    return failPublication(session, task, "pr_creation_failed", err);
                 }
                 session.setPrUrl(pullRequestUrl);
                 session.setStatus("pr_opened");
@@ -344,7 +357,11 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
         if (belnap.isSuccess() || "pr_opened".equalsIgnoreCase(status) || "completed".equalsIgnoreCase(status)) {
             return WorkerPollResult.success(sessionId, session.getPrUrl());
         }
-        if (belnap.isFalsified() || "closed_no_code".equalsIgnoreCase(status) || "failed".equalsIgnoreCase(status)) {
+        if (belnap.isFalsified()
+                || "closed_no_code".equalsIgnoreCase(status)
+                || "failed".equalsIgnoreCase(status)
+                || "push_failed".equalsIgnoreCase(status)
+                || "pr_creation_failed".equalsIgnoreCase(status)) {
             return WorkerPollResult.failed(sessionId, session.getClosureReason());
         }
         if (belnap.isConflict() || "git_conflict_detected".equalsIgnoreCase(status)) {
@@ -363,6 +380,25 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
             session.setClosedAt(Instant.now());
             sessionRepository.save(session);
         }
+    }
+
+    private WorkerDispatchResult failPublication(
+            JulesSessionEntity session,
+            TaskEntity task,
+            String failureStatus,
+            String errorMessage) {
+        if (task.getProject() != null) {
+            worktreeManager.resyncMirrorWithOriginMain(task.getProject());
+        }
+        Instant now = Instant.now();
+        session.setPrUrl(null);
+        session.setStatus(failureStatus);
+        session.setBelnapStatus(BelnapStatus.FALSE.name());
+        session.setClosureReason(errorMessage);
+        session.setClosedAt(now);
+        session.setUpdatedAt(now);
+        sessionRepository.save(session);
+        return WorkerDispatchResult.failed(session.getId(), errorMessage, WorkerEngineType.LOCAL_AGY);
     }
 
     private String resolveStartingBranch(TaskEntity task) {
