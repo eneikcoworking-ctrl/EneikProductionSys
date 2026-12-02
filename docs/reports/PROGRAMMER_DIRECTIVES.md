@@ -1185,17 +1185,30 @@ rounded-2xl, чистая микро-граница, естественная м
 
 ---
 
-## §42. P0 Work Order #40 (Механизм №42, `D010`/`D003`/`D008` — Честный `push` и пересинхронизация bare-mirror в `LocalAgyWorktreeExecutionEngine`, 2026-12-01 22:06 UTC)
+## §42. P0 Work Order #40 (Механизм №42, `D010`/`D003`/`D008` — Честный `push`, проверка общей истории и пересинхронизация bare-mirror в `LocalAgyWorktreeExecutionEngine`, уточнено L1 2026-12-02 00:18 UTC)
 
-- **Основание:** Поручение Оператора `2026-12-01` (*«Убери все призраки и баги!! Особенно всякие баги и артефакты, которые мешают приёмке работы воркеров!»*).
-- **Эмпирический дефект (аудит L1 `2026-12-01 22:05 UTC`):**
-  - В `LocalAgyWorktreeExecutionEngine.java:289-297` сбой `worktreeManager.push(worktreePath, workerBranch)` перехватывается и проглатывается (`log.warn(...)`), после чего движок всё равно вызывает `openPullRequest(task, workerBranch, startingBranch)`.
-  - При провале `openPullRequest` `LocalAgyWorktreeExecutionEngine` (в отличие от `DeepSeekWorktreeExecutionEngine.java:424-443`) не вызывает `worktreeManager.resyncMirrorWithOriginMain(task.getProject())`, не ставит честный статус `pr_creation_failed` / `push_failed` и не возвращает чистый отказ с сохранением контекста причины.
+- **Основание:** Поручение Оператора `2026-12-01` (*«Убери все призраки и баги!! Особенно всякие баги и артефакты, которые мешают приёмке работы воркеров!»*) и единый контракт приёмки PR с эталоном `DeepSeekWorktreeExecutionEngine.java:405-453`.
+- **Эмпирический дефект (аудит L1 `2026-12-02 00:18 UTC`, `main = 2504496f`):**
+  - В `LocalAgyWorktreeExecutionEngine.java:286-298` перед `push` отсутствует `worktreeManager.verifyCommonHistoryWithBase(worktreePath, startingBranch)` (риск пуша orphan-коммита и `422 no history in common with main`).
+  - В `LocalAgyWorktreeExecutionEngine.java:289-293` сбой `worktreeManager.push(worktreePath, workerBranch)` перехватывается и проглатывается (`log.warn(...)`), после чего движок всё равно вызывает `openPullRequest(task, workerBranch, startingBranch)`.
+  - При провале `openPullRequest` (`:295-298`, пустой/null URL) бросается `RuntimeException` в общий `catch` (`:318-325`): статус пишется как `"closed_no_code"` вместо `"pr_creation_failed"`, `prUrl` не обнуляется явно, и `worktreeManager.resyncMirrorWithOriginMain(task.getProject())` не вызывается.
+- **Ответственный механизм и канонический контракт:**
+  - `src/main/java/com/eneik/production/services/worker/agy/LocalAgyWorktreeExecutionEngine.java` (выравнивание с `DeepSeekWorktreeExecutionEngine.java:405-453`):
+    - **Orphan / push failure:** при сбое `verifyCommonHistoryWithBase` или `worktreeManager.push` — `resyncMirrorWithOriginMain(task.getProject())` (если проект задан), `prUrl = null`, `status = "push_failed"` (для сбоя push) / `"pr_creation_failed"` (для orphan-истории), `belnapStatus = FALSE`, `closedAt = now`, `updatedAt = now`, возврат `WorkerDispatchResult.failed(sessionId, err, WorkerEngineType.LOCAL_AGY)`; `openPullRequest(...)` **не вызывается**.
+    - **PR creation failure:** при `pullRequestUrl == null || pullRequestUrl.isBlank()` — `resyncMirrorWithOriginMain(task.getProject())` (если проект задан), `prUrl = null`, `status = "pr_creation_failed"`, `belnapStatus = FALSE`, `closedAt = now`, `updatedAt = now`, возврат `WorkerDispatchResult.failed(sessionId, err, WorkerEngineType.LOCAL_AGY)`.
+    - **`poll(UUID sessionId)` (`:347`):** явно распознавать `"push_failed"` и `"pr_creation_failed"` как терминальный отказ наряду с `belnap.isFalsified()` / `"closed_no_code"` / `"failed"`.
 - **Философское основание (RAG):** `D010` (`ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK` — запрет на сокрытие физического сбоя git-push), `D003` (`RIGID_API_REFERENT` — единый контракт приёмки PR между `LOCAL_AGY` и `DEEPSEEK_WORKTREE`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
-- **Обязательные изменения L2 (строго 1 механизм — `LocalAgyWorktreeExecutionEngine.java`, БЕЗ разморозки `FACTORY_FROZEN`):**
-  1. Убрать `try/catch` с проглатыванием `worktreeManager.push(...)` в `LocalAgyWorktreeExecutionEngine.java:289-293`: при ошибке `push` пересинхронизировать bare-mirror (`worktreeManager.resyncMirrorWithOriginMain(task.getProject())`, если проект задан), перевести сессию в честный терминальный статус отказа (`push_failed`, `BelnapStatus.FALSE`) и вернуть `WorkerDispatchResult.failed(...)`.
-  2. При провале `openPullRequest(...)` (пустой/null URL или исключение) также вызывать `worktreeManager.resyncMirrorWithOriginMain(task.getProject())` (если проект задан) и фиксировать `pr_creation_failed` с `prUrl = null`.
-  3. **Попперовский тест-заслон (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):** добавить в `LocalAgyWorktreeExecutionEngineTest` проверки: (a) при исключении в `worktreeManager.push` `openPullRequest` **не** вызывается, вызывается `resyncMirrorWithOriginMain`, статус `push_failed`; (b) при пустом URL от `openPullRequest` вызывается `resyncMirrorWithOriginMain`, статус `pr_creation_failed`, `prUrl == null`.
+- **Обязательные изменения L2 (строго 1 механизм — `LocalAgyWorktreeExecutionEngine.java`, БЕЗ снятия `/etc/eneik/FACTORY_FROZEN` и без запуска `backend`/`patrol`/`watchdog`):**
+  1. Перед `worktreeManager.push` вызывать `worktreeManager.verifyCommonHistoryWithBase(worktreePath, startingBranch)`; при исключении — `resyncMirrorWithOriginMain`, `prUrl = null`, `status = "pr_creation_failed"`, `BelnapStatus.FALSE`, возврат `WorkerDispatchResult.failed(...)` (без вызова `push` и `openPullRequest`).
+  2. Убрать проглатывание ошибки `worktreeManager.push(worktreePath, workerBranch)` (`:289-293`): при исключении — `resyncMirrorWithOriginMain`, `prUrl = null`, `status = "push_failed"`, `BelnapStatus.FALSE`, `closedAt`/`updatedAt`, возврат `WorkerDispatchResult.failed(...)` (без вызова `openPullRequest`).
+  3. При пустом/null URL от `openPullRequest(...)` — `resyncMirrorWithOriginMain`, `prUrl = null`, `status = "pr_creation_failed"`, `BelnapStatus.FALSE`, `closedAt`/`updatedAt`, возврат `WorkerDispatchResult.failed(...)`.
+  4. В `poll()` (`:347`) добавить явную проверку `"push_failed"` и `"pr_creation_failed"`.
+  5. **Попперовские тесты-заслоны (`LocalAgyWorktreeExecutionEngineTest` + `DennettAutonomyFalsificationTest`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - (a) при исключении в `worktreeManager.push` `githubPrService.createPullRequest` вызывается `0` раз, вызывается `resyncMirrorWithOriginMain`, статус `push_failed`, `prUrl == null`;
+     - (b) при пустом `Optional.empty()` от `githubPrService.createPullRequest` вызывается `resyncMirrorWithOriginMain`, статус `pr_creation_failed`, `prUrl == null`;
+     - (c) при исключении в `verifyCommonHistoryWithBase` `push` и `createPullRequest` не вызываются, вызывается `resyncMirrorWithOriginMain`, статус `pr_creation_failed`;
+     - (d) `DennettAutonomyFalsificationTest` — `100% green`.
+  6. **Фиксация:** семантический коммит `fix(d010,d003): fail honestly on push and PR errors with mirror resync in LocalAgyWorktreeExecutionEngine` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **Следующая очередь по приёмке воркеров (по 1 механизму за такт, НЕ трогать в WO #40):**
   - **WO #41:** устранение гонки и дублирования `preSaved` (`local-agy-*`) vs `engineSessionId` (`superseded`) в `JulesDispatchService.java:746-827`.
   - **WO #42:** отвязка `handlePrOpenedWorkflow` и приёмки суверенных PR (`LOCAL_AGY`, `DEEPSEEK_WORKTREE`) от legacy `JulesDispatchService` / `JulesApiClient`.
