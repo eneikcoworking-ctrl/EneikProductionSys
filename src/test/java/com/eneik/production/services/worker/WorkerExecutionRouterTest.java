@@ -439,4 +439,38 @@ class WorkerExecutionRouterTest {
         verify(mockBudgetGuard).markExhausted(contains("HTTP 402"));
         verify(mockLocalAgy).dispatch(task, localAgyAccount, "IMPLEMENTER");
     }
+
+    @Test
+    @DisplayName("HYBRID failover DeepSeek -> LOCAL_AGY preserves existingSessionId across both engines")
+    void hybridFailoverPreservesExistingSessionIdAcrossBothEngines() {
+        when(mockSettings.effectiveValue("worker_engine_mode")).thenReturn("HYBRID");
+        when(mockSettings.effectiveValue("deepseek_api_key")).thenReturn("sk-global-deepseek-key");
+
+        UUID canonicalSessionId = UUID.randomUUID();
+        AccountEntity localAgyAccount = new AccountEntity();
+        localAgyAccount.setId(UUID.randomUUID());
+        localAgyAccount.setName("remotecli3");
+        localAgyAccount.setProvider("LOCAL_AGY");
+        localAgyAccount.setStatus(AccountStatus.idle);
+        localAgyAccount.setEnabled(true);
+
+        when(mockDeepSeek.dispatch(eq(task), any(), eq("IMPLEMENTER"), eq(canonicalSessionId)))
+                .thenThrow(new DeepSeekQuotaExhaustedException("HTTP 402 Insufficient Balance", 402));
+        when(mockLocalAgy.dispatch(task, localAgyAccount, "IMPLEMENTER", canonicalSessionId))
+                .thenReturn(WorkerDispatchResult.completed(
+                        canonicalSessionId,
+                        "local-agy-reused",
+                        WorkerEngineType.LOCAL_AGY,
+                        "https://github.com/owner/repo/pull/41"));
+
+        WorkerDispatchResult result = router.dispatch(task, localAgyAccount, "IMPLEMENTER", canonicalSessionId);
+
+        assertTrue(result.success());
+        assertEquals(canonicalSessionId, result.sessionId());
+        assertEquals(WorkerEngineType.LOCAL_AGY, result.engineType());
+        verify(mockDeepSeek).dispatch(eq(task), any(), eq("IMPLEMENTER"), eq(canonicalSessionId));
+        verify(mockLocalAgy).dispatch(task, localAgyAccount, "IMPLEMENTER", canonicalSessionId);
+        verify(mockDeepSeek, never()).dispatch(any(), any(), any());
+        verify(mockLocalAgy, never()).dispatch(any(), any(), any());
+    }
 }

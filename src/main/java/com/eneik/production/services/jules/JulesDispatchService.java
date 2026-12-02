@@ -541,12 +541,16 @@ public class JulesDispatchService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient;
 
-    private final java.util.concurrent.ExecutorService sovereignWorkerExecutor =
+    private java.util.concurrent.ExecutorService sovereignWorkerExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(8);
     private final java.util.Set<UUID> activeSovereignSessionIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Set<UUID> activeSovereignTaskIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Map<UUID, java.util.Set<UUID>> activeSovereignFallbackSessionsByTask =
             new java.util.concurrent.ConcurrentHashMap<>();
+
+    void setSovereignWorkerExecutor(java.util.concurrent.ExecutorService sovereignWorkerExecutor) {
+        this.sovereignWorkerExecutor = sovereignWorkerExecutor;
+    }
 
     boolean isSovereignSessionActive(JulesSessionEntity session) {
         if (session == null) {
@@ -744,8 +748,11 @@ public class JulesDispatchService {
                 boolean isMockRouter = workerExecutionRouter.getClass().getName().contains("Mock");
                 if (!isMockRouter) {
                     UUID worktreeToken = UUID.randomUUID();
+                    String externalPrefix = engineMode == com.eneik.production.services.worker.WorkerEngineType.DEEPSEEK_WORKTREE
+                            ? "deepseek-"
+                            : (engineMode == com.eneik.production.services.worker.WorkerEngineType.HYBRID ? "sovereign-" : "local-agy-");
                     session.setWorkerEngine(engineMode.name());
-                    session.setExternalSessionId("local-agy-" + worktreeToken);
+                    session.setExternalSessionId(externalPrefix + worktreeToken);
                     session.setStatus("running");
                     session.setBelnapStatus(com.eneik.production.services.worker.BelnapStatus.NEITHER.name());
                     session.setCreatedAt(Instant.now());
@@ -759,71 +766,93 @@ public class JulesDispatchService {
                         if (activeTaskId != null) {
                             activeSovereignTaskIds.add(activeTaskId);
                         }
-                        sovereignWorkerExecutor.submit(() -> {
-                            UUID engineSessionId = null;
-                            try {
-                                var asyncResult = workerExecutionRouter.dispatch(task, account, mode);
-                                if (asyncResult != null && asyncResult.sessionId() != null) {
-                                    engineSessionId = asyncResult.sessionId();
-                                    activeSovereignSessionIds.add(engineSessionId);
-                                }
-                                JulesSessionEntity finished = julesSessionRepository.findById(preSavedId).orElse(null);
-                                // Mechanism #13 (4A): If router/engine created a separate session, close orphaned preSaved session
-                                if (asyncResult != null && asyncResult.sessionId() != null && !asyncResult.sessionId().equals(preSavedId)) {
-                                    if (finished != null && ("running".equalsIgnoreCase(finished.getStatus()) || "queued".equalsIgnoreCase(finished.getStatus()))) {
-                                        finished.setStatus("superseded");
-                                        finished.setClosureReason("Superseded by engine session " + asyncResult.sessionId());
-                                        finished.setClosedAt(Instant.now());
-                                        finished.setUpdatedAt(Instant.now());
-                                        julesSessionRepository.save(finished);
+                        try {
+                            sovereignWorkerExecutor.submit(() -> {
+                                UUID engineSessionId = null;
+                                try {
+                                    var asyncResult = workerExecutionRouter.dispatch(task, account, mode, preSavedId);
+                                    if (asyncResult != null && asyncResult.sessionId() != null) {
+                                        engineSessionId = asyncResult.sessionId();
+                                        activeSovereignSessionIds.add(engineSessionId);
                                     }
-                                    finished = julesSessionRepository.findById(asyncResult.sessionId()).orElse(finished);
-                                }
-                                if (finished != null) {
-                                    String st = finished.getStatus();
-                                    if ("pr_opened".equalsIgnoreCase(st) || "completed".equalsIgnoreCase(st)) {
-                                        handlePrOpenedWorkflow(finished);
-                                    } else if (asyncResult == null || !asyncResult.success()) {
-                                        String err = asyncResult != null && asyncResult.errorMessage() != null
-                                                ? asyncResult.errorMessage()
-                                                : "Sovereign worker execution failed";
-                                        if ("running".equalsIgnoreCase(st) || "queued".equalsIgnoreCase(st)) {
-                                            finished.setStatus("failed");
-                                            finished.setClosureReason(err);
+                                    JulesSessionEntity finished = julesSessionRepository.findById(preSavedId).orElse(null);
+                                    // Defensive fallback only: close preSaved as superseded if an external/mock engine returned a different sessionId
+                                    if (asyncResult != null && asyncResult.sessionId() != null && !asyncResult.sessionId().equals(preSavedId)) {
+                                        if (finished != null && ("running".equalsIgnoreCase(finished.getStatus()) || "queued".equalsIgnoreCase(finished.getStatus()))) {
+                                            finished.setStatus("superseded");
+                                            finished.setClosureReason("Superseded by engine session " + asyncResult.sessionId());
                                             finished.setClosedAt(Instant.now());
                                             finished.setUpdatedAt(Instant.now());
                                             julesSessionRepository.save(finished);
                                         }
-                                        claimService.releaseClaimToQueue(task.getId(), err);
+                                        finished = julesSessionRepository.findById(asyncResult.sessionId()).orElse(finished);
+                                    }
+                                    if (finished != null) {
+                                        String st = finished.getStatus();
+                                        if ("pr_opened".equalsIgnoreCase(st) || "completed".equalsIgnoreCase(st)) {
+                                            handlePrOpenedWorkflow(finished);
+                                        } else if (asyncResult == null || !asyncResult.success()) {
+                                            String err = asyncResult != null && asyncResult.errorMessage() != null
+                                                    ? asyncResult.errorMessage()
+                                                    : "Sovereign worker execution failed";
+                                            if ("running".equalsIgnoreCase(st) || "queued".equalsIgnoreCase(st)) {
+                                                finished.setStatus("failed");
+                                                finished.setClosureReason(err);
+                                                finished.setClosedAt(Instant.now());
+                                                finished.setUpdatedAt(Instant.now());
+                                                julesSessionRepository.save(finished);
+                                            }
+                                            claimService.releaseClaimToQueue(task.getId(), err);
+                                        }
+                                    }
+                                } catch (Exception ex) {
+                                    log.error("Async sovereign worker dispatch failed for task {}: {}", task.getId(), ex.getMessage(), ex);
+                                    String err = "Async worker error: " + ex.getMessage();
+                                    julesSessionRepository.findById(preSavedId).ifPresent(s -> {
+                                        if ("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus())) {
+                                            s.setStatus("failed");
+                                            s.setClosureReason(err);
+                                            s.setClosedAt(Instant.now());
+                                            s.setUpdatedAt(Instant.now());
+                                            julesSessionRepository.save(s);
+                                        }
+                                    });
+                                    claimService.releaseClaimToQueue(task.getId(), err);
+                                } finally {
+                                    activeSovereignSessionIds.remove(preSavedId);
+                                    if (engineSessionId != null) {
+                                        activeSovereignSessionIds.remove(engineSessionId);
+                                    }
+                                    if (activeTaskId != null) {
+                                        activeSovereignTaskIds.remove(activeTaskId);
+                                        java.util.Set<UUID> fallbackSessionIds = activeSovereignFallbackSessionsByTask.remove(activeTaskId);
+                                        if (fallbackSessionIds != null) {
+                                            activeSovereignSessionIds.removeAll(fallbackSessionIds);
+                                        }
                                     }
                                 }
-                            } catch (Exception ex) {
-                                log.error("Async sovereign worker dispatch failed for task {}: {}", task.getId(), ex.getMessage(), ex);
-                                String err = "Async worker error: " + ex.getMessage();
-                                julesSessionRepository.findById(preSavedId).ifPresent(s -> {
-                                    if ("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus())) {
-                                        s.setStatus("failed");
-                                        s.setClosureReason(err);
-                                        s.setClosedAt(Instant.now());
-                                        s.setUpdatedAt(Instant.now());
-                                        julesSessionRepository.save(s);
-                                    }
-                                });
-                                claimService.releaseClaimToQueue(task.getId(), err);
-                            } finally {
-                                activeSovereignSessionIds.remove(preSavedId);
-                                if (engineSessionId != null) {
-                                    activeSovereignSessionIds.remove(engineSessionId);
-                                }
-                                if (activeTaskId != null) {
-                                    activeSovereignTaskIds.remove(activeTaskId);
-                                    java.util.Set<UUID> fallbackSessionIds = activeSovereignFallbackSessionsByTask.remove(activeTaskId);
-                                    if (fallbackSessionIds != null) {
-                                        activeSovereignSessionIds.removeAll(fallbackSessionIds);
-                                    }
+                            });
+                        } catch (RuntimeException submitEx) {
+                            log.error("Failed to submit sovereign worker task {} to executor: {}", task.getId(), submitEx.getMessage(), submitEx);
+                            activeSovereignSessionIds.remove(preSavedId);
+                            if (activeTaskId != null) {
+                                activeSovereignTaskIds.remove(activeTaskId);
+                                java.util.Set<UUID> fallbackSessionIds = activeSovereignFallbackSessionsByTask.remove(activeTaskId);
+                                if (fallbackSessionIds != null) {
+                                    activeSovereignSessionIds.removeAll(fallbackSessionIds);
                                 }
                             }
-                        });
+                            String err = "Sovereign worker executor rejected task: " + submitEx.getMessage();
+                            Instant now = Instant.now();
+                            JulesSessionEntity failedSession = julesSessionRepository.findById(preSavedId).orElse(preSaved);
+                            failedSession.setStatus("failed");
+                            failedSession.setClosureReason(err);
+                            failedSession.setClosedAt(now);
+                            failedSession.setUpdatedAt(now);
+                            julesSessionRepository.save(failedSession);
+                            claimService.releaseClaimToQueue(task.getId(), err);
+                            return failedSession;
+                        }
                         return preSaved;
                     }
                 }

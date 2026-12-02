@@ -114,38 +114,58 @@ public class WorkerExecutionRouter {
      * DEEPSEEK -> LOCAL_AGY (Google Jules permanently removed from execution chain, WO #13).
      */
     public WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode) {
+        return dispatch(task, account, mode, null);
+    }
+
+    /**
+     * Dispatches task reusing an existing canonical session row when {@code existingSessionId} is supplied,
+     * including across HYBRID failover (DeepSeek -> LOCAL_AGY).
+     */
+    public WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode, UUID existingSessionId) {
         WorkerEngineType engineMode = resolveEngineMode();
 
         if (engineMode == WorkerEngineType.JULES) {
             log.warn("WorkerExecutionRouter: rejecting dispatch for task {} because GOOGLE_JULES_DECOMMISSIONED",
                     task != null ? task.getId() : null);
-            return WorkerDispatchResult.failed(
-                    "GOOGLE_JULES_DECOMMISSIONED: Google Jules is removed from the execution chain",
-                    WorkerEngineType.JULES);
+            return existingSessionId != null
+                    ? WorkerDispatchResult.failed(existingSessionId,
+                            "GOOGLE_JULES_DECOMMISSIONED: Google Jules is removed from the execution chain",
+                            WorkerEngineType.JULES)
+                    : WorkerDispatchResult.failed(
+                            "GOOGLE_JULES_DECOMMISSIONED: Google Jules is removed from the execution chain",
+                            WorkerEngineType.JULES);
         }
 
         if (engineMode == WorkerEngineType.LOCAL_AGY || engineMode == WorkerEngineType.LOCAL_AGY_CLI) {
             if (localAgyEngine != null) {
                 AccountEntity targetAccount = resolveLocalAgyTargetAccount(account);
-                return localAgyEngine.dispatch(task, targetAccount, mode);
+                return dispatchToLocalAgy(task, targetAccount, mode, existingSessionId);
             }
             log.warn("LOCAL_AGY requested but engine bean is null (Google Jules decommissioned)");
-            return WorkerDispatchResult.failed(
-                    "NO_SOVEREIGN_WORKER_AVAILABLE: LOCAL_AGY engine is not available",
-                    WorkerEngineType.LOCAL_AGY);
+            return existingSessionId != null
+                    ? WorkerDispatchResult.failed(existingSessionId,
+                            "NO_SOVEREIGN_WORKER_AVAILABLE: LOCAL_AGY engine is not available",
+                            WorkerEngineType.LOCAL_AGY)
+                    : WorkerDispatchResult.failed(
+                            "NO_SOVEREIGN_WORKER_AVAILABLE: LOCAL_AGY engine is not available",
+                            WorkerEngineType.LOCAL_AGY);
         }
 
         if (engineMode == WorkerEngineType.DEEPSEEK_WORKTREE) {
             DeepSeekBudgetGuardClient.BudgetDecision budget = checkDeepSeekBudgetGuard();
             if (!budget.allowed()) {
                 log.warn("WorkerExecutionRouter (DEEPSEEK_WORKTREE): blocked by eneik_budget_guard ({})", budget.reason());
-                return WorkerDispatchResult.failed(
-                        "DEEPSEEK_BUDGET_GUARD_BLOCKED: " + budget.reason(),
-                        WorkerEngineType.DEEPSEEK_WORKTREE);
+                return existingSessionId != null
+                        ? WorkerDispatchResult.failed(existingSessionId,
+                                "DEEPSEEK_BUDGET_GUARD_BLOCKED: " + budget.reason(),
+                                WorkerEngineType.DEEPSEEK_WORKTREE)
+                        : WorkerDispatchResult.failed(
+                                "DEEPSEEK_BUDGET_GUARD_BLOCKED: " + budget.reason(),
+                                WorkerEngineType.DEEPSEEK_WORKTREE);
             }
             AccountEntity targetAccount = resolveDeepSeekTargetAccount(account);
             try {
-                return deepSeekEngine.dispatch(task, targetAccount, mode);
+                return dispatchToDeepSeek(task, targetAccount, mode, existingSessionId);
             } catch (DeepSeekQuotaExhaustedException e) {
                 notifyBudgetGuardExhausted(e);
                 throw e;
@@ -158,12 +178,12 @@ public class WorkerExecutionRouter {
             if (!budget.allowed()) {
                 log.warn("WorkerExecutionRouter (HYBRID): DeepSeek blocked by eneik_budget_guard ({}). Failing over to LOCAL_AGY...",
                         budget.reason());
-                return dispatchLocalAgyOnly(task, account, mode, "DeepSeek budget_guard blocked: " + budget.reason());
+                return dispatchLocalAgyOnly(task, account, mode, existingSessionId, "DeepSeek budget_guard blocked: " + budget.reason());
             }
             AccountEntity targetAccount = resolveDeepSeekTargetAccount(account);
             try {
                 log.info("WorkerExecutionRouter (HYBRID): Attempting dispatch via sovereign DeepSeek Worktree...");
-                return deepSeekEngine.dispatch(task, targetAccount, mode);
+                return dispatchToDeepSeek(task, targetAccount, mode, existingSessionId);
             } catch (DeepSeekQuotaExhaustedException e) {
                 log.warn("Cranes Homeostasis triggered! DeepSeek account {} quota/rate limit error ({}): {}. Falling back to LOCAL_AGY...",
                         targetAccount != null ? targetAccount.getName() : "default", e.getStatusCode(), e.getMessage());
@@ -175,16 +195,28 @@ public class WorkerExecutionRouter {
                     accountRepository.save(targetAccount);
                 }
 
-                // Sovereign failover to LOCAL_AGY only (never Jules)
-                return dispatchLocalAgyOnly(task, account, mode, "DeepSeek quota exhausted (" + e.getStatusCode() + ")");
+                // Sovereign failover to LOCAL_AGY only (never Jules), preserving canonical sessionId
+                return dispatchLocalAgyOnly(task, account, mode, existingSessionId, "DeepSeek quota exhausted (" + e.getStatusCode() + ")");
             } catch (Exception e) {
                 log.warn("DeepSeek execution encountered error: {}. Cranes fallback to LOCAL_AGY...", e.getMessage());
-                return dispatchLocalAgyOnly(task, account, mode, "DeepSeek error: " + e.getMessage());
+                return dispatchLocalAgyOnly(task, account, mode, existingSessionId, "DeepSeek error: " + e.getMessage());
             }
         }
 
         // No DeepSeek keys -> directly engage zero-cost sovereign LOCAL_AGY
-        return dispatchLocalAgyOnly(task, account, mode, "DeepSeek unavailable");
+        return dispatchLocalAgyOnly(task, account, mode, existingSessionId, "DeepSeek unavailable");
+    }
+
+    private WorkerDispatchResult dispatchToDeepSeek(TaskEntity task, AccountEntity targetAccount, String mode, UUID existingSessionId) {
+        return existingSessionId != null
+                ? deepSeekEngine.dispatch(task, targetAccount, mode, existingSessionId)
+                : deepSeekEngine.dispatch(task, targetAccount, mode);
+    }
+
+    private WorkerDispatchResult dispatchToLocalAgy(TaskEntity task, AccountEntity targetAccount, String mode, UUID existingSessionId) {
+        return existingSessionId != null
+                ? localAgyEngine.dispatch(task, targetAccount, mode, existingSessionId)
+                : localAgyEngine.dispatch(task, targetAccount, mode);
     }
 
     private DeepSeekBudgetGuardClient.BudgetDecision checkDeepSeekBudgetGuard() {
@@ -200,34 +232,50 @@ public class WorkerExecutionRouter {
         }
     }
 
-    private WorkerDispatchResult dispatchLocalAgyOnly(TaskEntity task, AccountEntity account, String mode, String priorReason) {
+    private WorkerDispatchResult dispatchLocalAgyOnly(
+            TaskEntity task, AccountEntity account, String mode, UUID existingSessionId, String priorReason) {
         if (localAgyEngine != null) {
             try {
                 AccountEntity targetAccount = resolveLocalAgyTargetAccount(account);
                 log.info("WorkerExecutionRouter: Dispatching via Zero-Cost LOCAL_AGY sovereign engine (account={})...",
                         targetAccount != null ? targetAccount.getName() : "default");
-                WorkerDispatchResult agyResult = localAgyEngine.dispatch(task, targetAccount, mode);
+                WorkerDispatchResult agyResult = dispatchToLocalAgy(task, targetAccount, mode, existingSessionId);
                 if (agyResult != null && agyResult.success()) {
                     return agyResult;
                 }
                 String agyErr = agyResult != null && agyResult.errorMessage() != null
                         ? agyResult.errorMessage()
                         : "LOCAL_AGY returned unconfirmed/failed result";
+                UUID failedSessionId = agyResult != null && agyResult.sessionId() != null
+                        ? agyResult.sessionId()
+                        : existingSessionId;
                 log.warn("LOCAL_AGY dispatch failed ({}); Google Jules is decommissioned — releasing task to queue.", agyErr);
-                return WorkerDispatchResult.failed(
-                        "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY failed: " + agyErr,
-                        WorkerEngineType.LOCAL_AGY);
+                return failedSessionId != null
+                        ? WorkerDispatchResult.failed(failedSessionId,
+                                "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY failed: " + agyErr,
+                                WorkerEngineType.LOCAL_AGY)
+                        : WorkerDispatchResult.failed(
+                                "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY failed: " + agyErr,
+                                WorkerEngineType.LOCAL_AGY);
             } catch (Exception e) {
                 log.warn("LOCAL_AGY encountered exception ({}); Google Jules is decommissioned — releasing task to queue.", e.getMessage());
-                return WorkerDispatchResult.failed(
-                        "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY exception: " + e.getMessage(),
-                        WorkerEngineType.LOCAL_AGY);
+                return existingSessionId != null
+                        ? WorkerDispatchResult.failed(existingSessionId,
+                                "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY exception: " + e.getMessage(),
+                                WorkerEngineType.LOCAL_AGY)
+                        : WorkerDispatchResult.failed(
+                                "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY exception: " + e.getMessage(),
+                                WorkerEngineType.LOCAL_AGY);
             }
         }
         log.warn("WorkerExecutionRouter: No sovereign worker available ({}; LOCAL_AGY bean is null). Google Jules is decommissioned.", priorReason);
-        return WorkerDispatchResult.failed(
-                "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY engine is not available",
-                WorkerEngineType.LOCAL_AGY);
+        return existingSessionId != null
+                ? WorkerDispatchResult.failed(existingSessionId,
+                        "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY engine is not available",
+                        WorkerEngineType.LOCAL_AGY)
+                : WorkerDispatchResult.failed(
+                        "NO_SOVEREIGN_WORKER_AVAILABLE: " + priorReason + "; LOCAL_AGY engine is not available",
+                        WorkerEngineType.LOCAL_AGY);
     }
 
     public WorkerPollResult poll(UUID sessionId) {

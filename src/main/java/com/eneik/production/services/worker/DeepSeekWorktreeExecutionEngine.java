@@ -122,39 +122,63 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
 
     @Override
     public WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode) {
-        UUID taskId = task.getId();
-        log.info("DeepSeekWorktreeEngine: dispatching task {} [Cynefin: {}, Mode: {}]",
-                taskId, task.getCynefinDomain(), mode);
+        return dispatch(task, account, mode, null);
+    }
 
-        // 1. Initialize or reuse pre-dispatched session entity (from JulesDispatchService) with Belnap NEITHER
+    @Override
+    public WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode, UUID existingSessionId) {
+        UUID taskId = task.getId();
+        log.info("DeepSeekWorktreeEngine: dispatching task {} [Cynefin: {}, Mode: {}, existingSessionId: {}]",
+                taskId, task.getCynefinDomain(), mode, existingSessionId);
+
+        // 1. Reuse canonical session by existingSessionId (or fallback pre-dispatched lookup), else create new
         JulesSessionEntity session = null;
         UUID worktreeToken = null;
-        List<JulesSessionEntity> existingSessions = sessionRepository.findByTaskId(taskId);
-        if (existingSessions != null) {
-            for (JulesSessionEntity s : existingSessions) {
-                if (("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus()))
-                        && s.getWorktreePath() == null
-                        && s.getExternalSessionId() != null
-                        && (s.getExternalSessionId().startsWith("local-agy-") || s.getExternalSessionId().startsWith("deepseek-"))) {
-                    String extId = s.getExternalSessionId();
-                    String suffix = extId.startsWith("local-agy-")
-                            ? extId.substring("local-agy-".length())
-                            : extId.substring("deepseek-".length());
-                    try {
-                        worktreeToken = UUID.fromString(suffix);
-                    } catch (IllegalArgumentException ignored) {
-                        worktreeToken = UUID.randomUUID();
+        if (existingSessionId != null) {
+            session = sessionRepository.findById(existingSessionId).orElse(null);
+            if (session != null) {
+                worktreeToken = extractWorktreeToken(session.getExternalSessionId());
+                Instant now = Instant.now();
+                session.setWorkerEngine("DEEPSEEK_WORKTREE");
+                session.setExternalSessionId("deepseek-" + worktreeToken);
+                if (account != null) {
+                    session.setAccountId(account.getId());
+                }
+                session.setStatus("running");
+                session.setBelnapStatus(BelnapStatus.NEITHER.name());
+                session.setClosureReason(null);
+                session.setClosedAt(null);
+                session.setWorktreePath(null);
+                session.setUpdatedAt(now);
+                session.setLastProgressAt(now);
+                JulesSessionEntity saved = sessionRepository.save(session);
+                if (saved != null) {
+                    session = saved;
+                }
+            }
+        }
+        if (session == null && existingSessionId == null) {
+            List<JulesSessionEntity> existingSessions = sessionRepository.findByTaskId(taskId);
+            if (existingSessions != null) {
+                for (JulesSessionEntity s : existingSessions) {
+                    if (("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus()))
+                            && s.getWorktreePath() == null
+                            && s.getExternalSessionId() != null
+                            && (s.getExternalSessionId().startsWith("local-agy-")
+                            || s.getExternalSessionId().startsWith("deepseek-")
+                            || s.getExternalSessionId().startsWith("sovereign-"))) {
+                        worktreeToken = extractWorktreeToken(s.getExternalSessionId());
+                        session = s;
+                        session.setWorkerEngine("DEEPSEEK_WORKTREE");
+                        session.setExternalSessionId("deepseek-" + worktreeToken);
+                        if (account != null) {
+                            session.setAccountId(account.getId());
+                        }
+                        session.setUpdatedAt(Instant.now());
+                        session.setLastProgressAt(Instant.now());
+                        session = sessionRepository.save(session);
+                        break;
                     }
-                    session = s;
-                    session.setWorkerEngine("DEEPSEEK_WORKTREE");
-                    session.setExternalSessionId("deepseek-" + worktreeToken);
-                    if (account != null) {
-                        session.setAccountId(account.getId());
-                    }
-                    session.setUpdatedAt(Instant.now());
-                    session.setLastProgressAt(Instant.now());
-                    session = sessionRepository.save(session);
-                    break;
                 }
             }
         }
@@ -870,5 +894,20 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
     private String truncateLogs(String text, int maxLength) {
         if (text == null) return "";
         return text.length() <= maxLength ? text : text.substring(0, maxLength) + "...";
+    }
+
+    private static UUID extractWorktreeToken(String externalSessionId) {
+        if (externalSessionId != null) {
+            for (String prefix : List.of("deepseek-", "local-agy-", "sovereign-")) {
+                if (externalSessionId.startsWith(prefix)) {
+                    try {
+                        return UUID.fromString(externalSessionId.substring(prefix.length()));
+                    } catch (IllegalArgumentException ignored) {
+                        return UUID.randomUUID();
+                    }
+                }
+            }
+        }
+        return UUID.randomUUID();
     }
 }

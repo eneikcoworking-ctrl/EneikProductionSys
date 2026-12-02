@@ -101,25 +101,55 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
 
     @Override
     public WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode) {
-        UUID taskId = task.getId();
-        log.info("LocalAgyWorktreeEngine: dispatching task {} [Cynefin: {}, Mode: {}]",
-                taskId, task.getCynefinDomain(), mode);
+        return dispatch(task, account, mode, null);
+    }
 
-        // 1. Initialize or reuse pre-dispatched session entity with Belnap NEITHER
+    @Override
+    public WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode, UUID existingSessionId) {
+        UUID taskId = task.getId();
+        log.info("LocalAgyWorktreeEngine: dispatching task {} [Cynefin: {}, Mode: {}, existingSessionId: {}]",
+                taskId, task.getCynefinDomain(), mode, existingSessionId);
+
+        // 1. Reuse canonical session by existingSessionId (or fallback pre-dispatched lookup), else create new
         JulesSessionEntity session = null;
         UUID worktreeToken = null;
-        List<JulesSessionEntity> existingSessions = sessionRepository.findByTaskId(taskId);
-        if (existingSessions != null) {
-            for (JulesSessionEntity s : existingSessions) {
-                if (("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus()))
-                        && s.getExternalSessionId() != null
-                        && s.getExternalSessionId().startsWith("local-agy-")
-                        && s.getWorktreePath() == null) {
-                    try {
-                        worktreeToken = UUID.fromString(s.getExternalSessionId().substring("local-agy-".length()));
-                        session = s;
-                        break;
-                    } catch (IllegalArgumentException ignored) {
+        if (existingSessionId != null) {
+            session = sessionRepository.findById(existingSessionId).orElse(null);
+            if (session != null) {
+                worktreeToken = extractWorktreeToken(session.getExternalSessionId());
+                Instant now = Instant.now();
+                session.setWorkerEngine("LOCAL_AGY");
+                session.setExternalSessionId("local-agy-" + worktreeToken);
+                if (account != null) {
+                    session.setAccountId(account.getId());
+                }
+                session.setStatus("running");
+                session.setBelnapStatus(BelnapStatus.NEITHER.name());
+                session.setClosureReason(null);
+                session.setClosedAt(null);
+                session.setWorktreePath(null);
+                session.setUpdatedAt(now);
+                session.setLastProgressAt(now);
+                JulesSessionEntity saved = sessionRepository.save(session);
+                if (saved != null) {
+                    session = saved;
+                }
+            }
+        }
+        if (session == null && existingSessionId == null) {
+            List<JulesSessionEntity> existingSessions = sessionRepository.findByTaskId(taskId);
+            if (existingSessions != null) {
+                for (JulesSessionEntity s : existingSessions) {
+                    if (("running".equalsIgnoreCase(s.getStatus()) || "queued".equalsIgnoreCase(s.getStatus()))
+                            && s.getExternalSessionId() != null
+                            && s.getExternalSessionId().startsWith("local-agy-")
+                            && s.getWorktreePath() == null) {
+                        try {
+                            worktreeToken = UUID.fromString(s.getExternalSessionId().substring("local-agy-".length()));
+                            session = s;
+                            break;
+                        } catch (IllegalArgumentException ignored) {
+                        }
                     }
                 }
             }
@@ -537,5 +567,20 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
         if (output == null) return "";
         if (output.length() <= maxChars) return output;
         return output.substring(output.length() - maxChars);
+    }
+
+    private static UUID extractWorktreeToken(String externalSessionId) {
+        if (externalSessionId != null) {
+            for (String prefix : List.of("local-agy-", "deepseek-", "sovereign-")) {
+                if (externalSessionId.startsWith(prefix)) {
+                    try {
+                        return UUID.fromString(externalSessionId.substring(prefix.length()));
+                    } catch (IllegalArgumentException ignored) {
+                        return UUID.randomUUID();
+                    }
+                }
+            }
+        }
+        return UUID.randomUUID();
     }
 }

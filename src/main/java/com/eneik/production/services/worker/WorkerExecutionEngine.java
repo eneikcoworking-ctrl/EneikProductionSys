@@ -17,6 +17,10 @@ public interface WorkerExecutionEngine {
 
     WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode);
 
+    default WorkerDispatchResult dispatch(TaskEntity task, AccountEntity account, String mode, UUID existingSessionId) {
+        return dispatch(task, account, mode);
+    }
+
     WorkerPollResult poll(UUID sessionId);
 
     void cancel(UUID sessionId, String reason);
