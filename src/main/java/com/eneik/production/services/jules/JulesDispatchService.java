@@ -541,6 +541,9 @@ public class JulesDispatchService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.eneik.production.services.judgment.JudgmentAgentClient judgmentAgentClient;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.worker.SovereignPrAcceptanceService sovereignPrAcceptanceService;
+
     private java.util.concurrent.ExecutorService sovereignWorkerExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(8);
     private final java.util.Set<UUID> activeSovereignSessionIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -550,6 +553,35 @@ public class JulesDispatchService {
 
     void setSovereignWorkerExecutor(java.util.concurrent.ExecutorService sovereignWorkerExecutor) {
         this.sovereignWorkerExecutor = sovereignWorkerExecutor;
+    }
+
+    private void clearActiveSovereignTracking(UUID preSavedId, UUID engineSessionId, UUID activeTaskId) {
+        if (preSavedId != null) {
+            activeSovereignSessionIds.remove(preSavedId);
+        }
+        if (engineSessionId != null) {
+            activeSovereignSessionIds.remove(engineSessionId);
+        }
+        if (activeTaskId != null) {
+            activeSovereignTaskIds.remove(activeTaskId);
+            java.util.Set<UUID> fallbackSessionIds = activeSovereignFallbackSessionsByTask.remove(activeTaskId);
+            if (fallbackSessionIds != null) {
+                activeSovereignSessionIds.removeAll(fallbackSessionIds);
+            }
+        }
+    }
+
+    public void setSovereignPrAcceptanceService(
+            com.eneik.production.services.worker.SovereignPrAcceptanceService sovereignPrAcceptanceService) {
+        this.sovereignPrAcceptanceService = sovereignPrAcceptanceService;
+    }
+
+    private com.eneik.production.services.worker.SovereignPrAcceptanceService resolveSovereignPrAcceptanceService() {
+        if (sovereignPrAcceptanceService == null) {
+            sovereignPrAcceptanceService = new com.eneik.production.services.worker.SovereignPrAcceptanceService(
+                    julesSessionRepository, taskRepository, claimService, systemProgressTracker);
+        }
+        return sovereignPrAcceptanceService;
     }
 
     boolean isSovereignSessionActive(JulesSessionEntity session) {
@@ -819,29 +851,12 @@ public class JulesDispatchService {
                                     });
                                     claimService.releaseClaimToQueue(task.getId(), err);
                                 } finally {
-                                    activeSovereignSessionIds.remove(preSavedId);
-                                    if (engineSessionId != null) {
-                                        activeSovereignSessionIds.remove(engineSessionId);
-                                    }
-                                    if (activeTaskId != null) {
-                                        activeSovereignTaskIds.remove(activeTaskId);
-                                        java.util.Set<UUID> fallbackSessionIds = activeSovereignFallbackSessionsByTask.remove(activeTaskId);
-                                        if (fallbackSessionIds != null) {
-                                            activeSovereignSessionIds.removeAll(fallbackSessionIds);
-                                        }
-                                    }
+                                    clearActiveSovereignTracking(preSavedId, engineSessionId, activeTaskId);
                                 }
                             });
                         } catch (RuntimeException submitEx) {
                             log.error("Failed to submit sovereign worker task {} to executor: {}", task.getId(), submitEx.getMessage(), submitEx);
-                            activeSovereignSessionIds.remove(preSavedId);
-                            if (activeTaskId != null) {
-                                activeSovereignTaskIds.remove(activeTaskId);
-                                java.util.Set<UUID> fallbackSessionIds = activeSovereignFallbackSessionsByTask.remove(activeTaskId);
-                                if (fallbackSessionIds != null) {
-                                    activeSovereignSessionIds.removeAll(fallbackSessionIds);
-                                }
-                            }
+                            clearActiveSovereignTracking(preSavedId, null, activeTaskId);
                             String err = "Sovereign worker executor rejected task: " + submitEx.getMessage();
                             Instant now = Instant.now();
                             JulesSessionEntity failedSession = julesSessionRepository.findById(preSavedId).orElse(preSaved);
@@ -2397,43 +2412,15 @@ public class JulesDispatchService {
     // this closes the concurrent-duplicate race without turning a transient failure into a permanently
     // stuck session.
     public void handlePrOpenedWorkflow(JulesSessionEntity session) {
-        if (self.claimPrOpenedWorkflow(session.getId()) == 0) {
-            log.info("handlePrOpenedWorkflow: session {} pr_opened completion is already claimed by a concurrent "
-                    + "invocation; skipping this one instead of risking duplicate work", session.getId());
-            return;
-        }
-        boolean normalExit = false;
-        try {
-            handlePrOpenedWorkflowClaimed(session);
-            normalExit = true;
-        } catch (RuntimeException e) {
-            self.releasePrOpenedWorkflowClaim(session.getId());
-            throw e;
-        } finally {
-            if (normalExit) {
-                taskRepository.findById(session.getTaskId()).ifPresent(t -> {
-                    if (t.getStatus() == TaskStatus.claimed) {
-                        julesSessionRepository.findById(session.getId()).ifPresent(s -> {
-                            if ("pr_opened".equals(s.getStatus())) {
-                                self.releasePrOpenedWorkflowClaim(s.getId());
-                            }
-                        });
-                    }
-                });
-            }
-        }
+        resolveSovereignPrAcceptanceService().executeWithLease(session, this::handlePrOpenedWorkflowClaimed);
     }
 
-    @Transactional
     int claimPrOpenedWorkflow(UUID sessionId) {
-        Instant now = Instant.now();
-        Instant staleThreshold = now.minusSeconds(300); // 5-minute bounded monotonic lease
-        return julesSessionRepository.claimPrOpenedWorkflow(sessionId, now, staleThreshold);
+        return resolveSovereignPrAcceptanceService().claimPrOpenedWorkflow(sessionId);
     }
 
-    @Transactional
     void releasePrOpenedWorkflowClaim(UUID sessionId) {
-        julesSessionRepository.releasePrOpenedWorkflowClaim(sessionId);
+        resolveSovereignPrAcceptanceService().releasePrOpenedWorkflowClaim(sessionId);
     }
 
     private void handlePrOpenedWorkflowClaimed(JulesSessionEntity session) {
@@ -2476,63 +2463,20 @@ public class JulesDispatchService {
                 return;
             }
             if (task.getStatus() == TaskStatus.claimed) {
-                log.info("Jules session {} transitioned to pr_opened. Completing implementer phase for task {}.", session.getId(), taskId);
-                systemProgressTracker.recordProgress();
-                if (claimService.hasActiveClaim(task.getId())) {
-                    claimService.complete(task.getId());
-                } else {
-                    log.info("No active implementer claim for task {}; continuing PR review workflow", task.getId());
-                }
-
-                task = taskRepository.findById(task.getId()).orElse(task);
-                if (!task.isQualityGatePassed()) {
-                    if (!"failed".equals(session.getStatus())) {
-                        session.setStatus("failed");
-                        julesSessionRepository.save(session);
-                    }
-                    if (task.getStatus() == TaskStatus.claimed) {
-                        JulesDispatchService targetProxy = self != null ? self : this;
-                        targetProxy.requeueOrBlockUnverifiedTask(task.getId());
-                    } else {
-                        log.warn("Task {} did not pass the quality gate (status={}); skipping pending_review.",
-                                task.getId(), task.getStatus());
-                    }
-                    return;
-                }
-
-                // Create PR Review entry using real PR URL if available, otherwise fallback to mock
-                String prUrl = session.getPrUrl();
-                if (prUrl == null || prUrl.isBlank()) {
-                    prUrl = "https://github.com/" + task.getProject().getRepositoryName() + "/pull/mock-" + taskId;
-                }
-
-                // Cynefin "chaotic" domain: act first to stabilize, sense/respond afterward (same intent as
-                // AutoMergeService's chaotic merge bypass, which already skips the approval-token check for
-                // these tasks) - reviewing immediately instead of waiting for the next batch tick keeps that
-                // path fast. Every other task is deferred into pending_review so processPendingReviewBatch
-                // can review it together with any sibling PRs from the same feature (fuller picture instead
-                // of each PR reviewed in total isolation).
-                if ("chaotic".equalsIgnoreCase(task.getCynefinDomain())) {
-                    List<PendingFallbackReview> fallback = new java.util.ArrayList<>();
-                    executeCodeReview(task, session, prUrl, java.util.Collections.emptyList(), fallback);
-                    if (!fallback.isEmpty()) {
-                        dispatchReviewerFallbackBatch(fallback);
-                    }
-                } else if (!task.isTerminal()) {
-                    task.setStatus(TaskStatus.pending_review);
-                    taskRepository.save(task);
-                    log.info("Task {} implementer PR opened; deferred to batched review (next tick).", task.getId());
-                } else {
-                    log.warn("Task {} implementer PR opened but task is already terminal ({}); skipping pending_review", task.getId(), task.getStatus());
-                }
+                JulesDispatchService targetProxy = self != null ? self : this;
+                resolveSovereignPrAcceptanceService().acceptImplementerPr(
+                        session,
+                        task,
+                        targetProxy::requeueOrBlockUnverifiedTask,
+                        (chaoticTask, chaoticSession, prUrl) -> {
+                            List<PendingFallbackReview> fallback = new java.util.ArrayList<>();
+                            executeCodeReview(chaoticTask, chaoticSession, prUrl, java.util.Collections.emptyList(), fallback);
+                            if (!fallback.isEmpty()) {
+                                dispatchReviewerFallbackBatch(fallback);
+                            }
+                        });
             } else if (task.getStatus() == TaskStatus.review) {
-                log.info("Jules reviewer session {} transitioned to pr_opened. Completing reviewer phase for task {}.", session.getId(), taskId);
-                if (claimService.hasActiveClaim(task.getId())) {
-                    claimService.complete(task.getId());
-                    log.info("Task {} marked as review completed", taskId);
-                } else {
-                    log.info("No active reviewer claim for task {}; leaving task status unchanged", task.getId());
-                }
+                resolveSovereignPrAcceptanceService().completeReviewerPhase(session, task);
             }
         }
     }
