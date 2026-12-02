@@ -1,14 +1,14 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 21:32 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 22:56 UTC)
 
-- **Закрыто — P0 WO #55-A (`D003`/`D008`, детерминированный бриф Flyway-коллизий в `MAIN_CI_RECOVERY`):**
-  - `GitHubPullRequestService.buildFlywayCollisionBrief(project, "main")`: детерминированно сканирует `src/main/resources/db/migration` на `main`, группирует файлы с одинаковым префиксом `V<N>__` (`>1` файла), извлекает `CREATE TABLE` для каждого файла и находит контрактные тесты в `src/test/`, ссылающиеся на эти имена.
-  - `ContinuousOrchestrationService.recoverFailingMainCi()`: при наличии коллизий встраивает `FlywayCollisionBrief.formatBrief()` в `content`, `acceptanceCriteria` и `dod` создаваемого `MAIN_CI_RECOVERY` wishlist с жёстким запретом переименования миграций на новые версии и требованием консолидации + перепривязки тестов.
-  - Выкат: образ `eneikproductionsys-backend` пересобран, контейнер запущен, `/actuator/health` -> `UP` (`status: ok`).
+- **Закрыто — P0 WO #55-B (`D002`/`D003`, инвариант «одна цель = один живой PR» и свежая Flyway-версия при recovery, коммит `ab2e61bb`):**
+  - `GitHubPullRequestService.closeOpenPullRequestsForTask` + `ClaimService` (`closeTaskOpenPullRequests` при `failed`, `DISPATCH_BUDGET_EXHAUSTED`, `POISONED_SCOPE_INSUFFICIENT`): автоматическое закрытие открытых PR задачи с комментарием-причиной.
+  - `OpsAuditorService` + `TechnicalLeadCompiler.reserveNextFlywayVersion`/`buildMandatoryFlywayInstruction`: в `createTargetedRecoveryTask` вырезается унаследованная строка `MANDATORY Flyway version ...`, резервируется свежая версия, а дедупликация в `hasOpenRecoveryTaskFor` расширена на `(featureId, role)` и нормализованную цель/роль.
+  - Рантайм: `eneikproductionsys-backend-1` (`Up ~1h`, пересобран `21:48 UTC`), `/actuator/health` -> `UP` (`status: ok`).
 - **Тесты-заслоны (`100% GREEN`):**
-  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=ContinuousOrchestrationServiceTest,GitHubPullRequestServiceTest,DennettAutonomyFalsificationTest`): **`49/49 GREEN`** (`29 + 14 + 6`, `Failures: 0, Errors: 0, Skipped: 0`).
-- **Живое свидетельство из продукта (`eneikdru/eneik-factory-v2`, на момент выката 21:26–21:32 UTC):**
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=OpsAuditorServiceTest,ClaimServiceTest,TechnicalLeadCompilerTest,GitHubPullRequestServiceTest,DennettAutonomyFalsificationTest`): **`54/54 GREEN`** (`21 + 9 + 4 + 14 + 6`, `Failures: 0, Errors: 0, Skipped: 0`).
+- **Живое свидетельство из продукта (`eneikdru/eneik-factory-v2`, 22:55 UTC):**
+  - Открытых PR: **`8`** (снижение с `38`/`43`; активные PR `#1284`, `#1283`, `#1282`, `#1281`, `#1167–#1170`).
   - Статус CI `main` (`commits/main/check-runs`): `Backend Verification = failure`.
-  - Открытых PR: `38` (`MAIN_CI_RECOVERY` PR в работе пока `0`; механизм готов к следующему циклу).
 - **Очередь:**
-  - [x] **P0 WO #55-A** — закрыт.
-  - [ ] **Следующий такт:** **P0 WO #55-B** (инвариант «одна цель = один живой PR»: закрытие PR при `failed`/`retired`, свежая Flyway-версия и дедуп по `(featureId, role)` в `OpsAuditorService`).
+  - [x] **P0 WO #55-A** (`e5b96cbf`) и **P0 WO #55-B** (`ab2e61bb`) — закрыты.
+  - [ ] **Следующий такт:** **P0 WO #55-C (§56.3)** — жёсткий гейт `AutoMergeService` (запрет merge при красном `main` кроме `MAIN_CI_RECOVERY` и при коллизии `V<N>__` / `CREATE TABLE`).
