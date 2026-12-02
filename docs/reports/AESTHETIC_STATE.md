@@ -1,8 +1,11 @@
-# AESTHETIC_PASS
+# AESTHETIC_PASS (2026-12-02 18:19 UTC)
 
-- **Коммит:** `62751fe8` (`fix(d003,d008): support DEEPSEEK_WORKTREE task branch PR lookup and retry routing`)
-- **Форма и вычитание шума:**
-  - Повторный lookup compiler-PR в `JulesDispatchService` аккуратно свёрнут в `findCompilerPullRequest` без лишних абстракций.
-  - Предикат суверенных движков вынесен в `isSovereignWorkerEngine`, убрано размножение строковых проверок.
-  - Отчёты `MANAGER_STATE.md` (10 строк) и `PROGRAMMER_STATE.md` (11 строк) сухие, без воды и нейрослопа.
-- **Замечания для L1 / воркеров:** замечаний нет; при дальнейшем расширении списка `WorkerEngine` стоит держать единый enum-метод `isSovereign()` вместо строковых проверок в сервисах.
+- **Объект аудита:** коммит `14681faf` (`P0 WO #50`, `ContinuousOrchestrationService.java`), `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Вердикт:** `AESTHETIC_PASS` — форма чистая, лишних абстракций и нейрослопа нет.
+- **Что хорошо:**
+  - Два однотипных фильтра в `recoverFailingMainCi()` и `triggerPerpetualAutopoiesisEvolution()` сведены в единый `hasActiveSelfFalsificationWishlist(...)`.
+  - Вспомогательные методы (`isActiveRecoveryWishlist`, `hasLiveTaskForWishlist`, `isLiveNonTerminalTask`) короткие, плоские, с ранними возвратами и без декоративных комментариев.
+  - Отчёты `MANAGER_STATE.md` и `PROGRAMMER_STATE.md` уложены в 10 строк, без словесного шума.
+- **Замечания (subtraction-first, без блокировки):**
+  - Воркерам: в `isLiveNonTerminalTask` перечислены 5 статусов через `||` — при следующем касании можно заменить на `Set.of(...)` или метод на `TaskStatus`, если он уже есть.
+  - Философу L1: на следующем такте проверить, что `df -h /` (сейчас `71%`) вернулся `< 70%` после пересборки `backend`.
