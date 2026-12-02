@@ -383,4 +383,29 @@ class ClaimServiceTest {
 
         assertTrue(claimService.isTaskInDispatchBackoff(workerTask, now));
     }
+
+    @Test
+    void closeTaskAsFailedClosesOpenPullRequestsForTask() {
+        UUID taskId = UUID.randomUUID();
+        ProjectEntity project = new ProjectEntity();
+        project.setId(UUID.randomUUID());
+        project.setName("test-project");
+
+        TaskEntity task = newTask(taskId, TaskStatus.in_progress);
+        task.setProject(project);
+
+        var ghPrService = mock(com.eneik.production.services.github.GitHubPullRequestService.class);
+        claimService.setGitHubPullRequestService(ghPrService);
+
+        when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
+        when(claimRepository.findFirstByTaskIdAndReleasedAtIsNullOrderByClaimedAtDesc(taskId)).thenReturn(Optional.empty());
+        when(taskRepository.writeStatusUnlessTerminal(taskId, TaskStatus.failed)).thenReturn(1);
+        when(julesSessionRepository.findByTaskId(taskId)).thenReturn(List.of());
+
+        claimService.closeTaskAsFailed(taskId, "superseded by newer attempt");
+
+        verify(ghPrService).closeOpenPullRequestsForTask(
+                eq(project), eq(task), eq(List.of()),
+                org.mockito.ArgumentMatchers.contains("superseded by newer attempt"));
+    }
 }

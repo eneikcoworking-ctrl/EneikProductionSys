@@ -419,9 +419,28 @@ public class TechnicalLeadCompiler {
      * writing semantically duplicate migrations (same table, different version numbers) - that is a
      * separate, harder cross-branch schema-visibility problem, not a numbering problem.
      */
-    private java.util.Optional<String> reserveNextFlywayVersion(UUID projectId, FlywayVersionReservation cache) {
+    public static String reserveNextFlywayVersion() {
         long millis = LAST_FLYWAY_VERSION_MILLIS.updateAndGet(prev -> Math.max(prev + 1, System.currentTimeMillis()));
-        return java.util.Optional.of(FLYWAY_VERSION_TIMESTAMP.format(java.time.Instant.ofEpochMilli(millis)));
+        return FLYWAY_VERSION_TIMESTAMP.format(java.time.Instant.ofEpochMilli(millis));
+    }
+
+    public static String buildMandatoryFlywayInstruction(String version) {
+        return "MANDATORY Flyway version (a timestamp-derived version reserved by the orchestrator - "
+                + "unique by construction, never collides with any other branch's work, even work "
+                + "on a sibling feature-thread branch this task's branch cannot see): IF this task "
+                + "ends up needing to add a new Flyway migration file for any reason, use exactly V"
+                + version
+                + ". Do NOT scan the migration directory and pick your own number. Before writing any "
+                + "CREATE TABLE, also check whether an existing migration already defines that exact "
+                + "table (in this branch's own db/migration/ AND in what you know of already-shipped "
+                + "work) - do not re-create a table that already exists elsewhere. Keep it to a "
+                + "single migration file; if you genuinely need more than one, note that as a "
+                + "follow-up instead of self-assigning additional version numbers. If this task does "
+                + "not touch the database schema at all, ignore this instruction.";
+    }
+
+    private java.util.Optional<String> reserveNextFlywayVersion(UUID projectId, FlywayVersionReservation cache) {
+        return java.util.Optional.of(reserveNextFlywayVersion());
     }
 
     /** No-op - {@link #reserveNextFlywayVersion} no longer defers any write here. Kept for call-site compatibility. */
@@ -1617,18 +1636,7 @@ public class TechnicalLeadCompiler {
         // written as a file.
         java.util.Optional<String> reservedVersion = reserveNextFlywayVersion(wishlist.getProjectId(), flywayCache);
         if (reservedVersion.isPresent()) {
-            sb.append("MANDATORY Flyway version (a timestamp-derived version reserved by the orchestrator - "
-                            + "unique by construction, never collides with any other branch's work, even work "
-                            + "on a sibling feature-thread branch this task's branch cannot see): IF this task "
-                            + "ends up needing to add a new Flyway migration file for any reason, use exactly V")
-                    .append(reservedVersion.get())
-                    .append(". Do NOT scan the migration directory and pick your own number. Before writing any "
-                            + "CREATE TABLE, also check whether an existing migration already defines that exact "
-                            + "table (in this branch's own db/migration/ AND in what you know of already-shipped "
-                            + "work) - do not re-create a table that already exists elsewhere. Keep it to a "
-                            + "single migration file; if you genuinely need more than one, note that as a "
-                            + "follow-up instead of self-assigning additional version numbers. If this task does "
-                            + "not touch the database schema at all, ignore this instruction.\n\n");
+            sb.append(buildMandatoryFlywayInstruction(reservedVersion.get())).append("\n\n");
         }
         sb.append("Definition of Done:\n");
         sb.append("- ").append(dod).append("\n");

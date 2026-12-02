@@ -1,8 +1,10 @@
 package com.eneik.production.services.github;
 
 import com.eneik.production.config.GithubConfig;
+import com.eneik.production.models.persistence.JulesSessionEntity;
 import com.eneik.production.models.persistence.ProjectEntity;
 import com.eneik.production.models.persistence.ProjectStatus;
+import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.services.settings.SystemSettingsService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -1695,6 +1697,59 @@ public class GitHubPullRequestService {
         }
     }
 
+    /**
+     * Closes every open PR belonging to {@code task} when the task transitions to {@code failed} or is retired
+     * (WO #55-B: "одна цель = один живой PR"), posting {@code reason} as a comment on each closed PR.
+     */
+    public int closeOpenPullRequestsForTask(ProjectEntity project,
+                                            TaskEntity task,
+                                            List<JulesSessionEntity> sessions,
+                                            String reason) {
+        if (project == null || task == null || task.getId() == null) {
+            return 0;
+        }
+        List<GitHubPullRequest> openPrs = fetchOpenPullRequests(project);
+        if (openPrs.isEmpty()) {
+            return 0;
+        }
+        java.util.UUID taskId = task.getId();
+        String taskIdStr = taskId.toString();
+        List<JulesSessionEntity> safeSessions = sessions == null ? List.of() : sessions;
+        int closedCount = 0;
+        for (GitHubPullRequest pr : openPrs) {
+            if (pr == null || isCloseoutPr(pr)) {
+                continue;
+            }
+            boolean matches = false;
+            java.util.UUID branchTaskId = extractWorkerBranchTaskId(pr.headRef());
+            if (taskId.equals(branchTaskId)) {
+                matches = true;
+            } else if (pr.headRef() != null && pr.headRef().contains(taskIdStr)) {
+                matches = true;
+            } else {
+                for (JulesSessionEntity s : safeSessions) {
+                    if (s == null) {
+                        continue;
+                    }
+                    if (matchesSessionOrSovereignTaskOwnership(pr, s.getExternalSessionId(), taskId, s.getPrUrl())
+                            || (s.getPrUrl() != null && !s.getPrUrl().isBlank() && pr.url() != null
+                                && s.getPrUrl().trim().equals(pr.url().trim()))) {
+                        matches = true;
+                        break;
+                    }
+                }
+            }
+            if (!matches) {
+                continue;
+            }
+            PullRequestCloseResult result = closeSinglePullRequest(project, pr, reason);
+            if ("closed".equals(result.status())) {
+                closedCount++;
+            }
+        }
+        return closedCount;
+    }
+
     public java.util.List<GitHubPullRequest> fetchOpenPullRequests(ProjectEntity project) {
         if (project == null || !project.isOperational()
                 || !settingsService.effectiveBoolean("github_enabled")) return java.util.List.of();
@@ -1942,6 +1997,9 @@ public class GitHubPullRequestService {
                 .build();
         HttpResponse<String> response = sendGitHub(request);
         if (response.statusCode() >= 200 && response.statusCode() < 300) {
+            if (reason != null && !reason.isBlank()) {
+                postPullRequestCommentBestEffort(repoRef, pullRequest.number(), token, reason);
+            }
             log.info("Closed GitHub PR {} for {}/{} as WIP cleanup. reason={}",
                     pullRequest.url(), repoRef.owner(), repoRef.repo(), reason);
             return new PullRequestCloseResult(
@@ -1961,6 +2019,26 @@ public class GitHubPullRequestService {
                 response.statusCode(),
                 preview(response.body())
         );
+    }
+
+    private void postPullRequestCommentBestEffort(RepoRef repoRef,
+                                                  int pullNumber,
+                                                  String token,
+                                                  String reason) {
+        try {
+            String path = "/repos/" + encode(repoRef.owner()) + "/" + encode(repoRef.repo()) + "/issues/" + pullNumber + "/comments";
+            ObjectNode payload = objectMapper.createObjectNode();
+            payload.put("body", reason);
+            HttpRequest commentReq = baseRequest(path, token)
+                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(payload), StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> commentResp = sendGitHub(commentReq);
+            if (commentResp.statusCode() < 200 || commentResp.statusCode() >= 300) {
+                log.debug("Could not post close comment on PR #{}: status={}", pullNumber, commentResp.statusCode());
+            }
+        } catch (Exception e) {
+            log.debug("Could not post close comment on PR #{}: {}", pullNumber, e.getMessage());
+        }
     }
 
     /**

@@ -79,6 +79,31 @@ public class ClaimService {
         this.accountHealthService = accountHealthService;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @org.springframework.context.annotation.Lazy
+    private com.eneik.production.services.github.GitHubPullRequestService gitHubPullRequestService;
+
+    public void setGitHubPullRequestService(com.eneik.production.services.github.GitHubPullRequestService gitHubPullRequestService) {
+        this.gitHubPullRequestService = gitHubPullRequestService;
+    }
+
+    private void closeTaskOpenPullRequests(TaskEntity task, String reason) {
+        if (gitHubPullRequestService == null || task == null || task.getId() == null || task.getProject() == null) {
+            return;
+        }
+        try {
+            List<JulesSessionEntity> sessions = julesSessionRepository != null
+                    ? julesSessionRepository.findByTaskId(task.getId())
+                    : List.of();
+            String msg = (reason != null && !reason.isBlank())
+                    ? reason
+                    : "Closed automatically: task " + task.getId() + " transitioned to " + task.getStatus();
+            gitHubPullRequestService.closeOpenPullRequestsForTask(task.getProject(), task, sessions, msg);
+        } catch (Exception e) {
+            log.warn("ClaimService: failed to close open PRs for task {}: {}", task.getId(), e.getMessage());
+        }
+    }
+
     public enum ReviewAdmissionDecision {
         ADMIT("Review artifact present or role does not require code"),
         DEFER("Session is active but review artifact has not landed yet"),
@@ -465,6 +490,7 @@ public class ClaimService {
                 task.setUpdatedAt(Instant.now());
                 taskRepository.save(task);
                 refreshAccountStatusAfterClaimRelease(claim.getAccount());
+                closeTaskOpenPullRequests(task, "Task " + task.getId() + " failed: no code reached main");
                 log.warn("Task {} ({}) did not deliver: its role must deliver code and nothing reached main "
                         + "for it. Marked failed and its account released, so recovery can act on it.",
                         task.getId(), task.getRole() != null ? task.getRole().getTag() : "?");
@@ -510,6 +536,7 @@ public class ClaimService {
                     task.setUpdatedAt(Instant.now());
                     taskRepository.save(task);
                     refreshAccountStatusAfterClaimRelease(claim.getAccount());
+                    closeTaskOpenPullRequests(task, "Task " + task.getId() + " failed review admission: " + decision.getReason());
                     log.warn("Task {} ({}) failed review admission: role requires code, but no review artifact was produced and no active session remains.",
                             task.getId(), task.getRole() != null ? task.getRole().getTag() : "?");
                     return;
@@ -631,6 +658,7 @@ public class ClaimService {
             taskRepository.findById(taskId).ifPresent(task -> {
                 task.setJulesDispatchStatus(reason);
                 taskRepository.save(task);
+                closeTaskOpenPullRequests(task, "Task " + taskId + " marked failed: " + (reason != null ? reason : "retired"));
             });
         }
     }
@@ -660,6 +688,7 @@ public class ClaimService {
             taskRepository.findById(taskId).ifPresent(task -> {
                 task.setJulesDispatchStatus(reason);
                 taskRepository.save(task);
+                closeTaskOpenPullRequests(task, "Task " + taskId + " marked failed: " + (reason != null ? reason : "retired"));
             });
         }
     }
@@ -1168,6 +1197,9 @@ public class ClaimService {
             task.setDispatchVerdict(verdict);
             task.setJulesDispatchStatus(dispatchStatus);
             taskRepository.save(task);
+            if (verdict == com.eneik.production.models.persistence.TaskDispatchVerdict.DISPATCH_BUDGET_EXHAUSTED) {
+                closeTaskOpenPullRequests(task, "Task " + taskId + " retired (DISPATCH_BUDGET_EXHAUSTED): " + dispatchStatus);
+            }
 
             if (defectJournalRepository != null) {
                 UUID projectId = task.getProject() != null ? task.getProject().getId() : null;
@@ -1223,6 +1255,7 @@ public class ClaimService {
             task.setJulesDispatchStatus(dispatchStatus);
             writeTaskBackoffToPayload(task, null);
             taskRepository.save(task);
+            closeTaskOpenPullRequests(task, "Task " + taskId + " retired (POISONED_SCOPE_INSUFFICIENT): " + dispatchStatus);
 
             if (defectJournalRepository != null) {
                 UUID projectId = task.getProject() != null ? task.getProject().getId() : null;

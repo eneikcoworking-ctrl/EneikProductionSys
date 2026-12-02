@@ -63,6 +63,8 @@ public class OpsAuditorService {
     static final String RECOVERY_TITLE_PREFIX = "Recovery: ";
     static final int MAX_TASK_TITLE_LENGTH = 80;
     private static final Pattern LEADING_RECOVERY_PREFIX = Pattern.compile("(?i)^(?:recovery:\\s*)+");
+    private static final Pattern INHERITED_FLYWAY_BLOCK = Pattern.compile(
+            "(?ms)^[ \\t]*MANDATORY Flyway version\\b.*?(?:\\r?\\n\\s*\\r?\\n|\\z)");
 
     private final ProjectRepository projectRepository;
     private final WishlistRepository wishlistRepository;
@@ -86,6 +88,20 @@ public class OpsAuditorService {
 
     public void setMainHealthCircuitBreaker(com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker) {
         this.mainHealthCircuitBreaker = mainHealthCircuitBreaker;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.github.GitHubPullRequestService gitHubPullRequestService;
+
+    public void setGitHubPullRequestService(com.eneik.production.services.github.GitHubPullRequestService gitHubPullRequestService) {
+        this.gitHubPullRequestService = gitHubPullRequestService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.repositories.JulesSessionRepository julesSessionRepository;
+
+    public void setJulesSessionRepository(com.eneik.production.repositories.JulesSessionRepository julesSessionRepository) {
+        this.julesSessionRepository = julesSessionRepository;
     }
 
     public OpsAuditorService(ProjectRepository projectRepository,
@@ -279,7 +295,7 @@ public class OpsAuditorService {
             if (readinessService.isDependencySatisfied(task)) {
                 continue;
             }
-            if (hasOpenRecoveryTaskFor(projectTasks, task.getId())) {
+            if (hasOpenRecoveryTaskFor(projectTasks, task)) {
                 continue;
             }
             evidence.add(new Evidence("orphaned_dependency_chain", task.getId().toString(),
@@ -293,10 +309,42 @@ public class OpsAuditorService {
         return evidence;
     }
 
-    private boolean hasOpenRecoveryTaskFor(List<TaskEntity> projectTasks, UUID failedTaskId) {
-        return projectTasks.stream().anyMatch(t -> t.getStatus() != TaskStatus.failed
-                && t.getPayload() != null
-                && failedTaskId.toString().equals(t.getPayload().path(RECOVERS_FAILED_TASK_ID_KEY).asText("")));
+    private boolean hasOpenRecoveryTaskFor(List<TaskEntity> projectTasks, TaskEntity failedTask) {
+        if (failedTask == null || failedTask.getId() == null) {
+            return false;
+        }
+        String failedIdStr = failedTask.getId().toString();
+        UUID failedFeatureId = failedTask.getFeatureId();
+        String failedRoleTag = failedTask.getRole() != null ? failedTask.getRole().getTag() : null;
+        String failedGoal = normalizeGoalTitle(failedTask.getTitle());
+
+        return projectTasks.stream().anyMatch(t -> {
+            if (t == null || t.getStatus() == TaskStatus.failed) {
+                return false;
+            }
+            if (failedTask.getId().equals(t.getId())) {
+                return false;
+            }
+            if (t.getPayload() != null
+                    && failedIdStr.equals(t.getPayload().path(RECOVERS_FAILED_TASK_ID_KEY).asText(""))) {
+                return true;
+            }
+            String candidateRoleTag = t.getRole() != null ? t.getRole().getTag() : null;
+            if (failedRoleTag == null || !failedRoleTag.equals(candidateRoleTag)) {
+                return false;
+            }
+            if (failedFeatureId != null) {
+                return failedFeatureId.equals(t.getFeatureId());
+            }
+            return t.getFeatureId() == null && !failedGoal.isEmpty() && failedGoal.equals(normalizeGoalTitle(t.getTitle()));
+        });
+    }
+
+    private static String normalizeGoalTitle(String title) {
+        if (title == null) {
+            return "";
+        }
+        return LEADING_RECOVERY_PREFIX.matcher(title.trim()).replaceFirst("").trim().toLowerCase(java.util.Locale.ROOT);
     }
 
     private String buildAuditPrompt(ProjectEntity project, List<Evidence> evidence) {
@@ -553,7 +601,11 @@ public class OpsAuditorService {
     private void executeDecision(ProjectEntity project, AuditorDecision decision) {
         switch (decision.tool()) {
             case "dismissOrphanedWishlist" -> dismissOrphanedWishlist(project, decision);
-            case "createTargetedRecoveryTask" -> self.createTargetedRecoveryTask(project, decision);
+            case "createTargetedRecoveryTask" -> {
+                if (self.createTargetedRecoveryTask(project, decision)) {
+                    closeSupersededPullRequestsForFailedTask(project, decision.subjectId());
+                }
+            }
             case "flagForHumanReview" -> fileUnresolvedSubjectAsScope(project, decision);
             default -> log.warn("OpsAuditorService: Gemini requested unknown tool '{}' (subject {}) - ignored, not in the whitelist",
                     decision.tool(), decision.subjectId());
@@ -721,7 +773,7 @@ public class OpsAuditorService {
             return false;
         }
         List<TaskEntity> projectTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
-        if (hasOpenRecoveryTaskFor(projectTasks, failedTaskId)) {
+        if (hasOpenRecoveryTaskFor(projectTasks, failedTask)) {
             log.info("OpsAuditorService: skipped createTargetedRecoveryTask for {} - a recovery task is already in flight", failedTaskId);
             return false;
         }
@@ -733,15 +785,19 @@ public class OpsAuditorService {
         recovery.setFeatureId(failedTask.getFeatureId());
         recovery.setTitle(buildRecoveryTitle(failedTask.getTitle()));
         recovery.initializeStatus(TaskStatus.queued);
+        String sanitizedOriginalBrief = stripInheritedFlywayInstruction(failedTask.getDescription());
+        String freshFlywayVersion = com.eneik.production.services.compiler.TechnicalLeadCompiler.reserveNextFlywayVersion();
+        String freshFlywayBlock = com.eneik.production.services.compiler.TechnicalLeadCompiler.buildMandatoryFlywayInstruction(freshFlywayVersion);
         recovery.setDescription("This is a recovery attempt for a previous task that failed and was retired "
                 + "without a replacement, leaving dependent work stuck.\n\n"
                 + "Original task title: " + failedTask.getTitle() + "\n"
                 + "Original failure reason: " + (failedTask.getJulesDispatchStatus() == null
                         ? "(none recorded)" : failedTask.getJulesDispatchStatus()) + "\n"
                 + "Auditor's reasoning for retrying now: " + decision.reasoning() + "\n\n"
+                + freshFlywayBlock + "\n\n"
                 + "Original task brief (re-attempt this goal, learning from the prior failure - do not repeat "
                 + "whatever caused it):\n"
-                + (failedTask.getDescription() == null ? "" : failedTask.getDescription()));
+                + sanitizedOriginalBrief);
 
         ObjectNode payload = objectMapper.createObjectNode();
         if (failedTask.getPayload() instanceof ObjectNode originalPayload) {
@@ -772,5 +828,35 @@ public class OpsAuditorService {
             return title.substring(0, MAX_TASK_TITLE_LENGTH).trim();
         }
         return title;
+    }
+
+    static String stripInheritedFlywayInstruction(String description) {
+        if (description == null || description.isBlank()) {
+            return "";
+        }
+        return INHERITED_FLYWAY_BLOCK.matcher(description).replaceAll("").trim();
+    }
+
+    private void closeSupersededPullRequestsForFailedTask(ProjectEntity project, String subjectId) {
+        if (gitHubPullRequestService == null || project == null || subjectId == null) {
+            return;
+        }
+        try {
+            UUID failedTaskId = UUID.fromString(subjectId);
+            TaskEntity failedTask = taskRepository.findById(failedTaskId).orElse(null);
+            if (failedTask == null) {
+                return;
+            }
+            List<com.eneik.production.models.persistence.JulesSessionEntity> sessions = julesSessionRepository != null
+                    ? julesSessionRepository.findByTaskId(failedTaskId)
+                    : List.of();
+            gitHubPullRequestService.closeOpenPullRequestsForTask(
+                    project,
+                    failedTask,
+                    sessions,
+                    "Superseded by OpsAuditor recovery task for failed task " + failedTaskId);
+        } catch (Exception e) {
+            log.warn("OpsAuditorService: failed to close PRs for superseded task {}: {}", subjectId, e.getMessage());
+        }
     }
 }
