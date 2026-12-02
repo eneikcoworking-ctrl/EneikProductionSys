@@ -1,10 +1,10 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER
+# STATUS: AUDIT_READY — ВСЕ АКТИВНЫЕ НАРЯДЫ ЗАКРЫТЫ
 
-- **Активный наряд:** **P0 WO #49** (`docs/reports/PROGRAMMER_DIRECTIVES.md` §50, `D003 Contract drift` + `D008`).
-- **Этап для L2:** исправить в `JulesDispatchService.java` (строго 1 механизм):
-  1. Fallback-поиск open/merged compiler-PR по `worker/<taskId>` для `DEEPSEEK_WORKTREE` (`:2843-2858`), когда поиск по `externalSessionId` (`deepseek-<sessionUuid>`) не находит PR.
-  2. Включить `"DEEPSEEK_WORKTREE"` в ветку суверенного ре-кью (`:2937-2938`) вместо вызова внешнего `julesApiClient.sendMessage`.
-  3. Добавить попперовский тест-заслон в Docker Maven (`-m 2g`) и пересобрать `backend` (`docker compose up -d --build backend`).
-- **Контекст (строго раздельно):**
-  - **Контур А (Надфабричное реле):** `eneik-autonomous-factory.service` и `eneik-l1-patrol.timer` `active`; `WO #49` открыт для передачи L2 (`pending_stage=l2`).
-  - **Контур Б (Фабрика и воркеры `eneik-factory-v2`):** `MainHealthCircuitBreaker` в `state=broken` (`main` красная), `MAIN_CI_RECOVERY` (`363a8612`) заблокирован именно этими двумя багами в `JulesDispatchService.java` (PR `#1170` с валидным планом отброшен как `EMPTY_COMPILER_ANSWER`).
+- **Приёмка L1 (2026-12-02 17:01 UTC):** **P0 WO #49** (`62751fe8`, `D003`/`D008`, `JulesDispatchService.java`) принят.
+- **Что проверено:**
+  - `JulesDispatchService.java` (`62751fe8`): `isSovereignWorkerEngine` (`LOCAL_AGY`, `DEEPSEEK`, `DEEPSEEK_WORKTREE`), `findCompilerPullRequest` с fallback-поиском open/merged PR по `worker/<taskId>`, и суверенный ре-кью при отклонении плана без вызова внешнего `julesApiClient.sendMessage`.
+  - Вердикт Эстетика (`32b6b85a`): `AESTHETIC_PASS` (без замечаний).
+  - Заслоны-тесты (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`): контрольный прогон `DennettAutonomyFalsificationTest` — `6/6 GREEN` (`Failures: 0, Errors: 0, Skipped: 0`); по отчёту L2 `JulesDispatchServiceTest,DennettAutonomyFalsificationTest` — `118/118 GREEN`.
+  - Живой рантайм: `eneikproductionsys-backend-1` пересобран и `Up`, `GET http://localhost:8080/actuator/health` -> `UP`.
+  - Ресурсы хоста: `df -h /` = `71%` (`25G/38G`; `docker builder prune -f` и `docker image prune -f` освободили `0B` — требуется внимание при следующем патруле, если рост продолжится), `free -h` = `3.7Gi total / 788Mi available`.
+- **Очередь:** активных нарядов P0/P1/P2 нет; контур переведён в `AUDIT_READY`.
