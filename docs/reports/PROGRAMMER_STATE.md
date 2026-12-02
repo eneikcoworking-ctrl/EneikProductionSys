@@ -1,13 +1,12 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 16:26 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 16:31 UTC)
 
-- **Закрыто — P0 WO #47 (`§49`, `D003`/`D008`):**
-  - В `ContinuousOrchestrationService.extractFailingMainCiTests` удалён хардкод чужих тестов (`TelemetryMetricsServiceTest`, `InternalServiceTest`, `InternalServiceSanitizationTest`) и fallback-подстановка в пустой список; добавлено общее извлечение имён `*Test` по паттерну `\b[A-Z][A-Za-z0-9_]*Test\b` из `blockingReason` (плюс `surefire-reports`), при отсутствии — возвращается пустой список (`MainBranchTestSuite` в `failingSummary`).
-  - Из шаблона `MAIN_CI_RECOVERY` в `recoverFailingMainCi` удалена ссылка `(e.g. TelemetryMetricsService, InternalService)`.
-  - Штатно через `PATCH /api/wishlist/{id}/dismiss` (`X-API-Key`) закрыты `7b50460f-235c-4949-951e-5a59aa32ade0`, `e72db828-7c5b-417d-bc2b-0e5303cd2ba5` и `66890a2f-1c2e-412b-bd6b-79dc69b409a7`.
+- **Закрыто — P0 WO #48 (живая верификация чистого `MAIN_CI_RECOVERY`):**
+  - Штатно через `PATCH /api/wishlist/1f1a982e-887c-481d-8c83-5b5b22a1d29c/dismiss` (`X-API-Key`, `HTTP 200`) закрыт устаревший `pending`-вишлист `1f1a982e-887c-481d-8c83-5b5b22a1d29c`, содержавший старый текст `TelemetryMetricsServiceTest, InternalServiceTest`.
+  - **Живой рантайм `eneikproductionsys-backend-1` (`GET /api/wishlist?projectId=a5e92846-907c-4f8a-ae55-f7f85403e7ab` и `docker logs`):**
+    - В цикле `16:30:58.545Z` `ContinuousOrchestrationService` создал новый `MAIN_CI_RECOVERY` вишлист `363a8612-403c-4b6e-b7e1-414e194223ef` (`source: self_falsification`, `status: compiling`) с текстом `Main branch CI is failing due to tests: MainBranchTestSuite. Construct a targeted falsification harness, repair test assertions and underlying services, verify clean in Docker Maven, and restore main branch CI to green.`
+    - В новом вишлисте и логах полностью отсутствуют `TelemetryMetricsServiceTest`, `InternalServiceTest` и `InternalServiceSanitizationTest`.
 - **Тесты-заслоны (`100% GREEN`):**
-  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `mvn test -B -Dtest=ContinuousOrchestrationServiceTest,SourceRoleTagContractIntegrationTest,DennettAutonomyFalsificationTest`): **`33/33 GREEN`** (`Failures: 0`, `Errors: 0`, `Skipped: 0`), включая новый заслон `mainCiRecoveryDoesNotInjectHardcodedForeignTestNames` (`24/24` в `ContinuousOrchestrationServiceTest`), `SourceRoleTagContractIntegrationTest` (`3/3`) и `DennettAutonomyFalsificationTest` (`6/6`).
-- **Пересборка и живой рантайм `backend`:**
-  - Выполнен `docker compose up -d --build backend`; `GET http://127.0.0.1:8080/actuator/health` → `UP`; в `pending` вишлистах `eneik-factory-v2` и логах `eneikproductionsys-backend-1` отсутствуют `TelemetryMetricsServiceTest` и закрытые вишлисты.
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `mvn test -B -Dtest=DennettAutonomyFalsificationTest`): **`6/6 GREEN`** (`Failures: 0`, `Errors: 0`, `Skipped: 0`).
 - **Очередь:**
-  - [x] **P0 WO #47 (`§49`):** удаление хардкода `TelemetryMetricsServiceTest`/`InternalServiceTest` из `extractFailingMainCiTests` и штатный `dismiss` вишлистов.
+  - [x] **P0 WO #48:** живая верификация чистого `MAIN_CI_RECOVERY` на `eneik-factory-v2` выполнена.
   - [ ] **Следующий такт:** ожидает нового наряда L1 в `docs/reports/MANAGER_STATE.md`.
