@@ -494,6 +494,7 @@ def run_agent_command(user, prompt, timeout_seconds=1200):
     timer.start()
 
     final_response = ""
+    last_usage = None
     partial_chunks = []
     raw_lines = []
     schedule_guard = {"triggered": False, "salvaged": False, "grace_timer": None}
@@ -529,6 +530,8 @@ def run_agent_command(user, prompt, timeout_seconds=1200):
             etype = ev.get("event")
             if etype == "step_update":
                 su = ev.get("step_update") or {}
+                if isinstance(su.get("usage"), dict):
+                    last_usage = su["usage"]
                 s_type = su.get("step_type", "")
                 s_state = su.get("state", "")
                 if s_type == "tool":
@@ -544,6 +547,8 @@ def run_agent_command(user, prompt, timeout_seconds=1200):
                         _arm_schedule_grace(3.0)
             elif etype == "result":
                 res = ev.get("result") or {}
+                if isinstance(res.get("usage"), dict):
+                    last_usage = res["usage"]
                 if res.get("response"):
                     final_response = str(res["response"]).strip()
     finally:
@@ -558,6 +563,16 @@ def run_agent_command(user, prompt, timeout_seconds=1200):
         except Exception:
             _kill_relay_proc_group(proc)
         t_err.join(timeout=2)
+        if hasattr(budget_guard, "record_agy_usage"):
+            try:
+                budget_guard.record_agy_usage(
+                    model=selected_model,
+                    usage=last_usage,
+                    source=f"factory_relay:{user}",
+                    count_call=True,
+                )
+            except Exception:
+                pass
 
     out_text = (final_response or "".join(partial_chunks)).strip()
     head_after = head_before

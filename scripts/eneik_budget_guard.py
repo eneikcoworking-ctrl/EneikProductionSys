@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Unified Budget Circuit Breaker & DeepSeek Balance Guard for Eneik Ecosystem.
+Unified Token Telemetry & External Quota Guard for Eneik Ecosystem.
 
-Tracks daily spend/call counters in /var/lib/eneik_budget.json (resets at 00:00 UTC):
-- DeepSeek API: daily USD ceiling + real-time balance check (cached 5m) + instant 402 circuit breaker
-- AGY (Gemini/Claude): daily call cap + dedicated reserve for sovereign-ops console
-- Factory pause flag (`factory_paused`) + daily L1/L2 relay tick cap
-
-When DeepSeek runs out of funds (HTTP 402, insufficient_balance, or balance < floor),
-callers automatically know to fail over to the bounded AGY reserve.
+ДИРЕКТИВА ОПЕРАТОРА 2026-12-01:
+- Никаких искусственных лимитов и ограничений (нет дневных капов на вызовы AGY,
+  нет резервов, нет капов на тики релея, нет искусственных лимитов токенов).
+- Всё считаем ТОЛЬКО в токенах с указанием моделей (и DeepSeek, и AGY).
+- Единственные блокировки — реальные внешние отказы провайдеров (HTTP 402 /
+  баланс DeepSeek ниже физического floor, либо 429 от Google по конкретному профилю)
+  и явная ручная пауза Оператора (`factory_paused`).
 """
 
 from __future__ import annotations
@@ -29,29 +29,16 @@ BUDGET_FILE = Path(os.environ.get("ENEIK_BUDGET_FILE", "/var/lib/eneik_budget.js
 LOCK_FILE = Path(os.environ.get("ENEIK_BUDGET_LOCK", "/var/lib/eneik_budget.lock"))
 
 DEFAULT_LIMITS = {
-    "agy_daily_calls": int(os.environ.get("ENEIK_AGY_DAILY_LIMIT", "25")),
-    "agy_worker_fallback_daily_calls": int(os.environ.get("ENEIK_AGY_WORKER_FALLBACK_LIMIT", "10")),
-    "relay_daily_ticks": int(os.environ.get("ENEIK_RELAY_DAILY_TICKS", "6")),
-    "relay_cooldown_sec": int(os.environ.get("ENEIK_RELAY_COOLDOWN_SEC", "1800")),
-    # Emergency-кредиты: суточный лимит тиков релея не должен «молча» блокировать
-    # прорыв подтверждённого простоя >= 5ч (директива Оператора 2026-11-30).
-    "relay_emergency_credits_daily": int(os.environ.get("ENEIK_RELAY_EMERGENCY_CREDITS_DAILY", "8")),
-    # ДИРЕКТИВА ОПЕРАТОРА 2026-12-01: учёт и гейты — ТОЛЬКО в токенах.
-    # USD больше не является бюджетной единицей: остались лишь физический стоп-кран
-    # баланса аккаунта (deepseek_balance_*_usd) и справочное зеркало deepseek_usd_ref.
-    "deepseek_daily_tokens": int(os.environ.get("ENEIK_DEEPSEEK_DAILY_TOKENS", "4000000")),
-    "deepseek_turn_max_tokens": int(os.environ.get("ENEIK_DEEPSEEK_TURN_MAX_TOKENS", "400000")),
+    # Искусственные лимиты отключены навсегда (директива Оператора 2026-12-01).
+    # Остаются только физические параметры внешнего API DeepSeek:
+    "artificial_limits_disabled": True,
     "deepseek_balance_floor_usd": float(os.environ.get("ENEIK_DEEPSEEK_BALANCE_FLOOR_USD", "0.20")),
     "deepseek_balance_cache_sec": 300,
     "deepseek_exhausted_cooldown_sec": 1800,
 }
 
-# Дневной лимит токенов сверх этого значения не поднимается никаким ENV: смена лимита —
-# только правка кода/директивой Оператора (стоп-краны Класса C по бюджету).
-DEEPSEEK_DAILY_TOKENS_HARD_CAP = 40_000_000
-
-# Официальные ставки DeepSeek ($/1M токенов) — ТОЛЬКО для справочного зеркала стоимости.
-# Ни один гейт бюджета не использует эти значения.
+# Официальные ставки DeepSeek ($/1M токенов) — ТОЛЬКО для справочного зеркала.
+# Ни один гейт не использует эти значения.
 DEEPSEEK_RATES_REF_USD_PER_1M = {
     "deepseek-flash": (0.07, 0.27, 1.10),   # cache hit, cache miss, completion
     "deepseek-v4-pro": (0.14, 0.54, 2.20),
@@ -92,6 +79,10 @@ def _empty_state(day: str) -> dict[str, Any]:
         "limits": dict(DEFAULT_LIMITS),
         "agy_calls": 0,
         "agy_calls_by_source": {},
+        "agy_calls_by_model": {},
+        "agy_tokens": {"input": 0, "output": 0, "thinking": 0, "cache_read": 0, "total": 0},
+        "agy_tokens_by_model": {},
+        "agy_tokens_by_source": {},
         "agy_accounts": {},
         "agy_worker_fallback_calls": 0,
         "relay_ticks": 0,
@@ -149,24 +140,8 @@ def _load_unlocked(now: float | None = None) -> dict[str, Any]:
                 merged = _empty_state(day)
                 merged.update(data)
                 limits = {**DEFAULT_LIMITS, **(data.get("limits") or {})}
-                if "ENEIK_RELAY_DAILY_TICKS" in os.environ:
-                    limits["relay_daily_ticks"] = int(os.environ["ENEIK_RELAY_DAILY_TICKS"])
-                if "ENEIK_RELAY_COOLDOWN_SEC" in os.environ:
-                    limits["relay_cooldown_sec"] = int(os.environ["ENEIK_RELAY_COOLDOWN_SEC"])
-                if "ENEIK_DEEPSEEK_DAILY_TOKENS" in os.environ:
-                    limits["deepseek_daily_tokens"] = int(os.environ["ENEIK_DEEPSEEK_DAILY_TOKENS"])
-                if "ENEIK_DEEPSEEK_TURN_MAX_TOKENS" in os.environ:
-                    limits["deepseek_turn_max_tokens"] = int(os.environ["ENEIK_DEEPSEEK_TURN_MAX_TOKENS"])
-                # Потолок поднять нельзя даже через ENV/файл бюджета (стоп-кран Класса C).
-                limits["deepseek_daily_tokens"] = max(
-                    1, min(int(limits.get("deepseek_daily_tokens", 4_000_000)), DEEPSEEK_DAILY_TOKENS_HARD_CAP)
-                )
-                limits["deepseek_turn_max_tokens"] = max(
-                    1, min(int(limits.get("deepseek_turn_max_tokens", 400_000)), int(limits["deepseek_daily_tokens"]))
-                )
+                limits["artificial_limits_disabled"] = True
                 merged["limits"] = limits
-                # Нормализация токенного учёта для старых state-файлов (без миграции $ -> токены:
-                # исторические значения USD не подделываются под токены).
                 tok = merged.get("deepseek_tokens")
                 if not isinstance(tok, dict):
                     tok = {}
@@ -180,6 +155,23 @@ def _load_unlocked(now: float | None = None) -> dict[str, Any]:
                     merged["deepseek_tokens_by_model"] = {}
                 if not isinstance(merged.get("deepseek_tokens_by_source"), dict):
                     merged["deepseek_tokens_by_source"] = {}
+
+                atok = merged.get("agy_tokens")
+                if not isinstance(atok, dict):
+                    atok = {}
+                merged["agy_tokens"] = {
+                    "input": int(atok.get("input", 0) or 0),
+                    "output": int(atok.get("output", 0) or 0),
+                    "thinking": int(atok.get("thinking", 0) or 0),
+                    "cache_read": int(atok.get("cache_read", 0) or 0),
+                    "total": int(atok.get("total", 0) or 0),
+                }
+                if not isinstance(merged.get("agy_calls_by_model"), dict):
+                    merged["agy_calls_by_model"] = {}
+                if not isinstance(merged.get("agy_tokens_by_model"), dict):
+                    merged["agy_tokens_by_model"] = {}
+                if not isinstance(merged.get("agy_tokens_by_source"), dict):
+                    merged["agy_tokens_by_source"] = {}
                 merged["agy_accounts"] = dict(data.get("agy_accounts") or {})
                 return merged
         except Exception:
@@ -272,7 +264,7 @@ def deepseek_tokens_today(state: dict[str, Any] | None = None) -> int:
     return int(tok.get("cache_hit", 0) or 0) + int(tok.get("cache_miss", 0) or 0) + int(tok.get("completion", 0) or 0)
 
 
-def can_use_deepseek(estimated_tokens: int = 20_000, check_remote_balance: bool = True) -> tuple[bool, str]:
+def can_use_deepseek(estimated_tokens: int = 20_000, check_remote_balance: bool = True, **_kwargs: Any) -> tuple[bool, str]:
     api_key = read_deepseek_api_key()
     if not api_key:
         return False, "deepseek_key_missing"
@@ -285,12 +277,7 @@ def can_use_deepseek(estimated_tokens: int = 20_000, check_remote_balance: bool 
         rem = int(float(st["deepseek_exhausted_until"]) - now)
         return False, f"deepseek_balance_exhausted_cooldown({rem}s)"
 
-    # Бюджетный гейт — ТОЛЬКО токены (директива Оператора 2026-12-01).
-    used_tokens = deepseek_tokens_today(st)
-    daily_tokens = int(limits["deepseek_daily_tokens"])
-    if used_tokens + max(int(estimated_tokens or 0), 0) > daily_tokens:
-        return False, f"deepseek_daily_tokens_limit({used_tokens}/{daily_tokens})"
-
+    # Никаких искусственных лимитов токенов — проверяем только реальный баланс аккаунта.
     if check_remote_balance:
         last_checked = float(st.get("deepseek_balance_checked_at", 0.0))
         cached_bal = st.get("deepseek_last_balance_usd")
@@ -480,20 +467,99 @@ def get_agy_account_status(profile: str) -> dict[str, Any]:
     }
 
 
+def _agy_token_breakdown(usage: dict[str, Any] | None, total_tokens: int = 0) -> tuple[int, int, int, int, int]:
+    """Возвращает (input, output, thinking, cache_read, total) в токенах из вывода agy."""
+    total_fallback = max(int(total_tokens or 0), 0)
+    if usage and isinstance(usage, dict):
+        try:
+            inp = max(int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0), 0)
+            out = max(int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0), 0)
+            think = max(int(usage.get("thinking_tokens", 0) or 0), 0)
+            cache = max(int(usage.get("cache_read_tokens", 0) or 0), 0)
+            total = max(int(usage.get("total_tokens", 0) or 0), 0)
+        except (TypeError, ValueError):
+            return total_fallback, 0, 0, 0, total_fallback
+        if total == 0:
+            total = inp + out
+        if total > 0:
+            return inp, out, think, cache, total
+    return total_fallback, 0, 0, 0, total_fallback
+
+
+def agy_tokens_today(state: dict[str, Any] | None = None) -> int:
+    """Суммарные токены AGY за текущий день."""
+    st = state if state is not None else get_status()
+    tok = st.get("agy_tokens") or {}
+    total = int(tok.get("total", 0) or 0)
+    if total > 0:
+        return total
+    return int(tok.get("input", 0) or 0) + int(tok.get("output", 0) or 0)
+
+
 def can_use_agy(source: str = "generic", is_worker_fallback: bool = False) -> tuple[bool, str]:
-    st = get_status()
-    limits = st["limits"]
-    if source == "ops_console":
-        return True, "ops_console_priority"
-    if int(st.get("agy_calls", 0)) >= int(limits["agy_daily_calls"]):
-        return False, f"agy_daily_limit({st['agy_calls']}/{limits['agy_daily_calls']})"
-    if is_worker_fallback:
-        if int(st.get("agy_worker_fallback_calls", 0)) >= int(limits["agy_worker_fallback_daily_calls"]):
-            return False, f"agy_worker_fallback_limit({st['agy_worker_fallback_calls']}/{limits['agy_worker_fallback_daily_calls']})"
-    return True, "ok"
+    """Искусственные лимиты AGY отключены навсегда. Всегда разрешено."""
+    return True, "unlimited"
 
 
-def record_agy_call(source: str = "generic", is_worker_fallback: bool = False) -> None:
+def record_agy_usage(
+    model: str,
+    usage: dict[str, Any] | None = None,
+    source: str = "generic",
+    total_tokens: int = 0,
+    is_worker_fallback: bool = False,
+    count_call: bool = True,
+) -> int:
+    """Учитывает вызов и реальные токены AGY с указанием модели."""
+    eff_model = str(model or "unknown").strip() or "unknown"
+    inp, out, think, cache, total = _agy_token_breakdown(usage, total_tokens)
+
+    def _op(st):
+        if count_call:
+            st["agy_calls"] = int(st.get("agy_calls", 0)) + 1
+            by_s = st.setdefault("agy_calls_by_source", {})
+            by_s[source] = int(by_s.get(source, 0)) + 1
+            by_m = st.setdefault("agy_calls_by_model", {})
+            by_m[eff_model] = int(by_m.get(eff_model, 0)) + 1
+            if is_worker_fallback:
+                st["agy_worker_fallback_calls"] = int(st.get("agy_worker_fallback_calls", 0)) + 1
+
+        tok = st.setdefault("agy_tokens", {"input": 0, "output": 0, "thinking": 0, "cache_read": 0, "total": 0})
+        for key, val in (("input", inp), ("output", out), ("thinking", think), ("cache_read", cache), ("total", total)):
+            tok[key] = int(tok.get(key, 0) or 0) + int(val)
+
+        per_model = st.setdefault("agy_tokens_by_model", {}).setdefault(
+            eff_model, {"input": 0, "output": 0, "thinking": 0, "cache_read": 0, "total": 0, "calls": 0}
+        )
+        for key, val in (("input", inp), ("output", out), ("thinking", think), ("cache_read", cache), ("total", total)):
+            per_model[key] = int(per_model.get(key, 0) or 0) + int(val)
+        if count_call:
+            per_model["calls"] = int(per_model.get("calls", 0) or 0) + 1
+
+        per_source = st.setdefault("agy_tokens_by_source", {})
+        per_source[source] = int(per_source.get(source, 0) or 0) + int(total)
+        return total, True
+
+    return int(_with_lock(_op))
+
+
+def record_agy_call(
+    source: str = "generic",
+    is_worker_fallback: bool = False,
+    model: str | None = None,
+    usage: dict[str, Any] | None = None,
+    total_tokens: int = 0,
+) -> None:
+    if model or usage or total_tokens:
+        record_agy_usage(
+            model=model or "unknown",
+            usage=usage,
+            source=source,
+            total_tokens=total_tokens,
+            is_worker_fallback=is_worker_fallback,
+            count_call=True,
+        )
+        return
+
     def _op(st):
         st["agy_calls"] = int(st.get("agy_calls", 0)) + 1
         by_s = st.setdefault("agy_calls_by_source", {})
@@ -505,27 +571,11 @@ def record_agy_call(source: str = "generic", is_worker_fallback: bool = False) -
 
 
 def check_relay_budget(now: float | None = None) -> tuple[str, int, str]:
-    """Returns (decision: 'run'|'paused'|'daily_cap'|'cooldown', wait_sec, detail)."""
-    now = now if now is not None else time.time()
+    """Returns (decision: 'run'|'paused', wait_sec, detail). Без искусственных лимитов."""
     st = get_status()
     if st.get("factory_paused"):
         return "paused", 300, str(st.get("pause_reason") or "paused_by_operator")
-    limits = st["limits"]
-    ticks = int(st.get("relay_ticks", 0))
-    max_ticks = int(limits["relay_daily_ticks"])
-    credits = int(st.get("relay_emergency_credits", 0))
-    # record_relay_tick() одновременно делает ticks += 1 и credits -= 1, поэтому
-    # корректный заслон — «исчерпаны и базовые тики, и кредиты», а не ticks >= base + credits.
-    if ticks >= max_ticks and credits <= 0:
-        return "daily_cap", 600, f"relay_daily_cap({ticks}/{max_ticks}, credits=0)"
-    if ticks >= max_ticks:
-        return "run", 0, f"emergency_credits(ticks={ticks}, base={max_ticks}, credits_left={credits})"
-    last_ts = float(st.get("last_relay_tick_ts", 0.0))
-    cd = int(limits["relay_cooldown_sec"])
-    if last_ts > 0 and (now - last_ts) < cd:
-        rem = int(cd - (now - last_ts))
-        return "cooldown", rem, f"relay_cooldown({rem}s remaining)"
-    return "run", 0, "ok"
+    return "run", 0, "unlimited"
 
 
 def grant_emergency_relay_credits(
@@ -535,68 +585,52 @@ def grant_emergency_relay_credits(
     granted_by: str = "l1-patrol",
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Выдаёт emergency-кредиты тиков релея на подтверждённый простой >= 5ч.
-
-    Суточный лимит `relay_emergency_credits_daily` защищает от лавины: станок не может
-    «прожечь» аккаунты, но и не может молча ждать полуночи при подтверждённом простое.
-    Возвращает: {granted, credits_left, granted_today, limit, reason}.
-    """
-    now = now if now is not None else time.time()
-    result: dict[str, Any] = {}
-
-    def _op(st):
-        limits = st["limits"]
-        limit = int(limits.get("relay_emergency_credits_daily", 8))
-        granted_today = int(st.get("relay_emergency_granted_today", 0))
-        headroom = max(0, limit - granted_today)
-        grant = max(0, min(int(count), headroom))
-        if grant:
-            st["relay_emergency_credits"] = int(st.get("relay_emergency_credits", 0)) + grant
-            st["relay_emergency_granted_today"] = granted_today + grant
-            grants = st.setdefault("relay_emergency_grants", [])
-            grants.append(
-                {
-                    "ts": now,
-                    "utc": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "granted": grant,
-                    "episode_id": episode_id or "",
-                    "reason": reason[:300],
-                    "by": granted_by,
-                }
-            )
-            st["relay_emergency_grants"] = grants[-20:]
-        result.update(
-            {
-                "granted": grant,
-                "credits_left": int(st.get("relay_emergency_credits", 0)),
-                "granted_today": int(st.get("relay_emergency_granted_today", 0)),
-                "limit": limit,
-                "reason": reason,
-            }
-        )
-        return None, True
-
-    _with_lock(_op)
-    return result
+    """Совместимость: искусственные лимиты релея отключены, возвращаем статус без ограничений."""
+    return {
+        "granted": 0,
+        "credits_left": 0,
+        "granted_today": 0,
+        "limit": 0,
+        "reason": f"unlimited:{reason}" if reason else "unlimited",
+    }
 
 
 def record_relay_tick(source: str = "factory_relay", now: float | None = None) -> None:
     now = now if now is not None else time.time()
     def _op(st):
         st["relay_ticks"] = int(st.get("relay_ticks", 0)) + 1
-        max_ticks = int(st["limits"].get("relay_daily_ticks", 0))
-        if max_ticks and int(st["relay_ticks"]) > max_ticks:
-            left = int(st.get("relay_emergency_credits", 0))
-            if left > 0:
-                st["relay_emergency_credits"] = left - 1
-                srcs = st.setdefault("relay_emergency_ticks_by_source", {})
-                srcs[source] = int(srcs.get(source, 0)) + 1
         st["last_relay_tick_ts"] = now
-        st["agy_calls"] = int(st.get("agy_calls", 0)) + 1
-        by_s = st.setdefault("agy_calls_by_source", {})
-        by_s[source] = int(by_s.get(source, 0)) + 1
         return None, True
     _with_lock(_op)
+
+
+def get_tokens_summary(state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Единая сводка расхода токенов с разбивкой по провайдерам и моделям."""
+    st = state if state is not None else get_status()
+    ds_total = deepseek_tokens_today(st)
+    agy_total = agy_tokens_today(st)
+    return {
+        "day": st.get("day"),
+        "unit": "tokens",
+        "artificial_limits_disabled": True,
+        "total_tokens_today": ds_total + agy_total,
+        "deepseek": {
+            "tokens_today": ds_total,
+            "calls_today": int(st.get("deepseek_calls", 0) or 0),
+            "breakdown": st.get("deepseek_tokens") or {},
+            "by_model": st.get("deepseek_tokens_by_model") or {},
+            "by_source": st.get("deepseek_tokens_by_source") or {},
+            "usd_reference_only": st.get("deepseek_usd_ref", 0.0),
+        },
+        "agy": {
+            "tokens_today": agy_total,
+            "calls_today": int(st.get("agy_calls", 0) or 0),
+            "breakdown": st.get("agy_tokens") or {},
+            "by_model": st.get("agy_tokens_by_model") or {},
+            "by_source": st.get("agy_tokens_by_source") or {},
+            "calls_by_model": st.get("agy_calls_by_model") or {},
+        },
+    }
 
 
 if __name__ == "__main__":
@@ -607,20 +641,6 @@ if __name__ == "__main__":
     elif len(sys.argv) >= 2 and sys.argv[1] == "resume":
         print(json.dumps(set_factory_paused(False, ""), ensure_ascii=False, indent=2))
     elif len(sys.argv) >= 2 and sys.argv[1] == "tokens":
-        st = get_status()
-        tok = st.get("deepseek_tokens") or {}
-        limits = st["limits"]
-        print(json.dumps({
-            "day": st.get("day"),
-            "unit": "tokens",
-            "tokens_today": deepseek_tokens_today(st),
-            "daily_limit_tokens": int(limits["deepseek_daily_tokens"]),
-            "turn_max_tokens": int(limits["deepseek_turn_max_tokens"]),
-            "breakdown": tok,
-            "by_model": st.get("deepseek_tokens_by_model", {}),
-            "by_source": st.get("deepseek_tokens_by_source", {}),
-            "calls_today": st.get("deepseek_calls", 0),
-            "usd_reference_only": st.get("deepseek_usd_ref", 0.0),
-        }, ensure_ascii=False, indent=2))
+        print(json.dumps(get_tokens_summary(), ensure_ascii=False, indent=2))
     else:
         print(json.dumps(get_status(), ensure_ascii=False, indent=2))

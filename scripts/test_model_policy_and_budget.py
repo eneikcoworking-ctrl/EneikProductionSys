@@ -39,40 +39,28 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("cooldown", reason)
 
-        # Bounded AGY worker fallback allows up to 10 calls/day, then blocks
-        for _ in range(10):
-            a_ok, _ = self.bg.can_use_agy(source="sovereign_bridge", is_worker_fallback=True)
+        # Artificial AGY limits are disabled forever: unlimited calls allowed
+        for _ in range(50):
+            a_ok, a_reason = self.bg.can_use_agy(source="sovereign_bridge", is_worker_fallback=True)
             self.assertTrue(a_ok)
-            self.bg.record_agy_call(source="sovereign_bridge", is_worker_fallback=True)
-        a_ok, a_reason = self.bg.can_use_agy(source="sovereign_bridge", is_worker_fallback=True)
-        self.assertFalse(a_ok)
-        self.assertIn("agy_worker_fallback_limit", a_reason)
+            self.assertEqual(a_reason, "unlimited")
+            self.bg.record_agy_call(source="sovereign_bridge", is_worker_fallback=True, model="gemini-4-hydrogen-medium")
 
-        # Ops console retains priority even when background daily cap is reached
         ops_ok, ops_reason = self.bg.can_use_agy(source="ops_console")
         self.assertTrue(ops_ok)
-        self.assertEqual(ops_reason, "ops_console_priority")
+        self.assertEqual(ops_reason, "unlimited")
 
-    def test_relay_cooldown_daily_cap_and_pause(self):
+    def test_relay_no_artificial_caps_and_only_operator_pause(self):
         t0 = 1_800_000_000.0
         dec, _, _ = self.bg.check_relay_budget(now=t0)
         self.assertEqual(dec, "run")
 
-        self.bg.record_relay_tick(source="factory_relay:remotecli2", now=t0)
-        dec2, wait2, _ = self.bg.check_relay_budget(now=t0 + 60)
-        self.assertEqual(dec2, "cooldown")
-        self.assertGreater(wait2, 1700)
-
-        # After 30m cooldown, next tick is allowed
-        dec3, _, _ = self.bg.check_relay_budget(now=t0 + 1805)
-        self.assertEqual(dec3, "run")
-
-        # Hit daily cap (6 ticks total)
-        for i in range(1, 6):
-            self.bg.record_relay_tick(source="factory_relay:remotecli", now=t0 + i * 2000)
-        dec_cap, _, detail_cap = self.bg.check_relay_budget(now=t0 + 20000)
-        self.assertEqual(dec_cap, "daily_cap")
-        self.assertIn("relay_daily_cap", detail_cap)
+        # Cooldown and daily caps are disabled: rapid ticks always allowed
+        for i in range(20):
+            self.bg.record_relay_tick(source="factory_relay:remotecli", now=t0 + i * 10)
+            dec_next, _, detail_next = self.bg.check_relay_budget(now=t0 + i * 10 + 5)
+            self.assertEqual(dec_next, "run")
+            self.assertEqual(detail_next, "unlimited")
 
         # Operator pause takes precedence
         self.bg.set_factory_paused(True, "operator_budget_hold")
@@ -116,38 +104,30 @@ class ModelPolicyAndBudgetTest(unittest.TestCase):
         self.assertEqual(st2["deepseek_tokens"]["total"], 10600)
         self.assertEqual(st2["deepseek_tokens"]["cache_miss"], 2100)
 
-    def test_token_daily_limit_blocks_and_usd_env_has_no_power(self):
-        """Фальсификация: поднятие USD-лимита не даёт ни одного лишнего токена."""
+    def test_no_artificial_token_limits_for_deepseek(self):
+        """Никакие искусственные лимиты токенов не блокируют работу."""
         os.environ["ENEIK_DEEPSEEK_DAILY_TOKENS"] = "1000"
         self.addCleanup(os.environ.pop, "ENEIK_DEEPSEEK_DAILY_TOKENS", None)
-        try:
-            self.bg.record_deepseek_usage("deepseek-flash", total_tokens=900)
-            ok, reason = self.bg.can_use_deepseek(estimated_tokens=200, check_remote_balance=False)
-            self.assertFalse(ok, "токенный гейт обязан блокировать до лимита")
-            self.assertIn("deepseek_daily_tokens_limit", reason)
+        self.bg.record_deepseek_usage("deepseek-flash", total_tokens=10_000_000)
+        ok, reason = self.bg.can_use_deepseek(estimated_tokens=5_000_000, check_remote_balance=False)
+        self.assertTrue(ok, f"Искусственный лимит не должен блокировать: {reason}")
+        self.assertEqual(reason, "ok")
 
-            # Даже «щедрый» долларовый лимит в state/ENV не открывает гейт.
-            def _legacy_usd(s):
-                s["limits"]["deepseek_daily_usd"] = 10_000.0
-                s["deepseek_usd_est"] = 0.0
-                s["deepseek_usd_ref"] = 0.0
-                return None, True
-            self.bg._with_lock(_legacy_usd)
-            ok2, reason2 = self.bg.can_use_deepseek(estimated_tokens=200, check_remote_balance=False)
-            self.assertFalse(ok2, "USD-поле не должно влиять на гейт бюджета")
-            self.assertIn("deepseek_daily_tokens_limit", reason2)
-        finally:
-            pass
-
-    def test_daily_token_hard_cap_cannot_be_raised_by_env(self):
-        """Стоп-кран Класса C: ENV может снижать лимит токенов, но не поднимать сверх потолка."""
-        os.environ["ENEIK_DEEPSEEK_DAILY_TOKENS"] = "999999999999"
-        self.addCleanup(os.environ.pop, "ENEIK_DEEPSEEK_DAILY_TOKENS", None)
-        self.bg.record_deepseek_usage("deepseek-flash", total_tokens=10)
-        st = self.bg.get_status()
-        self.assertLessEqual(
-            int(st["limits"]["deepseek_daily_tokens"]), self.bg.DEEPSEEK_DAILY_TOKENS_HARD_CAP
-        )
+    def test_agy_token_usage_tracking_by_model(self):
+        """Учёт реальных токенов AGY ведётся с указанием модели и источника."""
+        u1 = {"input_tokens": 12000, "output_tokens": 300, "thinking_tokens": 150, "cache_read_tokens": 0, "total_tokens": 12300}
+        u2 = {"input_tokens": 5000, "output_tokens": 200, "thinking_tokens": 50, "cache_read_tokens": 1000, "total_tokens": 5200}
+        c1 = self.bg.record_agy_usage("Gemini 4 Hydrogen (Medium)", usage=u1, source="ops:ops:account_primary")
+        c2 = self.bg.record_agy_usage("Gemini 4 Neon (Medium)", usage=u2, source="factory_relay:remotecli2")
+        self.assertEqual(c1, 12300)
+        self.assertEqual(c2, 5200)
+        summary = self.bg.get_tokens_summary()
+        self.assertTrue(summary["artificial_limits_disabled"])
+        self.assertEqual(summary["agy"]["tokens_today"], 17500)
+        self.assertEqual(summary["agy"]["by_model"]["Gemini 4 Hydrogen (Medium)"]["total"], 12300)
+        self.assertEqual(summary["agy"]["by_model"]["Gemini 4 Neon (Medium)"]["total"], 5200)
+        self.assertEqual(summary["agy"]["by_source"]["ops:ops:account_primary"], 12300)
+        self.assertEqual(summary["agy"]["by_source"]["factory_relay:remotecli2"], 5200)
 
     def test_turn_token_cap_in_ops_budget_module(self):
         """Per-message cap считается в токенах, а не в USD."""

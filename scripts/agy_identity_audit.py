@@ -27,8 +27,26 @@ HOME_CANDIDATES = [
 ]
 
 
+def _antigravity_email(home: Path) -> str:
+    """agy 1.5.x авторизуется через .gemini/antigravity-cli/antigravity-oauth-token.
+
+    Именно этот файл определяет реальную личность CLI; legacy
+    .gemini/oauth_creds.json (gemini-cli) может содержать чужие/старые токены
+    и раньше давал ложный вердикт MONO_IDENTITY_FAKE_ROTATION.
+    """
+    tok = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    if not tok.exists():
+        return ""
+    try:
+        data = json.loads(tok.read_text(encoding="utf-8", errors="ignore")) or {}
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(data.get("id_token_email") or "")
+
+
 def token_fingerprint(home: Path) -> dict:
     out = {"home": str(home), "exists": home.exists()}
+    out["agy_email"] = _antigravity_email(home)
     creds = home / ".gemini" / "oauth_creds.json"
     accounts = home / ".gemini" / "google_accounts.json"
     if creds.exists():
@@ -50,10 +68,17 @@ def token_fingerprint(home: Path) -> dict:
 
 
 def audit() -> dict:
-    rows = [r for r in (token_fingerprint(Path(h)) for h in HOME_CANDIDATES) if r.get("refresh_token_hash") or r.get("error")]
+    rows = [
+        r
+        for r in (token_fingerprint(Path(h)) for h in HOME_CANDIDATES)
+        if r.get("agy_email") or r.get("refresh_token_hash") or r.get("error")
+    ]
     by_hash: dict[str, list[str]] = {}
     for r in rows:
-        by_hash.setdefault(r.get("refresh_token_hash", "?"), []).append(r["home"])
+        # Приоритет — реальная личность agy (antigravity token), иначе legacy refresh_token.
+        key = r.get("agy_email") or (f"legacy:{r['refresh_token_hash']}" if r.get("refresh_token_hash") else "?")
+        r["identity"] = key
+        by_hash.setdefault(key, []).append(r["home"])
     consumers = {h: hs for h, hs in by_hash.items() if len(hs) > 1}
     declared_profiles = sorted(h for h in (r["home"] for r in rows) if "/profiles/" in h)
     distinct_identities = len([h for h in by_hash if h and h != "?"])

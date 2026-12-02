@@ -382,7 +382,7 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             })
             return
 
-        budget_guard.record_agy_call(source="sovereign_bridge", is_worker_fallback=True)
+        budget_guard.record_agy_call(source="sovereign_bridge", is_worker_fallback=True, model=model)
         raw_bytes = raw_prompt.encode("utf-8")
         if len(raw_bytes) > 110000:
             head_part = raw_bytes[:95000].decode("utf-8", errors="ignore")
