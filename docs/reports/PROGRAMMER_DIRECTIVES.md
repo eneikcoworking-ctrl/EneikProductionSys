@@ -1287,6 +1287,32 @@ rounded-2xl, чистая микро-граница, естественная м
   5. **Фиксация:** семантический коммит `refactor(d002,d010): unify SovereignSessionResolver and remove findByTaskId heuristic and superseded legacy branch` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
 - **После закрытия WO #43 (в следующем такте L1):** проверить оставшиеся `/pull/mock-` в `JulesDispatchService.java:4486,4751` (review-dispatch ветка) и решить, закрывать ли их отдельным тактом WO #44 или переводить контур в `AUDIT_READY`.
 
+---
+
+## §46. P0 Work Order #44 (Механизм №46, `D010`/`D002`/`D008` — Полная ликвидация последних `/pull/mock-` симулякров в ветках ревью `JulesDispatchService`, 2026-12-02 01:24 UTC)
+
+- **Основание:** Поручение Оператора `2026-12-01` (*«Убери все призраки и баги!! Особенно всякие баги и артефакты, которые мешают приёмке работы воркеров!»*) и аудит L1 + Эстетика (`7fdef9c3`) после принятия WO #43 (`7b3c265d`).
+- **Эмпирический дефект (аудит L1 `2026-12-02 01:24 UTC`, `main = 7fdef9c3`):**
+  - Во всей кодовой базе `src/main/java/` остались ровно 2 симулякра `/pull/mock-` — оба в `src/main/java/com/eneik/production/services/jules/JulesDispatchService.java`:
+    1. `applySovereignReviewVerdict` (`:4477-4480`): при `null`/blank `effectivePrUrl` фабрикует `https://github.com/<repo>/pull/mock-<originalTaskId>` и далее передаёт его в `prReviewPipelineService.onPrOpened(effectivePrUrl, ...)` (`:4527`), переводя задачу в `TaskStatus.review`.
+    2. `completeReviewerFallback` (`:4742-4745`): при `null`/blank `implementerSession.getPrUrl()` фабрикует `https://github.com/<repo>/pull/mock-<originalTaskId>` и далее передаёт его в `prReviewPipelineService.onPrOpened(prUrl, ...)` (`:4799`), переводя задачу в `TaskStatus.review`.
+- **Философское основание (RAG):** `D010` (`ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK` — ноль симулякров PR в приёмке), `D002` (`INVALID_STATE` — запрет на перевод задачи без реального PR в `TaskStatus.review`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — fail-closed приёмка ревью без `/pull/mock-`, БЕЗ снятия `/etc/eneik/FACTORY_FROZEN` и без запуска `backend`/`patrol`/`watchdog`; `SovereignSessionResolver` не усложнять):**
+  1. **Удаление `/pull/mock-` в `applySovereignReviewVerdict` (`:4477-4480`) и `completeReviewerFallback` (`:4742-4745`):**
+     - Если реальный `prUrl` отсутствует (`null` или blank) — **категорически запрещено** синтезировать `/pull/mock-<taskId>`, вызывать `prReviewPipelineService.onPrOpened(...)` или переводить `originalTask` в `TaskStatus.review`.
+     - Вместо этого (через общий компактный приватный helper `failMissingPrUrlInReview(...)` в `JulesDispatchService`, без дублирования):
+       - Переводить `implementerSession` в `"pr_creation_failed"` (`closedAt = Instant.now()`, `updatedAt = Instant.now()`, `closureReason` с указанием отсутствия реального `prUrl`).
+       - Если `!originalTask.isTerminal()`, переводить `originalTask` в `TaskStatus.blocked`, записывать честный `julesDispatchStatus`, вызывать `projectFlowService.clearReviewFallbackNullVerdictRetries(originalTask)` и сохранять обе сущности.
+       - Логировать `log.error(...)` и немедленно возвращаться (`return`).
+  2. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Добавить тесты в `JulesDispatchServiceTest` (или `SovereignSessionLifecycleFalsificationTest`):
+       - (a) `applySovereignReviewVerdict` с `prUrl == null`/blank и `implementerSession.prUrl == null`/blank: `never()` вызывает `prReviewPipelineService.onPrOpened(...)`, переводит `implementerSession` в `"pr_creation_failed"`, `originalTask` в `TaskStatus.blocked` (не `review`).
+       - (b) `completeReviewerFallback` с `implementerSession.prUrl == null`/blank: `never()` вызывает `prReviewPipelineService.onPrOpened(...)`, переводит `implementerSession` в `"pr_creation_failed"`, `originalTask` в `TaskStatus.blocked` (не `review`).
+     - Подтвердить `0` вхождений `/pull/mock-` в коде `src/main/java/` (кроме javadoc-пояснений о запрете) и `100% green` `JulesDispatchServiceTest`, `SovereignPrAcceptanceServiceTest`, `SovereignSessionLifecycleFalsificationTest`, `DennettAutonomyFalsificationTest`.
+  3. **Фиксация:** семантический коммит `fix(d010,d002): eliminate remaining /pull/mock- simulacra in review verdict handlers` + краткий отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+- **После закрытия WO #44 (в следующем такте L1):** финальный аудит L1 и перевод контура в `STATUS: AUDIT_READY — ВСЕ АКТИВНЫЕ НАРЯДЫ ЗАКРЫТЫ` (при `0` `/pull/mock-` и `100% green` заслонов).
+
+
 
 
 
