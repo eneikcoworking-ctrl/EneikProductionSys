@@ -288,6 +288,9 @@ public interface TaskRepository extends JpaRepository<TaskEntity, UUID> {
     @Query("SELECT t.status, COUNT(t) FROM TaskEntity t WHERE t.project.id = :projectId AND t.carrier = false GROUP BY t.status")
     List<Object[]> countNonCarrierTasksByProjectIdAndStatus(@Param("projectId") UUID projectId);
 
+    @Query("SELECT t.status, COUNT(t) FROM TaskEntity t WHERE t.project.id = :projectId GROUP BY t.status")
+    List<Object[]> countGroupedByStatusForProject(@Param("projectId") UUID projectId);
+
     @Query("SELECT t FROM TaskEntity t WHERE t.carrier = false AND t.payload IS NOT NULL")
     List<TaskEntity> findCarrierBackfillCandidates();
 

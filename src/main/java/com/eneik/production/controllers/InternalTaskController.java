@@ -87,17 +87,26 @@ public class InternalTaskController {
                 .orElse(ResponseEntity.notFound().build());
     }
 
-    /** Lightweight, project-scoped status counts - COUNT queries only, no task bodies serialized.
+    /** Lightweight, project-scoped status counts - single GROUP BY COUNT query, no task bodies serialized.
      * Built 2026-08-11 after a real incident: repeatedly polling the unscoped {@link #getAllTasks()}
      * (a 60MB, ~1100-row dump across every project) for status-check purposes contributed to an H2
      * OutOfMemoryError that crashed the database. Use this for any repeated/monitoring status check. */
     @GetMapping("/status-counts")
+    @Transactional(readOnly = true)
     public Map<String, Long> statusCounts(@RequestParam UUID projectId) {
         Map<String, Long> counts = new java.util.LinkedHashMap<>();
-        for (TaskStatus status : TaskStatus.values()) {
-            long count = taskRepository.countByProjectIdAndStatus(projectId, status);
-            if (count > 0) {
-                counts.put(status.name(), count);
+        List<Object[]> rows = taskRepository.countGroupedByStatusForProject(projectId);
+        if (rows != null) {
+            for (Object[] row : rows) {
+                if (row == null || row.length < 2 || row[0] == null || !(row[1] instanceof Number number)) {
+                    continue;
+                }
+                long count = number.longValue();
+                if (count <= 0) {
+                    continue;
+                }
+                String statusKey = row[0] instanceof TaskStatus status ? status.name() : row[0].toString();
+                counts.put(statusKey, count);
             }
         }
         return counts;

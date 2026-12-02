@@ -174,4 +174,24 @@ class InternalTaskControllerTest {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         verify(taskRepository, never()).save(any());
     }
+
+    @Test
+    @DisplayName("statusCounts aggregates in single GROUP BY query instead of 9 per-status queries (D013)")
+    void statusCountsAggregatesInSingleGroupByQuery() {
+        UUID projectId = UUID.randomUUID();
+        when(taskRepository.countGroupedByStatusForProject(projectId)).thenReturn(List.of(
+                new Object[]{TaskStatus.queued, 3L},
+                new Object[]{TaskStatus.done, 12L},
+                new Object[]{TaskStatus.failed, 0L}
+        ));
+
+        Map<String, Long> result = controller.statusCounts(projectId);
+
+        assertThat(result).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "queued", 3L,
+                "done", 12L
+        ));
+        verify(taskRepository, times(1)).countGroupedByStatusForProject(projectId);
+        verify(taskRepository, never()).countByProjectIdAndStatus(any(), any());
+    }
 }
