@@ -1388,3 +1388,25 @@ rounded-2xl, чистая микро-граница, естественная м
   2. В `JulesDispatchService` (`:2937-2938` и смежных проверках суверенных движков в том же методе) включить `"DEEPSEEK_WORKTREE"` в ветку суверенного ре-кью (закрытие PR, `closeSessionAsNoCode`, `releaseClaimToQueue`), чтобы ретрай никогда не уходил во внешний Jules API.
   3. Попперовский тест-заслон (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`): воспроизвести `DEEPSEEK_WORKTREE` compiler task с `externalSessionId = "deepseek-..."` и PR на ветке `worker/<taskId>` (содержит валидный `epics`), подтвердить, что план принимается (не `EMPTY_COMPILER_ANSWER`), и при отклонении плана `"DEEPSEEK_WORKTREE"` уходит в суверенный ре-кью без вызова `julesApiClient.sendMessage`.
   4. Пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP`, коммит `fix(d003,d008): support DEEPSEEK_WORKTREE task branch PR lookup and retry routing` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+
+
+---
+
+## §51. P0 Work Order #50 (`D002`/`D008` — Устранение вечного тупика `hasActiveWishlist` для `decompositionRefused()` и мёртвых `converted_to_task` в `ContinuousOrchestrationService`, 2026-12-02 18:10 UTC)
+
+- **Основание (патруль L1 `wake_l1_diagnose`, `eneik-factory-v2` `a5e92846-907c-4f8a-ae55-f7f85403e7ab`):**
+  - После принятия **P0 WO #49** (`62751fe8`) продукт `eneik-factory-v2` остаётся в вечном тупике `BLOCKED_BY_MAIN_CI` (`done=63, queued=0, in_progress=0, claimed=0, pending_review=0, failed=1149`, `flow-core`: `pendingWishlist=0, compilingWishlist=0, systemStatus=idle_no_actionable_work`).
+  - В живых логах `eneikproductionsys-backend-1` (`16:58–18:06 UTC`) каждые ~75с повторяется цикл: `ContinuousOrchestrationService.recoverFailingMainCi()` (`:1143`) пишет `MAIN_CI_RECOVERY wishlist already pending/compiling` и вызывает `projectFlowService.orchestrate(...)`, но в `ProjectFlowService` за 2 часа не запускается ни одна компиляция.
+  - **Корневая причина:** вишлист `363a8612-403c-4b6e-b7e1-414e194223ef` (`source=self_falsification`, `status=pending`) до фикса WO #49 попал в `decompositionRefused() == true` (`clampCompileCeilingOnEmptyCompilerAnswer`). Из-за этого `WishlistEntity::movable` (`!decompositionRefused()`) возвращает `false`, и `ProjectFlowService.executeOrchestrate` (`:943`) его пропускает. Однако `ContinuousOrchestrationService.recoverFailingMainCi()` (`:1136-1140`) и `triggerPerpetualAutopoiesisEvolution()` (`:1317-1321`) проверяют только `status IN (pending, compiling, converted_to_task)` **без** фильтра `!w.decompositionRefused()` (и считают `converted_to_task` активным даже при отсутствии живых задач), из-за чего новый `MAIN_CI_RECOVERY` никогда не создаётся.
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` / `GILBERT_RAYL_03_CATEGORY_ERROR_SCAN` — поглощающий отказ `decompositionRefused` и завершённый `converted_to_task` без живых задач не могут имитировать активный recovery-процесс), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`).
+- **Обязательные изменения L2 (строго 1 механизм — `ContinuousOrchestrationService`):**
+  1. В `ContinuousOrchestrationService.recoverFailingMainCi()` (`:1136-1140`) и `triggerPerpetualAutopoiesisEvolution()` (`:1317-1321`) считать вишлист активным только если:
+     - `!w.decompositionRefused()`, И
+     - для `WishlistStatus.pending` / `WishlistStatus.compiling` — `w.movable()` (или явная проверка `status == pending || status == compiling`), а для `WishlistStatus.converted_to_task` — только если у него реально есть хотя бы одна нетерминальная задача (`queued`, `claimed`, `in_progress`, `review`, `pending_review`) в проекте (если все задачи терминальные/упали — `converted_to_task` больше не блокирует создание нового recovery-вишлиста).
+  2. Попперовские тесты-заслоны (`Gate`, Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):
+     - `(a)` при наличии `pending` `MAIN_CI_RECOVERY` вишлиста с `decompositionRefused() == true` (`compileAttempts >= compileAttemptCeiling` и `lastCompileReachedAt != null`) `recoverFailingMainCi()` НЕ считает его активным и создаёт новый `MAIN_CI_RECOVERY` wishlist;
+     - `(b)` при наличии `converted_to_task` `MAIN_CI_RECOVERY` вишлиста и отсутствии активных задач (`queued`/`in_progress`/`review`) `recoverFailingMainCi()` НЕ блокируется и создаёт новый `MAIN_CI_RECOVERY` wishlist (и аналогичный заслон для `triggerPerpetualAutopoiesisEvolution()`).
+     - Прогнать релевантный тест-набор (`ContinuousOrchestrationService*Test`) + `DennettAutonomyFalsificationTest` (`100% GREEN`).
+  3. Штатно через API (`PATCH /api/wishlist/363a8612-403c-4b6e-b7e1-414e194223ef/dismiss` с `X-API-Key` из `.env`) перевести застрявший `363a8612` в `dismissed`, пересобрать `backend` (`docker compose up -d --build backend`), проверить `/actuator/health -> UP` и убедиться в логах, что новый `MAIN_CI_RECOVERY` создан и ушёл в компиляцию/диспатч.
+  4. Коммит `fix(d002,d008): ignore decompositionRefused and terminal converted_to_task wishlists in recovery guards` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
+

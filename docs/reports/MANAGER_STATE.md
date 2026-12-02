@@ -1,10 +1,10 @@
-# STATUS: AUDIT_READY — ВСЕ АКТИВНЫЕ НАРЯДЫ ЗАКРЫТЫ
+# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — P0 WO #50 (`ContinuousOrchestrationService`, `D002`/`D008`)
 
-- **Приёмка L1 (2026-12-02 17:01 UTC):** **P0 WO #49** (`62751fe8`, `D003`/`D008`, `JulesDispatchService.java`) принят.
-- **Что проверено:**
-  - `JulesDispatchService.java` (`62751fe8`): `isSovereignWorkerEngine` (`LOCAL_AGY`, `DEEPSEEK`, `DEEPSEEK_WORKTREE`), `findCompilerPullRequest` с fallback-поиском open/merged PR по `worker/<taskId>`, и суверенный ре-кью при отклонении плана без вызова внешнего `julesApiClient.sendMessage`.
-  - Вердикт Эстетика (`32b6b85a`): `AESTHETIC_PASS` (без замечаний).
-  - Заслоны-тесты (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`): контрольный прогон `DennettAutonomyFalsificationTest` — `6/6 GREEN` (`Failures: 0, Errors: 0, Skipped: 0`); по отчёту L2 `JulesDispatchServiceTest,DennettAutonomyFalsificationTest` — `118/118 GREEN`.
-  - Живой рантайм: `eneikproductionsys-backend-1` пересобран и `Up`, `GET http://localhost:8080/actuator/health` -> `UP`.
-  - Ресурсы хоста: `df -h /` = `71%` (`25G/38G`; `docker builder prune -f` и `docker image prune -f` освободили `0B` — требуется внимание при следующем патруле, если рост продолжится), `free -h` = `3.7Gi total / 788Mi available`.
-- **Очередь:** активных нарядов P0/P1/P2 нет; контур переведён в `AUDIT_READY`.
+- **Вердикт патруля L1 (2026-12-02 18:10 UTC, `wake_l1_diagnose`):**
+  - Продукт `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`) в вечном тупике `BLOCKED_BY_MAIN_CI` (`done=63, queued=0, in_progress=0, pending_review=0, failed=1149`, `flow-core`: `pendingWishlist=0`, `systemStatus=idle_no_actionable_work`).
+  - `ContinuousOrchestrationService` (`:1143`) каждые ~75с пишет `MAIN_CI_RECOVERY wishlist already pending/compiling`, т.к. вишлист `363a8612-403c-4b6e-b7e1-414e194223ef` (`pending`) попал в `decompositionRefused() == true` до WO #49. `ProjectFlowService` (`:943`) пропускает его по `WishlistEntity::movable`, а `ContinuousOrchestrationService` (`:1136-1140`, `:1317-1321`) не проверяет `!w.decompositionRefused()` и наличие живых задач у `converted_to_task`.
+- **Активный наряд L2:** **P0 WO #50** (см. `docs/reports/PROGRAMMER_DIRECTIVES.md` §51):
+  1. В `ContinuousOrchestrationService.recoverFailingMainCi()` и `triggerPerpetualAutopoiesisEvolution()` исключить из активных `decompositionRefused()` и `converted_to_task` без живых нетерминальных задач.
+  2. Добавить попперовские тест-заслоны (`Gate`) в Docker Maven (`-m 2g`) + `DennettAutonomyFalsificationTest` (`100% GREEN`).
+  3. Перевести `363a8612-403c-4b6e-b7e1-414e194223ef` в `dismissed` через API, пересобрать `backend`, проверить старт нового `MAIN_CI_RECOVERY`.
+- **Ресурсы хоста:** `df -h /` = `71%` (`11G` свободно, `docker builder prune -f` освободил `0B`), RAM avail = `1.2Gi` (`Swap` 2.2Gi/4.0Gi).
