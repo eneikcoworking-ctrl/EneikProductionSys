@@ -5,6 +5,8 @@ import com.eneik.production.models.persistence.JulesSessionEntity;
 import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
+import com.eneik.production.repositories.TaskRepository;
+import com.eneik.production.services.ProjectFlowService;
 import com.eneik.production.services.github.GitHubPullRequestService;
 import com.eneik.production.services.worker.BelnapStatus;
 import com.eneik.production.services.worker.SovereignSessionResolver;
@@ -57,6 +59,8 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
     private final AccountRepository accountRepository;
     private final GitHubPullRequestService githubPrService;
     private final SovereignWorkerContextAssembler workerContextAssembler;
+    @Autowired(required = false)
+    private TaskRepository taskRepository;
 
     public LocalAgyWorktreeExecutionEngine(
             LocalAgyCliClient agyClient,
@@ -260,6 +264,22 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
             }
 
             if (success) {
+                if (task != null && task.isWishlistCompiler()) {
+                    boolean persisted = ProjectFlowService.persistCompilerPlanFromWorktree(worktreePath, task, taskRepository);
+                    fileScopeEnforcer.rollbackWorktree(worktreePath);
+                    if (!persisted) {
+                        return failPublication(session, task, "closed_no_code",
+                                "COMPILER_PLAN_MISSING: no task-plan JSON produced in worktree");
+                    }
+                    session.setPrUrl(null);
+                    session.setStatus("pr_opened");
+                    session.setBelnapStatus(BelnapStatus.TRUE.name());
+                    session.setLastProgressAt(Instant.now());
+                    sessionRepository.save(session);
+                    log.info("LocalAgyWorktreeEngine: Compiler task {} COMPLETED into factory DB (zero product-repo commit)", taskId);
+                    return WorkerDispatchResult.completed(sessionId, session.getExternalSessionId(), WorkerEngineType.LOCAL_AGY, null);
+                }
+
                 String workerBranch = "worker/" + worktreeToken;
                 worktreeManager.commit(worktreePath, "feat(" + (task.getTitle() != null ? task.getTitle() : "worker") + "): implement task " + taskId);
 

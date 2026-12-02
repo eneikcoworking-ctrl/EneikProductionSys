@@ -364,10 +364,6 @@ public class ContinuousOrchestrationService {
                         // The client's own words into the product's repository, so |C| has somewhere to be
                         // derived FROM (8.2). Idempotent - no commit when nothing changed.
                         projectFlowService.syncClientBriefToRepository(project);
-                        // 2026-08-27: the mirror of the line above. That one puts the client's own words
-                        // into the product; this one takes the factory's bookkeeping back out of it.
-                        // Same tick, same authorisation, same idempotence - no commit when nothing is there.
-                        projectFlowService.purgeOrchestratorRecordsFromClientRepo(project);
                     } catch (Exception e) {
                         log.error("Continuous Orchestration: launchability check failed for project {}", project.getId(), e);
                     }

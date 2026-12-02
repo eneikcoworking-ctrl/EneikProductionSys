@@ -261,18 +261,16 @@ class GitWorktreeExecutionManagerTest {
     }
 
     @Test
-    @DisplayName("commit preserves .eneik/records/ carrier files while excluding target/ artifacts")
-    void commitPreservesEneikRecordsWhileExcludingBuildArtifacts(@TempDir Path tempDir) throws Exception {
-        Path repoDir = initLocalRepo(tempDir.resolve("repo-carrier"), ".eneik/\ntarget/\n");
+    @DisplayName("D010/D013: commit never commits .eneik/records/task-plan-* or .eneik/ files into product branches")
+    void commitExcludesEneikRecordsAndBuildArtifacts(@TempDir Path tempDir) throws Exception {
+        Path repoDir = initLocalRepo(tempDir.resolve("repo-carrier"), "target/\n");
         writeFile(repoDir.resolve(".eneik/records/task-plan-123.json"), "{\"tasks\":[]}\n");
         writeFile(repoDir.resolve("target/classes/App.class"), "compiled-class");
 
         GitWorktreeExecutionManager manager = new GitWorktreeExecutionManager();
-        manager.commit(repoDir, "chore: record task plan");
-
-        List<String> committed = committedFilesInHead(repoDir);
-        assertEquals(List.of(".eneik/records/task-plan-123.json"), committed,
-                ".eneik/records/ must be preserved while target/ remains excluded");
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> manager.commit(repoDir, "chore: record task plan"));
+        assertTrue(ex.getMessage().contains("No source changes to commit after excluding build artifacts"));
     }
 
     private Path initLocalRepo(Path repoDir, String gitignoreContent) throws Exception {

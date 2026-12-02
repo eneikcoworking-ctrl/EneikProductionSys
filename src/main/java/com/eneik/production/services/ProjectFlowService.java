@@ -1548,68 +1548,6 @@ public class ProjectFlowService {
      * Idempotent: writes only when the rendered content differs from what is already on the branch, so it
      * is safe on every orchestration tick and produces no commit when nothing changed.
      */
-    /** Bounded so one tick cannot spend hundreds of GitHub calls clearing a backlog in the hundreds. */
-    @org.springframework.beans.factory.annotation.Value("${orchestrator-records-purge.max-per-tick:25}")
-    private int orchestratorRecordPurgeBatch;
-
-    /** Everything under this prefix is the orchestrator's own bookkeeping, never the client's product. */
-    private static final String ORCHESTRATOR_RECORDS_PREFIX = ".eneik/";
-
-    /**
-     * Removes the orchestrator's own records from the client's default branch.
-     *
-     * 2026-08-27, strict onto-separation. `Code(t) ∩ ℒ_factory = ∅` is violated in the artefact rather than
-     * in the prompt: measured on test-fiftieth, 168 of 491 files on `main` live under `.eneik/` - coverage
-     * audits, falsification reports, task plans. A third of the client's repository is the factory talking
-     * to itself.
-     *
-     * Nothing is lost by removing them, and that is measured rather than assumed. Every consumer of these
-     * records reads them from the pull request's `headRef` - FalsificationCycleService, JulesDispatchService
-     * and DesignExcellenceGate all take a branch, never `main`. The only paths this factory ever reads from
-     * `main` are `pom.xml`, `package.json`, `requirements.txt`, `frontend/package.json` and
-     * `frontend/src/App.svelte`, all of them product scaffolding. The branch is the transport; the merge was
-     * never part of it.
-     *
-     * Why the existing guard did not stop this: AutoMergeService already treats `.eneik/*` as orchestrator
-     * noise, but only on the CONFLICT-resolution path. A pull request that merges cleanly carries its
-     * bookkeeping straight into the product. Its comment states that "briefs explicitly forbid tasks from
-     * touching this path at all" - true of compiled feature slices, whose prompt carries that prohibition,
-     * and false of audit and falsification tasks, which are explicitly told to write there. Two classes of
-     * task with opposite rules, and a merge path that knows only one of them.
-     *
-     * Bounded per tick because the backlog is in the hundreds and one tick should not spend hundreds of
-     * GitHub calls. Idempotent by construction: `deleteFile` reports success for a path that is already
-     * absent, so a repeated run converges rather than failing.
-     */
-    public void purgeOrchestratorRecordsFromClientRepo(ProjectEntity project) {
-        // No `github_enabled` check here on purpose: listFilePaths and deleteFile each already refuse when
-        // GitHub is off, and one decision belongs in one place (invariant 10). A second copy here would be a
-        // second thing to keep in agreement with the first.
-        if (project == null) {
-            return;
-        }
-        List<String> records = gitHubPullRequestService.listFilePaths(project, "main", ORCHESTRATOR_RECORDS_PREFIX);
-        if (records.isEmpty()) {
-            return;
-        }
-        int removed = 0;
-        for (String path : records) {
-            if (removed >= orchestratorRecordPurgeBatch) {
-                break;
-            }
-            if (!path.startsWith(ORCHESTRATOR_RECORDS_PREFIX)) {
-                continue;   // listFilePaths already filters by prefix; this is belt-and-braces, never a filter.
-            }
-            if (gitHubPullRequestService.deleteFile(project, path,
-                    "chore: remove orchestrator bookkeeping from the product (onto-separation)")) {
-                removed++;
-            }
-        }
-        log.warn("ProjectFlowService: removed {} of {} orchestrator record(s) from {}'s main branch - "
-                        + "factory bookkeeping does not belong in the client's product.",
-                removed, records.size(), project.getName());
-    }
-
     public void syncClientBriefToRepository(ProjectEntity project) {
         if (project == null || !project.isOperational()) {
             return;
@@ -2337,27 +2275,6 @@ public class ProjectFlowService {
     }
 
     private boolean tryCompileWishlistCheaply(ProjectEntity project, WishlistEntity wishlist) {
-        try {
-            String token = settingsService.effectiveValue("github_token");
-            if (token != null && !token.isBlank() && settingsService.effectiveBoolean("github_enabled")) {
-                java.net.URI uri = java.net.URI.create("https://raw.githubusercontent.com/" + projectOwner(project) + "/" + project.getRepositoryName() + "/main/.eneik/task-plan.json");
-                java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder(uri)
-                        .header("Authorization", "Bearer " + token)
-                        .GET()
-                        .build();
-                java.net.http.HttpResponse<String> resp = this.sharedHttpClient.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() == 200 && resp.body() != null && !resp.body().isBlank()) {
-                    var epicPlans = parseCompilerPlanContent(resp.body(), project);
-                    if (!epicPlans.isEmpty()) {
-                        log.info("ProjectFlowService: found merged .eneik/task-plan.json on main for project {}; instantiating task graph", project.getId());
-                        return buildTaskGraphFromSlices(project, java.util.List.of(wishlist), epicPlans);
-                    }
-                }
-            }
-        } catch (Exception e) {
-            log.warn("ProjectFlowService: error checking merged task-plan.json for project {}: {}", project.getId(), e.getMessage());
-        }
-
         if (wishlist.getCompiledByRole() != null) {
             if (wishlist.getLeanValue() == LeanValue.essential || wishlist.getLeanValue() == LeanValue.valuable) {
                 technicalLeadCompiler.createTaskFromWishlist(wishlist.getId());
@@ -2998,7 +2915,7 @@ public class ProjectFlowService {
         // site added tomorrow breaks the structural screen instead of quietly multiplying rows.
         carrierTask.setContentKey("compile-worker:" + project.getId());
         carrierTask.setTitle("Persistent wishlist compiler worker (" + shortId(project.getId()) + ")");
-        String planPath = ".eneik/records/task-plan-" + UUID.randomUUID() + ".json";
+        String planPath = "task-plan-" + UUID.randomUUID() + ".json";
         String carrierPrompt = wishlistCompilerPromptBatch(admitted, planPath);
         carrierTask.setDescription(carrierPrompt);
         carrierTask.initializeStatus(TaskStatus.queued);
@@ -3773,7 +3690,7 @@ public class ProjectFlowService {
     // dispatch or per persistent-worker carrier (reused across that one worker's own follow-up cycles,
     // which is correct - the collision was always ACROSS different branches/workers, never within one) and
     // stashed in the dispatching task's own payload, same idiom as PR_REVIEW_FALLBACK_VERDICT_PATH_KEY.
-    private static final String WISHLIST_COMPILER_PLAN_PATH = ".eneik/task-plan.json";
+    private static final String WISHLIST_COMPILER_PLAN_PATH = "task-plan.json";
     /** The single source of truth for which services a product runs against - see ACP-104. */
     public static final String RUNTIME_CONTRACT_PATH = "docs/architecture/adr-002-runtime-contract.md";
 
@@ -3781,6 +3698,7 @@ public class ProjectFlowService {
     public static final String CLIENT_BRIEF_PATH = "docs/PROJECT_BRIEF.md";
 
     public static final String WISHLIST_COMPILER_PLAN_PATH_KEY = "taskPlanPath";
+    public static final String WISHLIST_COMPILER_PLAN_CONTENT_KEY = "taskPlanContent";
 
     private void dispatchWishlistCompiler(ProjectEntity project, java.util.List<WishlistEntity> wishlists) {
         // Caller (dispatchBatchedWishlistCompiler) already flipped every wishlist in this batch to
@@ -3821,7 +3739,7 @@ public class ProjectFlowService {
         // across multiple compiler dispatches in the same project (a normal, legitimate occurrence) was
         // tripping ContinuousOrchestrationService's duplicate-task-title alarm as a false positive.
         compilerTask.setTitle("Compile " + wishlists.size() + " wishlist(s) into task graph (" + shortId(wishlists.get(0).getId()) + ")");
-        String planPath = ".eneik/records/task-plan-" + UUID.randomUUID() + ".json";
+        String planPath = "task-plan-" + UUID.randomUUID() + ".json";
         String compilerPrompt = wishlistCompilerPromptBatch(wishlists, planPath);
         compilerTask.setDescription(compilerPrompt);
         if (revived) {
@@ -3927,6 +3845,84 @@ public class ProjectFlowService {
         }
         String raw = task.getPayload().path(WISHLIST_COMPILER_PLAN_PATH_KEY).asText(null);
         return raw == null || raw.isBlank() ? WISHLIST_COMPILER_PLAN_PATH : raw;
+    }
+
+    /** Stores the compiled task-plan JSON in the factory DB task payload (D010/D013: zero product-repo pollution). */
+    public void storeCompilerPlanContent(TaskEntity task, String planJson) {
+        if (task == null || planJson == null || planJson.isBlank()) {
+            return;
+        }
+        ObjectNode node = (task.getPayload() instanceof ObjectNode existing)
+                ? existing
+                : objectMapper.createObjectNode();
+        node.put(WISHLIST_COMPILER_PLAN_CONTENT_KEY, planJson);
+        task.setPayload(node);
+    }
+
+    /** Clears any stored task-plan JSON before retrying a rejected compilation. */
+    public void clearCompilerPlanContent(TaskEntity task) {
+        if (task != null && task.getPayload() instanceof ObjectNode existing) {
+            existing.remove(WISHLIST_COMPILER_PLAN_CONTENT_KEY);
+        }
+    }
+
+    /** Reads the compiled task-plan JSON from the factory DB task payload. */
+    public java.util.Optional<String> compilerPlanContent(TaskEntity task) {
+        if (task == null || task.getPayload() == null) {
+            return java.util.Optional.empty();
+        }
+        String raw = task.getPayload().path(WISHLIST_COMPILER_PLAN_CONTENT_KEY).asText(null);
+        return raw == null || raw.isBlank() ? java.util.Optional.empty() : java.util.Optional.of(raw);
+    }
+
+    /**
+     * Extracts the generated task-plan JSON from a worker's ephemeral worktree and persists it in the
+     * factory DB task payload (D010/D013), so no `.eneik/records/task-plan-*.json` is ever committed
+     * to a product branch.
+     */
+    public static boolean persistCompilerPlanFromWorktree(
+            java.nio.file.Path worktreePath,
+            TaskEntity task,
+            com.eneik.production.repositories.TaskRepository taskRepository) {
+        if (worktreePath == null || task == null) {
+            return false;
+        }
+        String planPath = task.getPayload() != null
+                ? task.getPayload().path(WISHLIST_COMPILER_PLAN_PATH_KEY).asText(null)
+                : null;
+        java.nio.file.Path candidate = (planPath != null && !planPath.isBlank())
+                ? worktreePath.resolve(planPath).normalize()
+                : null;
+        if (candidate == null || !java.nio.file.Files.isRegularFile(candidate)) {
+            try (var stream = java.nio.file.Files.find(worktreePath, 3,
+                    (p, attrs) -> attrs.isRegularFile()
+                            && p.getFileName().toString().startsWith("task-plan-")
+                            && p.getFileName().toString().endsWith(".json"))) {
+                candidate = stream.findFirst().orElse(null);
+            } catch (java.io.IOException ignored) {
+                candidate = null;
+            }
+        }
+        if (candidate == null || !java.nio.file.Files.isRegularFile(candidate)) {
+            return false;
+        }
+        try {
+            String content = java.nio.file.Files.readString(candidate, java.nio.charset.StandardCharsets.UTF_8);
+            if (content.isBlank()) {
+                return false;
+            }
+            ObjectNode node = (task.getPayload() instanceof ObjectNode existing)
+                    ? existing
+                    : new ObjectMapper().createObjectNode();
+            node.put(WISHLIST_COMPILER_PLAN_CONTENT_KEY, content);
+            task.setPayload(node);
+            if (taskRepository != null) {
+                taskRepository.save(task);
+            }
+            return true;
+        } catch (java.io.IOException e) {
+            return false;
+        }
     }
 
     public boolean isWishlistCompilerTask(TaskEntity task) {

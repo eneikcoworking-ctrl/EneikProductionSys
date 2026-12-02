@@ -514,11 +514,6 @@ public class GitWorktreeExecutionManager {
             throw new RuntimeException("git add -A failed with exit code " + addExit + " in " + worktreePath);
         }
 
-        // Preserve orchestrator carrier records under .eneik/records/ even when .gitignore excludes .eneik/
-        if (Files.isDirectory(worktreePath.resolve(".eneik/records"))) {
-            runCommand(worktreePath, 15, "git", "add", "-f", "--", ".eneik/records");
-        }
-
         unstageExcludedBuildArtifacts(worktreePath);
 
         int stagedDiffExit = runCommand(worktreePath, 15, "git", "diff", "--cached", "--quiet");
@@ -543,8 +538,8 @@ public class GitWorktreeExecutionManager {
         while (normalized.startsWith("./")) {
             normalized = normalized.substring(2);
         }
-        if (normalized.startsWith(".eneik/records/")) {
-            return false;
+        if (normalized.equals(".eneik") || normalized.startsWith(".eneik/")) {
+            return true;
         }
         String[] segments = normalized.split("/");
         for (int i = 0; i < segments.length; i++) {

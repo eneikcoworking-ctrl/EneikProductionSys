@@ -1729,19 +1729,20 @@ class JulesDispatchServiceTest {
         TaskEntity compilerTask = terminalCompilerTask(project, wishlist.getId(), objectMapper);
         terminalCompilerScenario(project, compilerTask, wishlist);
 
-        when(gitHubPullRequestService.fetchFileContent(project, "main", "docs/plan.json"))
-                .thenReturn(Optional.of("{\"epics\":[]}"));
+        String planJson = "{\"epics\":[]}";
+        when(projectFlowService.compilerPlanContent(compilerTask)).thenReturn(Optional.of(planJson));
         List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> epics = List.of(
                 new com.eneik.production.services.MLPredictionServiceClient.EpicPlan(
                         null, "Make the product start", "so it answers", "must_be", "clear",
                         "launchability", "product_not_launchable", 0, List.of()));
-        when(projectFlowService.parseCompilerPlanContent(anyString(), eq(project))).thenReturn(epics);
+        when(projectFlowService.parseCompilerPlanContent(planJson, project)).thenReturn(epics);
 
         julesDispatchService.forceUnblockOverflowedSessions();
 
         // The batch is this task's OWN ids, in payload order: epicPlan.sourceIndex() is positional, so a
         // batch collected any other way would attach these epics to a different brief.
         verify(projectFlowService).buildTaskGraphFromSlices(eq(project), eq(List.of(wishlist)), eq(epics));
+        verify(gitHubPullRequestService, never()).fetchFileContent(any(), anyString(), anyString());
     }
 
     @Test
@@ -4272,23 +4273,30 @@ class JulesDispatchServiceTest {
         when(taskRepository.findById(taskId)).thenReturn(Optional.of(compilerTask));
         when(projectFlowService.isWishlistCompilerTask(compilerTask)).thenReturn(true);
         when(projectFlowService.compilerPlanPath(compilerTask)).thenReturn(planPath);
+        when(projectFlowService.compilerPlanContent(compilerTask)).thenReturn(Optional.of(planJson));
+        List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> parsedEpics = List.of(
+                new com.eneik.production.services.MLPredictionServiceClient.EpicPlan(
+                        null, "Repair CI", "When main CI fails, I want MainBranchTestSuite repaired, so main is green",
+                        "Must-Be", "clear", "ci_recovery", "main_ci_red", 0,
+                        List.of("R1: repair MainBranchTestSuite"), true,
+                        List.of(new com.eneik.production.services.MLPredictionServiceClient.TaskSliceMetadata(
+                                "Repair MainBranchTestSuite", "When repairing MainBranchTestSuite, I want clean CI, so main is green",
+                                "Given failing tests, When repaired, Then mvn test passes", "BARCAN-TAG-02",
+                                com.eneik.production.models.persistence.LeanValue.essential,
+                                "complicated", "CI", "all tests pass", false, List.of("R1")))));
+        when(projectFlowService.parseCompilerPlanContent(planJson, project)).thenReturn(parsedEpics);
         when(wishlistRepository.findById(wishlistId)).thenReturn(Optional.of(wishlist));
         when(wishlistRepository.compareAndSetStatusWithTimestamp(eq(wishlistId),
                 eq(com.eneik.production.models.persistence.WishlistStatus.compiling),
                 eq(com.eneik.production.models.persistence.WishlistStatus.finalizing),
                 any())).thenReturn(1);
-        when(gitHubPullRequestService.findOpenPullRequestBySession(project, externalSessionId))
-                .thenReturn(Optional.empty());
-        when(gitHubPullRequestService.findOpenPullRequestBySession(project, taskBranch))
-                .thenReturn(Optional.of(pr));
-        when(gitHubPullRequestService.fetchFileContent(project, taskBranch, planPath))
-                .thenReturn(Optional.of(planJson));
         when(claimService.hasActiveClaim(taskId)).thenReturn(true);
 
         julesDispatchService.handlePrOpenedWorkflow(session);
 
-        verify(projectFlowService).buildTaskGraphFromSlices(eq(project), eq(List.of(wishlist)), anyList());
-        verify(gitHubPullRequestService).mergeRecordPullRequest(eq(project), eq(pr), anyString());
+        verify(projectFlowService).buildTaskGraphFromSlices(eq(project), eq(List.of(wishlist)), eq(parsedEpics));
+        verify(gitHubPullRequestService, never()).mergeRecordPullRequest(any(), any(), anyString());
+        verify(gitHubPullRequestService, never()).fetchFileContent(any(), anyString(), anyString());
         verify(projectFlowService, never()).clampCompileCeilingOnEmptyCompilerAnswer(any());
         verify(julesApiClient, never()).sendMessage(anyString(), anyString());
         verify(julesApiClient, never()).sendMessage(anyString(), anyString(), anyString());
@@ -4337,24 +4345,20 @@ class JulesDispatchServiceTest {
         when(taskRepository.findById(taskId)).thenReturn(Optional.of(compilerTask));
         when(projectFlowService.isWishlistCompilerTask(compilerTask)).thenReturn(true);
         when(projectFlowService.compilerPlanPath(compilerTask)).thenReturn(planPath);
+        when(projectFlowService.compilerPlanContent(compilerTask)).thenReturn(Optional.empty());
         when(wishlistRepository.findById(wishlistId)).thenReturn(Optional.of(wishlist));
         when(wishlistRepository.compareAndSetStatusWithTimestamp(eq(wishlistId),
                 eq(com.eneik.production.models.persistence.WishlistStatus.compiling),
                 eq(com.eneik.production.models.persistence.WishlistStatus.finalizing),
                 any())).thenReturn(1);
-        when(gitHubPullRequestService.findOpenPullRequestBySession(project, externalSessionId))
-                .thenReturn(Optional.empty());
-        when(gitHubPullRequestService.findOpenPullRequestBySession(project, taskBranch))
-                .thenReturn(Optional.of(pr));
-        when(gitHubPullRequestService.fetchFileContent(project, taskBranch, planPath))
-                .thenReturn(Optional.empty());
         when(claimService.hasActiveClaim(taskId)).thenReturn(true);
         when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
         when(julesSessionRepository.save(any(JulesSessionEntity.class))).thenAnswer(inv -> inv.getArgument(0));
 
         julesDispatchService.handlePrOpenedWorkflow(session);
 
-        verify(gitHubPullRequestService).closeSinglePullRequest(eq(project), eq(pr), anyString());
+        verify(projectFlowService).clearCompilerPlanContent(compilerTask);
+        verify(gitHubPullRequestService, never()).closeSinglePullRequest(any(), any(), anyString());
         verify(claimService).releaseClaimToQueue(eq(taskId), anyString());
         verify(julesApiClient, never()).sendMessage(anyString(), anyString());
         verify(julesApiClient, never()).sendMessage(anyString(), anyString(), anyString());

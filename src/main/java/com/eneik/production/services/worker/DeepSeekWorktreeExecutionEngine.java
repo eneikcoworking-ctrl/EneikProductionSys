@@ -5,6 +5,8 @@ import com.eneik.production.models.persistence.JulesSessionEntity;
 import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.repositories.AccountRepository;
 import com.eneik.production.repositories.JulesSessionRepository;
+import com.eneik.production.repositories.TaskRepository;
+import com.eneik.production.services.ProjectFlowService;
 import com.eneik.production.services.github.GitHubPullRequestService;
 import com.eneik.production.services.worker.deepseek.DeepSeekApiClient;
 import com.eneik.production.services.worker.deepseek.DeepSeekBudgetGuardClient;
@@ -62,6 +64,8 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
     private final GitHubPullRequestService githubPrService;
     private final SovereignWorkerContextAssembler workerContextAssembler;
     private final DeepSeekBudgetGuardClient budgetGuardClient;
+    @Autowired(required = false)
+    private TaskRepository taskRepository;
 
     public DeepSeekWorktreeExecutionEngine(
             DeepSeekApiClient deepSeekClient,
@@ -365,6 +369,28 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             }
 
             if (success) {
+                if (task != null && task.isWishlistCompiler()) {
+                    boolean persisted = ProjectFlowService.persistCompilerPlanFromWorktree(worktreePath, task, taskRepository);
+                    fileScopeEnforcer.rollbackWorktree(worktreePath);
+                    if (!persisted) {
+                        String err = "COMPILER_PLAN_MISSING: no task-plan JSON produced in worktree";
+                        session.setStatus("closed_no_code");
+                        session.setBelnapStatus(BelnapStatus.FALSE.name());
+                        session.setClosureReason(err);
+                        session.setClosedAt(Instant.now());
+                        session.setUpdatedAt(Instant.now());
+                        sessionRepository.save(session);
+                        return WorkerDispatchResult.failed(sessionId, err, WorkerEngineType.DEEPSEEK_WORKTREE);
+                    }
+                    session.setPrUrl(null);
+                    session.setStatus("pr_opened");
+                    session.setBelnapStatus(BelnapStatus.TRUE.name());
+                    session.setLastProgressAt(Instant.now());
+                    sessionRepository.save(session);
+                    log.info("DeepSeekWorktreeEngine: Compiler task {} COMPLETED into factory DB (zero product-repo commit)", taskId);
+                    return WorkerDispatchResult.completed(sessionId, session.getExternalSessionId(), WorkerEngineType.DEEPSEEK_WORKTREE, null);
+                }
+
                 // Epistemic Pulse: PR_OPENED (Mechanism #13, 4A: strictly honest PR publication, zero simulacra)
                 String workerBranch = "worker/" + taskId;
                 worktreeManager.commit(worktreePath, "feat(" + (task.getTitle() != null ? task.getTitle() : "worker") + "): implement task " + taskId);

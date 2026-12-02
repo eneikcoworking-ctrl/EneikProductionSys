@@ -2798,13 +2798,7 @@ public class JulesDispatchService {
         if (admission.outcome() == CompilationAdmissionOutcome.ALREADY_COMPILED) {
             log.warn("Compiler task {}: all {} wishlist(s) in this batch are already compiled by another session - discarding this duplicate compilation instead of re-decomposing the same brief(s).",
                     compilerTask.getId(), wishlists.size());
-            Optional<GitHubPullRequestService.GitHubPullRequest> duplicatePrOpt =
-                    findCompilerPullRequest(session, compilerTask, false);
-            duplicatePrOpt.ifPresent(pr -> {
-                gitHubPullRequestService.mergeRecordPullRequest(
-                        compilerTask.getProject(), pr, "duplicate wishlist compiler run discarded (wishlist(s) already compiled)");
-                closeSessionAsNoCode(session, "Duplicate compiler run for already-compiled wishlist(s); discarded.");
-            });
+            closeSessionAsNoCode(session, "Duplicate compiler run for already-compiled wishlist(s); discarded.");
             if (claimService.hasActiveClaim(compilerTask.getId())) {
                 claimService.complete(compilerTask.getId());
                 markSystemTaskDone(compilerTask);
@@ -2840,15 +2834,14 @@ public class JulesDispatchService {
 
         Instant finalizingStart = Instant.now();
         String planPath = projectFlowService.compilerPlanPath(compilerTask);
-        Optional<GitHubPullRequestService.GitHubPullRequest> prOpt =
-                findCompilerPullRequest(session, compilerTask, true);
         // Active renewal of finalizing lease (Prescription 17: PRINCIPLED_INTEGRITY / D012):
-        // live worker executing slow PR discovery / network calls renews the lease so a sweeper never robs its claim
+        // live worker executing slow discovery / graph build renews the lease so a sweeper never robs its claim
         self.renewFinalizingLeases(admission.claimedIds());
 
-        List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> epics = prOpt
-                .map(pr -> parseCompilerPlan(compilerTask.getProject(), pr.merged() ? pr.baseRef() : pr.headRef(), planPath))
-                .orElseGet(List::of);
+        List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> epics =
+                projectFlowService.compilerPlanContent(compilerTask)
+                        .map(content -> projectFlowService.parseCompilerPlanContent(content, compilerTask.getProject()))
+                        .orElseGet(List::of);
         // Active renewal of finalizing lease before task graph construction
         self.renewFinalizingLeases(admission.claimedIds());
 
@@ -2868,12 +2861,7 @@ public class JulesDispatchService {
                 self.releaseUnfinishedClaims(admission.claimedIds());
                 throw e;
             }
-            prOpt.ifPresent(pr -> {
-                gitHubPullRequestService.mergeRecordPullRequest(
-                        compilerTask.getProject(), pr, "wishlist compiler plan parsed into real tasks");
-                archiveRecordFile(compilerTask.getProject(), planPath, "task-plan");
-                closeSessionAsNoCode(session, "Compiler plan merged (process/metadata only by design); branch deleted.");
-            });
+            closeSessionAsNoCode(session, "Compiler plan consumed from factory DB (zero product-repo commit).");
             if (claimService.hasActiveClaim(compilerTask.getId())) {
                 claimService.complete(compilerTask.getId());
                 markSystemTaskDone(compilerTask);
@@ -2899,24 +2887,11 @@ public class JulesDispatchService {
 
         int attempts = compilerTask.getRetryCount();
         if (attempts >= compilerRetryCeiling(compilerTask)) {
-            // Nothing is filed for a person: the factory is autonomous (operator, 2026-08-29). The PR is
-            // closed and the carrier is finished here; the wishlists keep their own budget and go on being
-            // offered at the compile cooldown, settling into decompositionRefused once the compiler has
-            // actually answered and given nothing - which is absorbing and needs no further decision.
-            prOpt.ifPresent(pr -> gitHubPullRequestService.closeSinglePullRequest(
-                    compilerTask.getProject(), pr, "wishlist compiler plan invalid after max retries"));
             if (claimService.hasActiveClaim(compilerTask.getId())) {
                 claimService.complete(compilerTask.getId());
                 markSystemTaskDone(compilerTask);
             }
-            // Durably, not only in the log (2026-08-29, plan §4.35). This condition is what decides the
-            // brief's fate - an empty compiler answer spends its budget, our own validator's refusal
-            // returns it - and until now it existed as a computed string that went into the correction
-            // message and a log line, nowhere else. Measured that day: the client's own brief came back to
-            // `pending` with two attempts spent and no epics, and the only record on its carrier read
-            // "Dispatched to Jules", because the log of the run that rejected it had gone with the
-            // restart. §4.23's own rule - a refusal nobody can read cannot ground an absorbing verdict -
-            // was being broken by the storage medium.
+            closeSessionAsNoCode(session, "Wishlist compiler plan invalid after max retries.");
             recordCompilerRejection(compilerTask,
                     "No usable plan after " + attempts + " attempt(s); last rejection: " + rejection);
             log.error("Compilation of {} wishlist(s) produced no valid plan after {} attempts ({}); carrier finished, briefs stay on their own budget",
@@ -2924,12 +2899,11 @@ public class JulesDispatchService {
             return;
         }
 
+        projectFlowService.clearCompilerPlanContent(compilerTask);
         compilerTask.setRetryCount(attempts + 1);
         taskRepository.save(compilerTask);
 
         if (isSovereignWorkerEngine(session)) {
-            prOpt.ifPresent(pr -> gitHubPullRequestService.closeSinglePullRequest(
-                    compilerTask.getProject(), pr, "wishlist compiler plan rejected: " + rejection));
             closeSessionAsNoCode(session, "Compiler plan rejected (" + rejection + "); re-queuing for fresh worktree attempt.");
             if (claimService.hasActiveClaim(compilerTask.getId())) {
                 claimService.releaseClaimToQueue(compilerTask.getId(), "Compiler plan rejected: " + rejection);
@@ -2975,35 +2949,6 @@ public class JulesDispatchService {
         return "LOCAL_AGY".equalsIgnoreCase(engine)
                 || "DEEPSEEK".equalsIgnoreCase(engine)
                 || "DEEPSEEK_WORKTREE".equalsIgnoreCase(engine);
-    }
-
-    /**
-     * Resolves the compiler PR for a session, falling back to the sovereign worktree branch
-     * {@code worker/<taskId>} when {@code externalSessionId} (e.g. {@code deepseek-<uuid>})
-     * does not match the branch naming convention used by {@code DeepSeekWorktreeExecutionEngine}.
-     */
-    private Optional<GitHubPullRequestService.GitHubPullRequest> findCompilerPullRequest(
-            JulesSessionEntity session, TaskEntity compilerTask, boolean includeMerged) {
-        Optional<GitHubPullRequestService.GitHubPullRequest> prOpt =
-                gitHubPullRequestService.findOpenPullRequestBySession(
-                        compilerTask.getProject(), session.getExternalSessionId());
-        if (prOpt.isEmpty() && isSovereignWorkerEngine(session) && compilerTask.getId() != null) {
-            prOpt = gitHubPullRequestService.findOpenPullRequestBySession(
-                    compilerTask.getProject(), "worker/" + compilerTask.getId());
-        }
-        if (includeMerged && prOpt.isEmpty()) {
-            // The PR may already be merged (this completion path can now be entered via
-            // honorDavidsonProgressEvidence's merged-PR evidence, not only via a fresh pr_opened webhook) -
-            // its head branch is commonly deleted on merge, so read the plan file from the PR's base ref
-            // (main), which already contains it, instead of the possibly-gone head ref.
-            prOpt = gitHubPullRequestService.findMergedPullRequestBySession(
-                    compilerTask.getProject(), session.getExternalSessionId());
-            if (prOpt.isEmpty() && isSovereignWorkerEngine(session) && compilerTask.getId() != null) {
-                prOpt = gitHubPullRequestService.findMergedPullRequestBySession(
-                        compilerTask.getProject(), "worker/" + compilerTask.getId());
-            }
-        }
-        return prOpt;
     }
 
     private void recordFinalizingDuration(UUID projectId, long durationMillis) {
@@ -3155,9 +3100,9 @@ public class JulesDispatchService {
             return !parseReviewVerdictBatch(carrierTask.getProject(), ref,
                     projectFlowService.reviewFallbackVerdictPath(carrierTask)).isEmpty();
         }
-        List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> epics =
-                parseCompilerPlan(carrierTask.getProject(), ref, projectFlowService.compilerPlanPath(carrierTask));
-        return !epics.isEmpty();
+        return projectFlowService.compilerPlanContent(carrierTask)
+                .map(c -> !projectFlowService.parseCompilerPlanContent(c, carrierTask.getProject()).isEmpty())
+                .orElse(false);
     }
 
     /**
@@ -3275,20 +3220,23 @@ public class JulesDispatchService {
         }
 
         String planPath = projectFlowService.compilerPlanPath(carrierTask);
-        Optional<GitHubPullRequestService.GitHubPullRequest> prOpt =
-                gitHubPullRequestService.findOpenPullRequestBySession(carrierTask.getProject(), session.getExternalSessionId());
-        List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> epics = prOpt
-                .map(pr -> parseCompilerPlan(carrierTask.getProject(), pr.headRef(), planPath))
-                .orElseGet(List::of);
+        List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> epics =
+                projectFlowService.compilerPlanContent(carrierTask)
+                        .map(c -> projectFlowService.parseCompilerPlanContent(c, carrierTask.getProject()))
+                        .orElseGet(List::of);
 
         String cycleRejection = compilerPlanRejection(epics, wishlists.size());
         if (cycleRejection.isEmpty()) {
             projectFlowService.buildTaskGraphFromSlices(carrierTask.getProject(), wishlists, epics);
+            projectFlowService.clearCompilerPlanContent(carrierTask);
+            taskRepository.save(carrierTask);
             log.info("Persistent compiler worker (carrier task {}): {} wishlist(s) compiled into {} epic(s), {} task slice(s) this cycle",
                     carrierTask.getId(), wishlists.size(), epics.size(),
                     epics.stream().mapToInt(e -> e.slices().size()).sum());
             return;
         }
+        projectFlowService.clearCompilerPlanContent(carrierTask);
+        taskRepository.save(carrierTask);
 
         // Invalid plan this cycle: ask the same session to fix it, same correction message the one-shot
         // path uses. No retry-count escalation to human review here (unlike the one-shot path) - a
@@ -5377,69 +5325,6 @@ public class JulesDispatchService {
     }
 
     /**
-     * Phase 8 (2026-07-21, operator directive): parses the two-level {"epics": [{...,"slices": [...]}]} shape -
-     * a wishlist splits into as many epics (epics) as the product needs, not always exactly one, and every
-     * compile cycle decides per epic whether it matches an existing one (see existingEpicsPromptContext).
-     */
-    private List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> parseCompilerPlan(
-            ProjectEntity project, String headRef, String planPath) {
-        Optional<String> content = gitHubPullRequestService.fetchFileContent(project, headRef, planPath);
-        if (content.isEmpty()) {
-            return List.of();
-        }
-        try {
-            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            JsonNode root = mapper.readTree(content.get());
-            JsonNode rawEpics = root.path("epics");
-            if (!rawEpics.isArray()) {
-                return List.of();
-            }
-            List<com.eneik.production.services.MLPredictionServiceClient.EpicPlan> result = new java.util.ArrayList<>();
-            for (JsonNode epicNode : rawEpics) {
-                JsonNode rawSlices = epicNode.path("slices");
-                List<com.eneik.production.services.MLPredictionServiceClient.TaskSliceMetadata> slices = new java.util.ArrayList<>();
-                if (rawSlices.isArray()) {
-                    for (JsonNode slice : rawSlices) {
-                        String leanValueRaw = slice.hasNonNull("leanValue") ? slice.path("leanValue").asText() : null;
-                        com.eneik.production.models.persistence.LeanValue leanValue = parseLeanValue(leanValueRaw);
-                        slices.add(new com.eneik.production.services.MLPredictionServiceClient.TaskSliceMetadata(
-                                slice.path("title").asText(""),
-                                slice.path("jtbd").asText(""),
-                                slice.path("acceptanceCriteria").asText(""),
-                                slice.path("roleTag").asText(""),
-                                leanValue,
-                                slice.path("cynefinDomain").asText("clear"),
-                                slice.path("tocConstraintRef").asText("TOC-CONSTRAINT-DECOMPOSITION"),
-                                slice.path("sixSigmaMetric").asText("Escaped defects <= 5%"),
-                                slice.path("hasUi").asBoolean(false),
-                                jsonStringList(slice.path("requirementRefs"))
-                        ));
-                    }
-                }
-                String existingEpicId = epicNode.path("existingEpicId").isNull() ? null
-                        : epicNode.path("existingEpicId").asText(null);
-                result.add(new com.eneik.production.services.MLPredictionServiceClient.EpicPlan(
-                        existingEpicId == null || existingEpicId.isBlank() ? null : existingEpicId,
-                        epicNode.path("title").asText(""),
-                        epicNode.path("jtbd").asText(""),
-                        epicKanoClass(project, epicNode),
-                        epicNode.path("cynefinDomain").asText("clear"),
-                        epicNode.path("sixSigmaMetric").asText("Escaped defects <= 5%"),
-                        epicNode.path("tocConstraintRef").asText("TOC-CONSTRAINT-DECOMPOSITION"),
-                        epicNode.path("sourceIndex").asInt(0),
-                        jsonStringList(epicNode.path("requirements")),
-                        epicNode.path("coverageComplete").asBoolean(false),
-                        slices
-                ));
-            }
-            return result;
-        } catch (Exception e) {
-            log.warn("Failed to parse wishlist compiler plan for project {}: {}", project.getId(), e.getMessage());
-            return List.of();
-        }
-    }
-
-    /**
      * Closes F17. This used to be {@code .asText("Must-Be")}, which made a missing classification
      * indistinguishable from a deliberate one - and that is precisely why all five epics of test-forty-sixth
      * came out Must-Be. The vocabulary was not failing to discriminate; nothing was being asked.
@@ -5930,32 +5815,25 @@ public class JulesDispatchService {
             if (!anyStranded) {
                 return; // the normal completion path resolved them; nothing was left behind
             }
-            String planPath = projectFlowService.compilerPlanPath(compilerTask);
-            if (planPath == null || planPath.isBlank()) {
-                log.warn("Compiler task {} went terminal with {} stranded brief(s) and carries no plan path; "
-                        + "cannot recover", compilerTask.getId(), batch.size());
-                return;
-            }
-            Optional<String> content =
-                    gitHubPullRequestService.fetchFileContent(compilerTask.getProject(), "main", planPath);
+            Optional<String> content = projectFlowService.compilerPlanContent(compilerTask);
             if (content.isEmpty()) {
-                log.warn("Compiler task {} went terminal with {} stranded brief(s); its plan {} is not on "
-                        + "main, so there is nothing to read - the brief stays as it is rather than being "
-                        + "guessed at", compilerTask.getId(), batch.size(), planPath);
+                log.warn("Compiler task {} went terminal with {} stranded brief(s); no taskPlanContent in "
+                        + "factory DB, so there is nothing to read - the brief stays as it is rather than being "
+                        + "guessed at", compilerTask.getId(), batch.size());
                 return;
             }
             var epicPlans = projectFlowService.parseCompilerPlanContent(content.get(), compilerTask.getProject());
             if (epicPlans.isEmpty()) {
-                log.warn("Compiler task {}: its merged plan {} parsed to no epics; the compile produced "
+                log.warn("Compiler task {}: its stored plan parsed to no epics; the compile produced "
                         + "nothing usable and the brief is left for the decomposition budget to withhold "
-                        + "(O-15) rather than being retried blindly", compilerTask.getId(), planPath);
+                        + "(O-15) rather than being retried blindly", compilerTask.getId());
                 return;
             }
             boolean built = projectFlowService.buildTaskGraphFromSlices(
                     compilerTask.getProject(), batch, epicPlans);
             log.warn("O-16 recovery: compiler task {} was terminal before its completion handler ran; "
-                            + "rebuilt its {} brief(s) from the plan already merged at {} (built anything={})",
-                    compilerTask.getId(), batch.size(), planPath, built);
+                            + "rebuilt its {} brief(s) from the factory DB plan (built anything={})",
+                    compilerTask.getId(), batch.size(), built);
         } catch (Exception e) {
             log.warn("O-16 recovery failed for compiler task {}; the session closure itself is unaffected: {}",
                     compilerTask.getId(), e.getMessage());
