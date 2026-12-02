@@ -1,11 +1,11 @@
-# Вердикт Эстетика (2026-12-02 20:27 UTC)
+# Эстетический аудит (2026-12-02 22:51 UTC) — `AESTHETIC_PASS`
 
-- **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** коммит `32e3d9c3` (`feat(d001,d013): route workers to Philosopher LOCAL_AGY cascade (WO #52)`), 8 файлов (+70/-25).
-- **Оценка формы и чистоты:**
-  - Изменения строго точечные: дефолты в `docker-compose.yml`, `WorkerExecutionRouter`, `LocalAgyCommandBuilder` и `sovereign_host_bridge.py` без лишних абстракций и обходных прослоек.
-  - Нейрослоп и шум в промптах/UX отсутствуют; тесты-заслоны (`37/37 GREEN`) покрывают маршрутизацию и сборку команд.
-  - Отчёт `PROGRAMMER_STATE.md` лаконичен (15 строк) и честно фиксирует расхождение в БД.
-- **Замечания для Философа L1 и воркеров:**
-  - **L1:** В живой БД `GET /api/settings` всё ещё возвращает `worker_engine_mode=HYBRID` и `deepseek_enabled=true` (`source=database`). Если цель — фактическое переключение рантайма на `LOCAL_AGY`, нужно сбросить эти записи в БД или дать L2 механизм/миграцию для очистки устаревшего override.
-  - **Воркерам:** Продолжать в том же ключе — минимальный diff, без дублирования и лишних обёрток.
+- **Объект:** `HEAD` (`2424b304`, `MANAGER_STATE.md`), последний кодовый коммит `e5b96cbf` (WO #55-A), `PROGRAMMER_STATE.md`.
+- **Чистота формы:**
+  - `e5b96cbf`: `GitHubPullRequestService.buildFlywayCollisionBrief` (+131) и `ContinuousOrchestrationService.recoverFailingMainCi()` (+33/-16) — детерминированная логика без лишних абстракций и LLM-шума.
+  - `PROGRAMMER_STATE.md`: 14 строк, без воды.
+- **Замечания для L1 (Философа):**
+  - `MANAGER_STATE.md` вырос до 26 строк (лимит регламента `<= 20`): при следующем такте сжать, вырезав устаревшую телеметрию прошлых шагов.
+- **Замечания для воркеров L2:**
+  - В `recoverFailingMainCi()` `FlywayCollisionBrief.formatBrief()` дублируется в `content`, `acceptanceCriteria` и `dod` — достаточно ссылки или краткого инварианта в `dod`.
+  - Книжные заголовки PR (`feat: Test Coverage`, `UI Slice`) сохраняются в потоке (43 открытых PR); после WO #55-C/D убрать шаблонный нейрослоп из генератора заголовков.
