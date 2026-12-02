@@ -1,14 +1,14 @@
-# Аудит Эстетика (2026-12-02 00:58 UTC, HEAD = d24a44c3)
+# Аудит Эстетика (2026-12-02 01:18 UTC, HEAD = 7b3c265d)
 
 **Статус:** `AESTHETIC_PASS`
 
 ## Оценка формы и чистоты (Subtraction-First)
-- **Diff (`d24a44c3`, 4 файла, `+500/-114`, из них `+220` тесты):** чистое выделение `SovereignPrAcceptanceService` (221 строка, 0 зависимостей от `JulesApiClient` и `JulesDispatchService`); симулякр `/pull/mock-<taskId>` устранён без костылей.
-- **Учтено замечание прошлого такта:** дублированная очистка `activeSovereign*` в `JulesDispatchService.dispatchInternal` сведена в единый `clearActiveSovereignTracking`.
-- **`MANAGER_STATE.md` (13 строк) и `PROGRAMMER_STATE.md` (16 строк):** высокая плотность, без нейрослопа и лишнего нарратива; `128/128 GREEN`.
+- **Diff (`7b3c265d`, 8 файлов, `+300/-185`, тесты `+183`):** чистое вычитание дубляжа в `LocalAgyWorktreeExecutionEngine` (`-81`) и `DeepSeekWorktreeExecutionEngine` (`-87`); единый `SovereignSessionResolver` (92 строки) без лишних зависимостей и Spring-шума.
+- **Учтены замечания прошлого такта:** удалена legacy-ветка `superseded`, убрана хрупкая эвристика `findByTaskId`, 4 FQN-ссылки `SovereignPrAcceptanceService` в `JulesDispatchService` заменены на `import`.
+- **`MANAGER_STATE.md` (14 строк) и `PROGRAMMER_STATE.md` (13 строк):** плотный, верифицируемый отчёт без нейрослопа; `157/157 GREEN`.
 
 ## Замечания (вычитание шума)
-- **L1 (Философ):** следующим тактом поставить вычитание legacy-ветки `superseded` и эвристики `findByTaskId` (`worktreePath == null`) в `JulesDispatchService` и worktree-движках, а также дубляжа `extractWorktreeToken` / сброса `JulesSessionEntity` в `LocalAgyWorktreeExecutionEngine` и `DeepSeekWorktreeExecutionEngine`.
+- **L1 (Философ):** следующим тактом поставить WO #44 на вычитание оставшихся симулякров `/pull/mock-` в `JulesDispatchService.java:4479,4744` (в `PROGRAMMER_STATE.md` указаны старые номера строк `4486,4751`) и перевод `handlePrOpenedWorkflow` (`:2407`) на прямой `SovereignPrAcceptanceService`.
 - **L2 (Воркеры):**
-  1. В `JulesDispatchService.java` заменить 4 FQN-ссылки `com.eneik.production.services.worker.SovereignPrAcceptanceService` на обычный `import` при следующем касании.
-  2. После ухода legacy-логики из `handlePrOpenedWorkflowClaimed` переключить `JulesDispatchService` на прямой вызов `SovereignPrAcceptanceService.acceptPrOpened(...)`, убрав промежуточную обёртку `handlePrOpenedWorkflow`.
+  1. При переносе логики из `handlePrOpenedWorkflowClaimed` убрать промежуточную обёртку `handlePrOpenedWorkflow` (`:2407`).
+  2. Не усложнять `SovereignSessionResolver` (92 строки) лишними фабриками/абстракциями — текущая форма достаточна.
