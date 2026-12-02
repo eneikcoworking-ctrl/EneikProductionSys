@@ -1,13 +1,16 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 12:42 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-02 15:21 UTC)
 
-- **Закрыто в Такте 7 (ФИНАЛЬНЫЙ) — P0 WO #44 (`§46`, `D010`/`D002`/`D008`):**
-  - В `src/main/java/com/eneik/production/services/jules/JulesDispatchService.java` ликвидированы последние 2 симулякра `/pull/mock-<taskId>` в `applySovereignReviewVerdictToTask` и `applyReviewVerdictToTask` (`completeReviewerFallback`).
-  - Введён общий fail-closed helper `failMissingPrUrlInReview(...)`: при `null`/blank `prUrl` переводит `implementerSession` в `"pr_creation_failed"` (`closedAt`/`updatedAt`/`closureReason`), нетерминальную `originalTask` — в `TaskStatus.blocked` с `clearReviewFallbackNullVerdictRetries(...)`, сохраняет обе сущности, пишет `log.error` и немедленно возвращается без вызова `prReviewPipelineService.onPrOpened(...)` и без перевода в `TaskStatus.review`.
-  - Подтверждено `0` вхождений `/pull/mock-` в исполняемом коде `src/main/java/` (остались только javadoc-пояснения о запрете).
-- **Тесты-заслоны (`100% GREEN`):**
-  - Docker Maven (`-m 2g`, `maven:3.9.9-eclipse-temurin-21`): **`131/131 GREEN`** (`JulesDispatchServiceTest` `110/110`, включая 2 новых попперовских теста-заслона на `applySovereignReviewVerdictToTask` и `completeReviewerFallback`, `SovereignPrAcceptanceServiceTest` `10/10`, `SovereignSessionLifecycleFalsificationTest` `5/5`, `DennettAutonomyFalsificationTest` `6/6`).
-- **Инвариант заморозки сохранён:** `/etc/eneik/FACTORY_FROZEN` на месте; `eneikproductionsys-backend-1`, `patrol`, `watchdog` и `eneik-factory-v2` не запускались.
+- **Закрыто — P0 WO #45 (`§47`, `D003`/`D008` Pre-Unfreeze Gate, коммит `3e440f05`):**
+  - В `src/test/java/com/eneik/production/services/jules/JulesDispatchServiceFalsificationTest.java` (`gate19_1_activeFallbackLocalAgySessionIsNotFalselyKilledByPollStatus`) обновлён `@Override dispatch(TaskEntity, AccountEntity, String, UUID)` под 4-аргументный контракт `WorkerExecutionRouter` без ослабления проверок.
+  - В `src/test/java/com/eneik/production/services/OrchestrationStatusTest.java` (`testFullTaskLifecycleWithReview`) обновлён Mockito-стаб `localAgyWorktreeExecutionEngine.dispatch(any(), any(), any(), any())` с возвратом `existingSessionId` (при наличии).
+- **Полный прогон тестов (`100% GREEN`):**
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `mvn test -B`): **`2668/2668 GREEN`** (`Failures: 0`, `Errors: 0`, `Skipped: 0`, `03:54 min`), включая `DennettAutonomyFalsificationTest` (`6/6`), `JulesDispatchServiceFalsificationTest` (`11/11`) и `OrchestrationStatusTest` (`1/1`).
+- **Пересборка и префлайт `backend` (заморозка сохранена):**
+  - Выполнен `docker compose up -d --build backend`; `Started EneikProductionApplication in 26.688s` (`0` ошибок `ERROR` в логах запуска).
+  - `GET http://127.0.0.1:8080/actuator/health` → `{"springBootStatus":"UP","status":"ok"}`.
+  - `GET /api/projects` подтверждает `eneik-factory-v2` (`a5e92846-907c-4f8a-ae55-f7f85403e7ab`): `status=frozen`, `repositoryUrl=https://github.com/eneikdru/eneik-factory-v2`.
+  - `/etc/eneik/FACTORY_FROZEN` сохранён; `patrol`/`watchdog` не запускались; `docker builder prune -f && docker image prune -f` выполнен (`df -h /`: `71%`, `11G` свободно).
 - **Очередь:**
-  - [x] **Такты 1–6:** WO #39 (`ad93fd0c`), атомарные коммиты (`2504496f`), WO #40 (`201643dd`), WO #41 (`6603df71`), WO #42 (`d24a44c3`), WO #43 (`7b3c265d`) — приняты L1.
-  - [x] **Такт 7 — P0 WO #44 (`§46`):** полная ликвидация последних `/pull/mock-` в ветках ревью `JulesDispatchService`.
-  - [ ] **Следующий шаг:** финальный аудит L1 и перевод контура в `STATUS: AUDIT_READY`.
+  - [x] **WO #39–#44** — закрыты и приняты L1.
+  - [x] **P0 WO #45 (`§47`):** синхронизация 4-аргументного `dispatch` в тестах (`2668/2668 GREEN`) + пересборка и префлайт `backend`.
+  - [ ] **Следующий шаг:** аудит L1 и решение Оператора/L1 по разморозке контура.
