@@ -1120,30 +1120,36 @@ public class ContinuousOrchestrationService {
                 ? String.join(", ", failingTests)
                 : (!blockingReason.isEmpty() ? blockingReason : "main branch CI verification (mvn test)");
 
-        // 2. Check if a recovery task or wishlist is already in progress
+        // 2. Check if a recovery task, wishlist, or open recovery PR is already in progress
         List<TaskEntity> recentTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
-        for (TaskEntity task : recentTasks) {
-            if (task.getStatus() == TaskStatus.queued || task.getStatus() == TaskStatus.in_progress || task.getStatus() == TaskStatus.review) {
-                if (task.getTitle() != null && (task.getTitle().contains("MAIN_CI_RECOVERY") || task.getTitle().contains("Failing main branch tests")
-                        || task.getTitle().contains("KARL_POPPER_01_FALSIFICATION_HARNESS"))) {
-                    log.info("Continuous Orchestration: MAIN_CI_RECOVERY task {} already in flight for project {}",
-                            task.getId(), project.getName());
-                    if (task.getStatus() == TaskStatus.queued && projectFlowService != null) {
-                        try {
-                            projectFlowService.dispatchQueuedTasks(project.getId());
-                        } catch (Exception ignored) {
-                        }
-                    }
-                    return MainCiRecoveryResult.inProgress(task.getId(), failingTests, "Recovery task already active: " + task.getId());
-                }
+        List<WishlistEntity> recoveryWishlists = wishlistRepository.findByProjectIdAndSourceAndStatusIn(
+                project.getId(),
+                WishlistSource.self_falsification,
+                List.of(WishlistStatus.pending, WishlistStatus.compiling, WishlistStatus.converted_to_task)
+        );
+        java.util.Set<UUID> mainCiRecoveryWishlistIds = new java.util.HashSet<>();
+        for (WishlistEntity w : recoveryWishlists) {
+            if (w != null && w.getId() != null && "MAIN_CI_RECOVERY".equals(w.getTocConstraintRef())) {
+                mainCiRecoveryWishlistIds.add(w.getId());
             }
         }
 
-        boolean hasActiveWishlist = hasActiveSelfFalsificationWishlist(
-                project.getId(),
-                "MAIN_CI_RECOVERY",
-                recentTasks
-        );
+        for (TaskEntity task : recentTasks) {
+            if (isLiveNonTerminalTask(task) && isMainCiRecoveryTask(task, mainCiRecoveryWishlistIds)) {
+                log.info("Continuous Orchestration: MAIN_CI_RECOVERY task {} (status={}) already in flight for project {}",
+                        task.getId(), task.getStatus(), project.getName());
+                if (task.getStatus() == TaskStatus.queued && projectFlowService != null) {
+                    try {
+                        projectFlowService.dispatchQueuedTasks(project.getId());
+                    } catch (Exception ignored) {
+                    }
+                }
+                return MainCiRecoveryResult.inProgress(task.getId(), failingTests, "Recovery task already active: " + task.getId());
+            }
+        }
+
+        boolean hasActiveWishlist = recoveryWishlists.stream()
+                .anyMatch(w -> isActiveRecoveryWishlist(w, "MAIN_CI_RECOVERY", recentTasks));
 
         if (hasActiveWishlist) {
             log.info("Continuous Orchestration: MAIN_CI_RECOVERY wishlist already pending/compiling for project {}", project.getName());
@@ -1155,6 +1161,22 @@ public class ContinuousOrchestrationService {
                 }
             }
             return MainCiRecoveryResult.inProgress(null, failingTests, "Recovery wishlist already pending");
+        }
+
+        if (gitHubPullRequestService != null) {
+            java.util.Set<UUID> recoveryTaskIds = new java.util.HashSet<>();
+            for (TaskEntity task : recentTasks) {
+                if (task != null && task.getId() != null && isMainCiRecoveryTask(task, mainCiRecoveryWishlistIds)) {
+                    recoveryTaskIds.add(task.getId());
+                }
+            }
+            for (com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest pr : gitHubPullRequestService.fetchOpenPullRequests(project)) {
+                if (pr != null && !pr.closed() && !pr.merged() && isMainCiRecoveryPullRequest(pr, recoveryTaskIds)) {
+                    log.info("Continuous Orchestration: open MAIN_CI_RECOVERY PR #{} ({}) already pending review for project {}",
+                            pr.number(), pr.headRef(), project.getName());
+                    return MainCiRecoveryResult.inProgress(null, failingTests, "Recovery PR already open: #" + pr.number());
+                }
+            }
         }
 
         // 3. Create targeted Popperian falsification recovery wishlist
@@ -1266,6 +1288,51 @@ public class ContinuousOrchestrationService {
                 || task.getStatus() == TaskStatus.in_progress
                 || task.getStatus() == TaskStatus.review
                 || task.getStatus() == TaskStatus.pending_review;
+    }
+
+    private static boolean isMainCiRecoveryTask(TaskEntity task, java.util.Set<UUID> mainCiRecoveryWishlistIds) {
+        if (task == null) {
+            return false;
+        }
+        if (task.getSourceWishlistId() != null && mainCiRecoveryWishlistIds != null
+                && mainCiRecoveryWishlistIds.contains(task.getSourceWishlistId())) {
+            return true;
+        }
+        if (task.getPayload() != null) {
+            String tocRef = task.getPayload().path("toc_constraint_ref").asText(null);
+            if ("MAIN_CI_RECOVERY".equals(tocRef)) {
+                return true;
+            }
+            String camelTocRef = task.getPayload().path("tocConstraintRef").asText(null);
+            if ("MAIN_CI_RECOVERY".equals(camelTocRef)) {
+                return true;
+            }
+        }
+        String title = task.getTitle();
+        return title != null && (title.contains("MAIN_CI_RECOVERY")
+                || title.contains("Failing main branch tests")
+                || title.contains("KARL_POPPER_01_FALSIFICATION_HARNESS"));
+    }
+
+    private static boolean isMainCiRecoveryPullRequest(
+            com.eneik.production.services.github.GitHubPullRequestService.GitHubPullRequest pr,
+            java.util.Set<UUID> recoveryTaskIds
+    ) {
+        if (pr == null) {
+            return false;
+        }
+        String headRef = pr.headRef();
+        if (headRef != null && recoveryTaskIds != null) {
+            for (UUID taskId : recoveryTaskIds) {
+                if (headRef.contains(taskId.toString())) {
+                    return true;
+                }
+            }
+        }
+        String title = pr.title();
+        return title != null && (title.contains("MAIN_CI_RECOVERY")
+                || title.contains("Failing main branch tests")
+                || title.contains("KARL_POPPER_01_FALSIFICATION_HARNESS"));
     }
 
     private void dispatchQueuedTasksIfAny(UUID projectId) {

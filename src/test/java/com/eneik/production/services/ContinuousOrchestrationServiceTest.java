@@ -1389,6 +1389,144 @@ class ContinuousOrchestrationServiceTest {
         verify(wishlistRepository, times(1)).save(any(WishlistEntity.class));
     }
 
+    @Test
+    void mainCiRecoveryDeduplicatesClaimedAndPendingReviewTasksWithProductTitles() {
+        ProjectRepository projectRepository = mock(ProjectRepository.class);
+        TaskRepository taskRepository = mock(TaskRepository.class);
+        WishlistRepository wishlistRepository = mock(WishlistRepository.class);
+        ProjectFlowService projectFlowService = mock(ProjectFlowService.class);
+        GitHubPullRequestService gitHubPullRequestService = mock(GitHubPullRequestService.class);
+
+        ProjectEntity project = project(UUID.randomUUID(), "eneik-factory-v2", ProjectStatus.active);
+        ContinuousOrchestrationService service = new ContinuousOrchestrationService(
+                projectRepository,
+                projectFlowService,
+                mock(AccountRepository.class),
+                mock(JulesSessionRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                wishlistRepository,
+                mock(TechnicalLeadCompiler.class),
+                mock(MLPredictionServiceClient.class),
+                taskRepository,
+                new SystemProgressTracker(),
+                mock(SystemSettingsService.class),
+                mock(PlannedWorkRecoveryService.class),
+                mock(BranchGarbageCollectorService.class),
+                gitHubPullRequestService,
+                mock(OperationalPolicyService.class),
+                mock(com.eneik.production.services.accounts.AccountHealthService.class),
+                mock(com.eneik.production.services.runtime.ProductLaunchabilityService.class),
+                mock(com.eneik.production.services.runtime.ClientRuntimeObservabilityService.class),
+                mock(com.eneik.production.services.judgment.DeliveredWorkJudgmentService.class),
+                mock(com.eneik.production.services.toc.TocSubordinationLever.class)
+        );
+
+        FlowCoreDto flowSnapshot = mock(FlowCoreDto.class);
+        FlowSpineDto spine = mock(FlowSpineDto.class);
+        FlowSpineDto.FlowCounts counts = mock(FlowSpineDto.FlowCounts.class);
+        when(flowSnapshot.snapshot()).thenReturn(spine);
+        when(spine.currentState()).thenReturn("BLOCKED_BY_MAIN_CI");
+        when(spine.counts()).thenReturn(counts);
+        when(counts.mainCiStatus()).thenReturn("failure");
+        when(spine.blockingReason()).thenReturn("MainCiTest=failure");
+
+        // Case A: claimed task with a product title, linked via sourceWishlistId to a MAIN_CI_RECOVERY wishlist
+        WishlistEntity recoveryWishlist = wishlist(project.getId(), WishlistStatus.converted_to_task);
+        recoveryWishlist.setSource(WishlistSource.self_falsification);
+        recoveryWishlist.setTocConstraintRef("MAIN_CI_RECOVERY");
+        TaskEntity claimedTask = task(project, TaskStatus.claimed);
+        claimedTask.setTitle("Repair existing unit tests in TelemetryService");
+        claimedTask.setSourceWishlistId(recoveryWishlist.getId());
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(claimedTask));
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of(recoveryWishlist));
+
+        ContinuousOrchestrationService.MainCiRecoveryResult claimedResult = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("IN_PROGRESS", claimedResult.status());
+        assertEquals(claimedTask.getId(), claimedResult.recoveryTaskId());
+        verify(wishlistRepository, never()).save(any(WishlistEntity.class));
+
+        // Case B: pending_review task with a product title, linked via payload.toc_constraint_ref = MAIN_CI_RECOVERY
+        TaskEntity pendingReviewTask = task(project, TaskStatus.pending_review);
+        pendingReviewTask.setTitle("Fix failing Maven Surefire assertions");
+        com.fasterxml.jackson.databind.node.ObjectNode payload = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        payload.put("toc_constraint_ref", "MAIN_CI_RECOVERY");
+        pendingReviewTask.setPayload(payload);
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of(pendingReviewTask));
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of());
+
+        ContinuousOrchestrationService.MainCiRecoveryResult pendingReviewResult = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("IN_PROGRESS", pendingReviewResult.status());
+        assertEquals(pendingReviewTask.getId(), pendingReviewResult.recoveryTaskId());
+        verify(wishlistRepository, never()).save(any(WishlistEntity.class));
+    }
+
+    @Test
+    void mainCiRecoveryDoesNotCreateDuplicateWhenRecoveryPrIsOpen() {
+        ProjectRepository projectRepository = mock(ProjectRepository.class);
+        TaskRepository taskRepository = mock(TaskRepository.class);
+        WishlistRepository wishlistRepository = mock(WishlistRepository.class);
+        ProjectFlowService projectFlowService = mock(ProjectFlowService.class);
+        GitHubPullRequestService gitHubPullRequestService = mock(GitHubPullRequestService.class);
+
+        ProjectEntity project = project(UUID.randomUUID(), "eneik-factory-v2", ProjectStatus.active);
+        ContinuousOrchestrationService service = new ContinuousOrchestrationService(
+                projectRepository,
+                projectFlowService,
+                mock(AccountRepository.class),
+                mock(JulesSessionRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                wishlistRepository,
+                mock(TechnicalLeadCompiler.class),
+                mock(MLPredictionServiceClient.class),
+                taskRepository,
+                new SystemProgressTracker(),
+                mock(SystemSettingsService.class),
+                mock(PlannedWorkRecoveryService.class),
+                mock(BranchGarbageCollectorService.class),
+                gitHubPullRequestService,
+                mock(OperationalPolicyService.class),
+                mock(com.eneik.production.services.accounts.AccountHealthService.class),
+                mock(com.eneik.production.services.runtime.ProductLaunchabilityService.class),
+                mock(com.eneik.production.services.runtime.ClientRuntimeObservabilityService.class),
+                mock(com.eneik.production.services.judgment.DeliveredWorkJudgmentService.class),
+                mock(com.eneik.production.services.toc.TocSubordinationLever.class)
+        );
+
+        FlowCoreDto flowSnapshot = mock(FlowCoreDto.class);
+        FlowSpineDto spine = mock(FlowSpineDto.class);
+        FlowSpineDto.FlowCounts counts = mock(FlowSpineDto.FlowCounts.class);
+        when(flowSnapshot.snapshot()).thenReturn(spine);
+        when(spine.currentState()).thenReturn("BLOCKED_BY_MAIN_CI");
+        when(spine.counts()).thenReturn(counts);
+        when(counts.mainCiStatus()).thenReturn("failure");
+        when(spine.blockingReason()).thenReturn("MainCiTest=failure");
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.of());
+        when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
+                .thenReturn(List.of());
+        when(gitHubPullRequestService.fetchOpenPullRequests(project)).thenReturn(List.of(
+                new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/1240",
+                        1240,
+                        "MAIN_CI_RECOVERY: fix failing tests",
+                        "worker/1240",
+                        "eneik-bot",
+                        false,
+                        "main",
+                        false,
+                        java.time.Instant.now()
+                )
+        ));
+
+        ContinuousOrchestrationService.MainCiRecoveryResult result = service.recoverFailingMainCi(project, flowSnapshot);
+        assertEquals("IN_PROGRESS", result.status());
+        verify(wishlistRepository, never()).save(any(WishlistEntity.class));
+    }
+
     private ProjectEntity project(UUID id, String name, ProjectStatus status) {
         ProjectEntity project = new ProjectEntity();
         project.setId(id);
