@@ -1330,3 +1330,27 @@ rounded-2xl, чистая микро-граница, естественная м
 
 
 
+
+---
+
+## §48. P0 Work Order #46 (`D002`/`D008`/`D013` — Устранение мёртвого цикла `MAIN_CI_RECOVERY` и слияния в `decompositionRefused` вишлисты в `ProjectFlowService` / `ContinuousOrchestrationService`, 2026-12-02 16:07 UTC)
+
+- **Основание (патруль L1 `wake_l1_diagnose`, `eneik-factory-v2` `a5e92846-907c-4f8a-ae55-f7f85403e7ab`):**
+  - Продукт `eneik-factory-v2` застрял в `BLOCKED_BY_MAIN_CI` (`done=60, queued=0, claimed=0, in_progress=0, failed=1149`) из-за падений `TelemetryMetricsServiceTest` и `InternalServiceTest` на `main`.
+  - В живых логах `eneikproductionsys-backend-1` (`16:01–16:05 UTC`) каждые ~80с повторяется тупиковый цикл:
+    1. `ContinuousOrchestrationService` (`:1174`) создаёт новый `MAIN_CI_RECOVERY` wishlist (`source=self_falsification`, `tocConstraintRef="MAIN_CI_RECOVERY"`), т.к. `hasActiveWishlist` (`:1133-1137`) возвращает `false`.
+    2. `ProjectFlowService.groupSimilarWishlistItems` (`:7579-7670`) берёт ВСЕ `WishlistStatus.pending` вишлисты, **не исключая** `decompositionRefused()` (которые умышленно остаются в `pending` и молча отбрасываются `withholdFromCompileDispatch` `:2500-2528`), сливает новый `MAIN_CI_RECOVERY` wishlist в мёртвый `e72db828-7c5b-417d-bc2b-0e5303cd2ba5` и переводит новый вишлист в `dismissed`.
+    3. `executeOrchestrate` пропускает `e72db828` (т.к. `decompositionRefused() == true`), 0 задач создаётся, а `ContinuousOrchestrationService` (`:1181`) безусловно вызывает `projectFlowService.dispatchQueuedTasks(project.getId())`, что каждые ~80с бросает `ERROR`: `Operational action DISPATCH_QUEUED_TASKS is not blocked by Flow Core state BLOCKED_BY_MAIN_CI; its own precondition is unmet - there is nothing for it to act on right now.`
+- **Философское основание (RAG):** `D002` (`INVALID_STATE` — запрет слияния живого `pending` вишлиста в `decompositionRefused` или потери инварианта `MAIN_CI_RECOVERY`), `D008` (`KARL_POPPER_01_FALSIFICATION_HARNESS`), `D013` (`RUNTIME_DRIFT`).
+- **Обязательные изменения L2 (строго 1 механизм — защита `groupSimilarWishlistItems` и вызова `dispatchQueuedTasks` при `MAIN_CI_RECOVERY`):**
+  1. **В `ProjectFlowService.groupSimilarWishlistItems` (`:7579-7670`):**
+     - Исключить из кластеризации/слияния вишлисты с `w.decompositionRefused()` (они являются поглощающим `withhold`-состоянием и не могут принимать новые `pending` вишлисты в качестве `survivor` или сливаться).
+     - Исключить из слияния с не-`MAIN_CI_RECOVERY` вишлисты с `tocConstraintRef == "MAIN_CI_RECOVERY"` (или `source == WishlistSource.self_falsification`), чтобы `MAIN_CI_RECOVERY` никогда не терял свой тег/источник и не помечался `dismissed` чужим вишлистом.
+  2. **В `ContinuousOrchestrationService` (`:1178-1186`):**
+     - Вызывать `projectFlowService.dispatchQueuedTasks(project.getId())` после `orchestrate(...)` только если в проекте реально есть задачи в статусе `TaskStatus.queued` (например, `taskRepository.countByProjectIdAndStatus(project.getId(), TaskStatus.queued) > 0` или аналогичный существующий счётчик), не спамя `ERROR` при асинхронной компиляции или пустой очереди.
+  3. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Добавить воспроизводящие тесты (в `ProjectFlowService` / `ContinuousOrchestrationService` test suite):
+       - (a) `Gate`: новый `MAIN_CI_RECOVERY` wishlist (`pending`) НЕ сливается в существующий `decompositionRefused()` `pending` wishlist и НЕ переводится в `dismissed`.
+       - (b) `Gate`: при `orchestrate` с 0 `queued` задач `ContinuousOrchestrationService` не вызывает `dispatchQueuedTasks` с пустой очередью и не роняет цикл исключением.
+     - Прогнать релевантные тесты + `DennettAutonomyFalsificationTest` (`100% GREEN`).
+  4. **Пересборка `backend` и фиксация:** `docker compose up -d --build backend`, проверка `/actuator/health -> UP` и логов `eneikproductionsys-backend-1` (нет цикла `Dismissed duplicate wishlist item ...` и `Failed to orchestrate MAIN_CI_RECOVERY wishlist`), коммит `fix(d002,d008): prevent merging pending/MAIN_CI_RECOVERY wishlists into decompositionRefused survivors` + отчёт (`<= 20` строк) в `docs/reports/PROGRAMMER_STATE.md`.
