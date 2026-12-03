@@ -1,14 +1,16 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-03 00:46 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-03 01:03 UTC)
 
-- **Закрыто — P0 WO #59 (`D013`/`D010`, ограничение транзакции `OperationalPolicyService.snapshot()`):**
-  - `src/main/java/com/eneik/production/services/operational/OperationalPolicyService.java`: снята внешняя `@Transactional(readOnly = true)` с `snapshot(UUID)`, `authorize(UUID, OperationalAction)` и `requireAllowed(UUID, OperationalAction)` (`TICK_SNAPSHOT` `ThreadLocal` сохранён без изменений).
-  - `src/main/java/com/eneik/production/services/operational/FlowSpineService.java`: снята внешняя `@Transactional` с `build(UUID)` и `observe(UUID)`; локальное чтение БД и вычисление `countFailedTheResolverCanAct` (с ленивым `dependsOn`) вынесены в `readLocalModelData(UUID)` под коротким read-only `TransactionTemplate`, а `observe` сохраняет событие через `runInShortTransaction(...)`. Внешние/тяжёлые вызовы (`readinessService.computeForProject`, `systemStatusService.getStatus`, `designAssetService`, `gitHubPullRequestService.branchChecks`) выполняются вне транзакции без удержания Hikari-соединения.
-  - `OperationalPolicyServiceTest.java` и `FlowSpineServiceTest.java`: добавлены заслоны `snapshotAuthorizeAndRequireAllowedDoNotHoldOuterTransactionalAnnotation`, `snapshotStillBindsAndClosesThreadLocalTickSnapshot`, `buildAndObserveDoNotHoldOuterTransactionAcrossExternalCalls`.
+- **Закрыто — P0 WO #60 (`D008`/`D013`, попперовский локальный заслон `LocalVerificationRunner`):**
+  - **Диагностика `eneik-factory-v2`:** run `46978743164` (`a5bca3d`) на `main` падал на `MeasurementStorageMigrationTest` (`V20261129223435304` x 8); все 35+ open PRs (`#1167`-`#1170`, `#1303`-`#1335`) падали в GitHub Actions `Backend Verification` (`mvn test`), включая `MAIN_CI_RECOVERY` PRs (`#1327`-`#1332`, 7 failures) и `#1333` (отключение Flyway в `src/test/resources/application.properties`), потому что `LocalVerificationRunner.resolveArbiterCommand` запускал только `mvn test-compile` (0 тестов) и `isNonJavaAssetOrContractScope` пропускал `.sql`/`.properties`.
+  - `src/main/java/com/eneik/production/services/worker/verification/LocalVerificationRunner.java`:
+    - `resolveArbiterCommand`: заменён `mvn test-compile` на `mvn test`; добавлен `requiresFullMavenSuite(task)` (для `db/migration`, `application.properties`/`yml`, `pom.xml`, `MAIN_CI_RECOVERY`/`Flyway`/`MainBranchTestSuite`) — запускает полный `mvn test` без сужения `-Dtest=...`; `extractTargetTest` теперь собирает все `*Test.java` из `fileScope`.
+    - `isNonJavaAssetOrContractScope`: исключён пропуск Maven для `.sql`, `.properties`, `.yml`, `.yaml`, `src/main/resources`, `src/test/resources`.
+  - `src/test/java/com/eneik/production/services/worker/LocalVerificationRunnerResourceTest.java`: обновлена проверка `mvn test` и добавлены заслоны `testBlindArbiterRunsFullSuiteForFlywayOrRecoveryTasks`, `testMultipleTestsInFileScopeAreAllTargeted`.
 - **Тесты-заслоны (`100% GREEN`):**
-  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=OperationalPolicyServiceTest,OperationalFlowCoreServiceTest,FlowSpineServiceTest,ContinuousOrchestrationServiceTest,DennettAutonomyFalsificationTest`): **`93/93 GREEN`** (`Failures: 0, Errors: 0, Skipped: 0`).
-- **Выкат и живое свидетельство (`2026-12-03 00:46 UTC`):**
-  - `docker compose up -d --build backend` -> `http://localhost:8080/actuator/health` = `{"springBootStatus":"UP","status":"ok"}`, `ProxyLeakTask` в логах `eneikproductionsys-backend-1` = `0` (сразу после старта; L1 проверит окно >= 2 мин).
-  - `eneikdru/eneik-factory-v2`: открытых PR **`32`**, `main` CI: `completed / failure` (`a5bca3d`, run `46978743164`).
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=LocalVerificationRunnerResourceTest,LocalVerificationRunnerTest,DennettAutonomyFalsificationTest`): **`16/16 GREEN`** (`Failures: 0, Errors: 0, Skipped: 0`).
+- **Выкат и живое свидетельство (`2026-12-03 01:03 UTC`):**
+  - `docker compose up -d --build backend` -> `:8080/actuator/health` = `{"status":"ok","springBootStatus":"UP"}`, `ProxyLeakTask` = `0`.
+  - `eneikdru/eneik-factory-v2`: open PRs **`38`**, `main` CI: `completed / failure` (`a5bca3d`, run `46978743164`) — теперь `MAIN_CI_RECOVERY` воркеры обязаны пройти реальный `mvn test` локально до открытия PR.
 - **Очередь:**
-  - [x] **P0 WO #59** — закрыт.
-  - [ ] **Следующий такт — P0 WO #60:** разбор причины `main` CI `failure` (`a5bca3d`) и очереди из `32` open PRs в `eneik-factory-v2` на стороне фабрики.
+  - [x] **P0 WO #60** — закрыт (заслон `LocalVerificationRunner` на стороне фабрики).
+  - [ ] **Следующий возможный такт (по аудиту L1):** при сохранении хвоста старых red PRs в `AutoMergeService` / `BranchGarbageCollectorService` — автоматическое закрытие PRs с терминальным `ciStatus=failure`.

@@ -204,15 +204,17 @@ public class LocalVerificationRunner {
      */
     public List<String> resolveArbiterCommand(Path worktreePath, TaskEntity task) {
         if (worktreePath == null) {
-            return List.of("mvn", "test-compile");
+            return List.of("mvn", "test");
         }
 
         if (Files.exists(worktreePath.resolve("pom.xml"))) {
-            List<String> cmd = new ArrayList<>(Arrays.asList("mvn", "test-compile"));
-            String targetTest = extractTargetTest(task);
-            if (targetTest != null && !targetTest.isBlank()) {
-                cmd.add("-Dtest=" + targetTest);
-                cmd.add("-DfailIfNoTests=false");
+            List<String> cmd = new ArrayList<>(Arrays.asList("mvn", "test"));
+            if (!requiresFullMavenSuite(task)) {
+                String targetTest = extractTargetTest(task);
+                if (targetTest != null && !targetTest.isBlank()) {
+                    cmd.add("-Dtest=" + targetTest);
+                    cmd.add("-DfailIfNoTests=false");
+                }
             }
             return cmd;
         }
@@ -226,7 +228,27 @@ public class LocalVerificationRunner {
         }
 
         // Generic fallback check
-        return List.of("mvn", "test-compile");
+        return List.of("mvn", "test");
+    }
+
+    private static boolean requiresFullMavenSuite(TaskEntity task) {
+        if (task == null) {
+            return false;
+        }
+        String scope = task.getFileScope() != null ? task.getFileScope().toLowerCase(java.util.Locale.ROOT) : "";
+        if (scope.contains("db/migration")
+                || scope.contains("application.properties")
+                || scope.contains("application.yml")
+                || scope.contains("application.yaml")
+                || scope.contains("pom.xml")) {
+            return true;
+        }
+        String title = task.getTitle() != null ? task.getTitle().toLowerCase(java.util.Locale.ROOT) : "";
+        return title.contains("main_ci_recovery")
+                || title.contains("main-repair")
+                || title.contains("mainbranchtestsuite")
+                || title.contains("flyway")
+                || title.contains("ci green");
     }
 
     /**
@@ -277,7 +299,10 @@ public class LocalVerificationRunner {
         for (String part : clean.split("[,\\r\\n]+")) {
             String p = part.trim().toLowerCase();
             if (p.isEmpty()) continue;
-            if (p.endsWith(".java") || p.endsWith("pom.xml") || p.endsWith(".gradle")) {
+            if (p.endsWith(".java") || p.endsWith("pom.xml") || p.endsWith(".gradle")
+                    || p.endsWith(".sql") || p.endsWith(".properties")
+                    || p.endsWith(".yml") || p.endsWith(".yaml")
+                    || p.contains("src/main/resources") || p.contains("src/test/resources")) {
                 return false;
             }
             if ((hasFrontendSources || p.endsWith(".svelte"))
@@ -390,15 +415,16 @@ public class LocalVerificationRunner {
             return null;
         }
         String scope = task.getFileScope();
-        // Look for *Test.java pattern in fileScope
+        java.util.LinkedHashSet<String> testNames = new java.util.LinkedHashSet<>();
         for (String part : scope.split("[,\\s\"]+")) {
-            if (part.endsWith("Test.java")) {
-                int lastSlash = Math.max(part.lastIndexOf('/'), part.lastIndexOf('\\'));
-                String testName = lastSlash >= 0 ? part.substring(lastSlash + 1) : part;
-                return testName.replace(".java", "");
+            String cleaned = part.replace("[", "").replace("]", "").replace("'", "").trim();
+            if (cleaned.endsWith("Test.java")) {
+                int lastSlash = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+                String testName = lastSlash >= 0 ? cleaned.substring(lastSlash + 1) : cleaned;
+                testNames.add(testName.replace(".java", ""));
             }
         }
-        return null;
+        return testNames.isEmpty() ? null : String.join(",", testNames);
     }
 
     /**

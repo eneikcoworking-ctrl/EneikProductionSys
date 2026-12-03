@@ -75,14 +75,49 @@ class LocalVerificationRunnerResourceTest {
 
         List<String> cmd = runner.resolveArbiterCommand(tempDir, task);
         assertTrue(cmd.contains("mvn"));
-        assertTrue(cmd.contains("test-compile"));
+        assertTrue(cmd.contains("test"), "Blind Arbiter must execute tests (mvn test), not compile-only test-compile");
+        assertFalse(cmd.contains("test-compile"));
         assertTrue(cmd.stream().anyMatch(s -> s.contains("-Dtest=ATest")));
+    }
+
+    @Test
+    @DisplayName("Popper D008/WO #60: Flyway/config scopes and recovery tasks run full mvn test without -Dtest narrowing")
+    void testBlindArbiterRunsFullSuiteForFlywayOrRecoveryTasks(@TempDir Path tempDir) throws IOException {
+        Files.createFile(tempDir.resolve("pom.xml"));
+
+        TaskEntity migrationTask = new TaskEntity();
+        migrationTask.setFileScope("[\"src/main/resources/db/migration/V20261129223435304__fix.sql\", \"src/test/ATest.java\"]");
+        List<String> migrationCmd = runner.resolveArbiterCommand(tempDir, migrationTask);
+        assertEquals(List.of("mvn", "test"), migrationCmd);
+
+        TaskEntity configTask = new TaskEntity();
+        configTask.setFileScope("[\"src/test/resources/application.properties\", \"src/test/ATest.java\"]");
+        List<String> configCmd = runner.resolveArbiterCommand(tempDir, configTask);
+        assertEquals(List.of("mvn", "test"), configCmd);
+
+        TaskEntity recoveryTask = new TaskEntity();
+        recoveryTask.setTitle("Consolidate Flyway collisions and repair failing CI tests");
+        recoveryTask.setFileScope("[\"src/test/ATest.java\"]");
+        List<String> recoveryCmd = runner.resolveArbiterCommand(tempDir, recoveryTask);
+        assertEquals(List.of("mvn", "test"), recoveryCmd);
+    }
+
+    @Test
+    @DisplayName("Popper D008/WO #60: Multiple *Test.java files in fileScope are all targeted")
+    void testMultipleTestsInFileScopeAreAllTargeted(@TempDir Path tempDir) throws IOException {
+        Files.createFile(tempDir.resolve("pom.xml"));
+
+        TaskEntity task = new TaskEntity();
+        task.setFileScope("[\"src/test/ATest.java\", \"src/test/BTest.java\"]");
+        List<String> cmd = runner.resolveArbiterCommand(tempDir, task);
+        assertTrue(cmd.contains("test"));
+        assertTrue(cmd.contains("-Dtest=ATest,BTest"));
     }
 
     @Test
     @DisplayName("Docker cgroup resource limits: command includes --memory=1200m --cpus=1.5")
     void testDockerResourceLimits(@TempDir Path tempDir) {
-        List<String> tokens = runner.buildDockerCommandTokens(tempDir, List.of("mvn", "test-compile"));
+        List<String> tokens = runner.buildDockerCommandTokens(tempDir, List.of("mvn", "test"));
         assertTrue(tokens.contains("--memory=1200m"), "Must enforce 1.2 GiB RAM cgroup limit");
         assertTrue(tokens.contains("--cpus=1.5"), "Must enforce 1.5 CPU cgroup limit");
     }
