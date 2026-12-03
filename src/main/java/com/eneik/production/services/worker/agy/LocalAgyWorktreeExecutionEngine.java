@@ -152,7 +152,7 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                     ? workerContextAssembler.assemble(task, mode)
                     : "";
 
-            // Multiple Drafts loop (up to 2 attempts, +1 if Dynamic Scope Expansion triggers)
+            // Multiple Drafts loop (up to 2 attempts, up to 4 if Dynamic Scope Expansion triggers)
             String reflectionFeedback = null;
             boolean success = false;
             String pullRequestUrl = null;
@@ -168,7 +168,7 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                 // Dennett Dynamic Scope Expansion on SCOPE_INSUFFICIENT
                 if (response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT) {
                     java.util.List<String> safeMissing = filterSafeDynamicScopePaths(response.missingFiles(), repoFiles);
-                    if (!safeMissing.isEmpty() && maxAttempts < 3) {
+                    if (!safeMissing.isEmpty() && maxAttempts < 4) {
                         log.info("Task {}: Dennett Dynamic Scope Expansion adding {} to scope within worktree", taskId, safeMissing);
                         for (String m : safeMissing) {
                             if (!declaredScope.contains(m)) {
@@ -188,7 +188,7 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                         reflectionFeedback = "Dynamic Scope Expansion (Dennett): The requested files " + safeMissing
                                 + " are now permitted in your scope and loaded above (if they exist in the repository). "
                                 + "Do NOT return SCOPE_INSUFFICIENT again. Output scope_status=SUFFICIENT with the complete file changes.";
-                        maxAttempts = 3;
+                        maxAttempts = 4;
                         continue;
                     }
                     log.warn("Task {}: Local agy returned SCOPE_INSUFFICIENT. Missing files: {}",
@@ -256,7 +256,7 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                     }
 
                     reflectionFeedback = "Popperian verification failed with signature: " + vResult.errorSignature()
-                            + "\nOutput excerpt:\n" + truncateLogs(vResult.output(), 500);
+                            + "\nOutput excerpt:\n" + LocalVerificationRunner.extractFailureFeedback(vResult.output(), 1500);
 
                     // Clean worktree before next draft attempt
                     fileScopeEnforcer.rollbackWorktree(worktreePath);
@@ -488,6 +488,9 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
         for (String raw : requested) {
             if (raw == null || raw.isBlank()) continue;
             String norm = fileScopeEnforcer.normalizePath(raw);
+            if (norm == null) {
+                norm = raw.replace('\\', '/').trim();
+            }
             if (isAdmissibleDynamicPath(norm) && !safe.contains(norm)) {
                 safe.add(norm);
             }
@@ -510,6 +513,9 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
     private boolean isAdmissibleDynamicPath(String path) {
         if (path == null || path.isBlank()) return false;
         String norm = fileScopeEnforcer.normalizePath(path);
+        if (norm == null) {
+            norm = path.replace('\\', '/').trim();
+        }
         if (norm.contains("..") || norm.startsWith(".github/") || norm.startsWith(".eneik/")
                 || norm.startsWith(".env") || norm.contains("com/eneik/production/")) {
             return false;

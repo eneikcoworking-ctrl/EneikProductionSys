@@ -1389,8 +1389,12 @@ public class AutoMergeService {
         return mainHealthCircuitBreaker.isInheritedFailure(reviewTask.getProject(), checks);
     }
 
-    private boolean isMainCiRecoveryPr(GitHubPullRequestService.GitHubPullRequest githubPr, TaskEntity reviewTask) {
+    boolean isMainCiRecoveryPr(GitHubPullRequestService.GitHubPullRequest githubPr, TaskEntity reviewTask) {
         if (isMainRepairPr(githubPr, reviewTask)) {
+            return true;
+        }
+        if (reviewTask != null && reviewTask.getPayload() != null
+                && "MAIN_CI_RECOVERY".equals(reviewTask.getPayload().path("toc_constraint_ref").asText(null))) {
             return true;
         }
         if (reviewTask != null && reviewTask.getSourceWishlistId() != null && wishlistRepository != null) {

@@ -674,4 +674,84 @@ public class LocalVerificationRunner {
         return "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"UTF-8\">\n<title>Application</title>\n</head>\n<body>\n"
                 + "<div id=\"app\">\n" + svelteCode + "\n</div>\n</body>\n</html>";
     }
+
+    /**
+     * Extracts actionable Surefire test failures and compiler errors from verbose build logs,
+     * stripping Maven footer boilerplate so worker reflection sees the real root cause.
+     */
+    public static String extractFailureFeedback(String output, int maxChars) {
+        if (output == null || output.isBlank()) {
+            return "";
+        }
+        int limit = maxChars > 0 ? maxChars : 1500;
+        String[] lines = output.split("\\r?\\n");
+        boolean[] selected = new boolean[lines.length];
+        boolean anyMatched = false;
+
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            if (isFailureSignalLine(line)) {
+                anyMatched = true;
+                int start = Math.max(0, i - 1);
+                int end = Math.min(lines.length - 1, i + 3);
+                for (int j = start; j <= end; j++) {
+                    if (!isBoilerplateMavenError(lines[j])) {
+                        selected[j] = true;
+                    }
+                }
+            }
+        }
+
+        if (!anyMatched) {
+            return output.length() <= limit ? output : output.substring(output.length() - limit);
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lines.length; i++) {
+            if (!selected[i]) {
+                continue;
+            }
+            String line = lines[i];
+            if (sb.length() + line.length() + 1 > limit) {
+                if (sb.isEmpty()) {
+                    sb.append(line, 0, Math.min(line.length(), limit));
+                }
+                break;
+            }
+            if (!sb.isEmpty()) {
+                sb.append('\n');
+            }
+            sb.append(line);
+        }
+        return sb.toString();
+    }
+
+    private static boolean isFailureSignalLine(String line) {
+        if (line == null || line.isBlank() || isBoilerplateMavenError(line)) {
+            return false;
+        }
+        return line.contains("<<< FAILURE!")
+                || line.contains("<<< ERROR!")
+                || line.contains("AssertionFailedError")
+                || line.contains("Failures:")
+                || line.contains("Errors:")
+                || line.contains("COMPILATION ERROR")
+                || line.contains("cannot find symbol")
+                || line.trim().startsWith("[ERROR]");
+    }
+
+    private static boolean isBoilerplateMavenError(String line) {
+        if (line == null) {
+            return false;
+        }
+        String trimmed = line.trim();
+        if (!trimmed.startsWith("[ERROR]")) {
+            return false;
+        }
+        return trimmed.contains("Failed to execute goal")
+                || trimmed.contains("Re-run Maven using the -X")
+                || trimmed.contains("To see the full stack trace")
+                || trimmed.contains("For more information about the errors")
+                || trimmed.contains("-> [Help 1]");
+    }
 }

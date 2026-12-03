@@ -1778,4 +1778,53 @@ class AutoMergeServiceTest {
         verify(spyService, never()).sendGitHub(any(), any());
     }
 
+    @Test
+    void isMainCiRecoveryPrRecognizesPayloadTocConstraintRef() {
+        AutoMergeService service = new AutoMergeService(
+                mock(com.eneik.production.repositories.PrReviewRepository.class),
+                mock(com.eneik.production.repositories.JulesSessionRepository.class),
+                mock(com.eneik.production.repositories.TaskRepository.class),
+                mock(com.eneik.production.services.settings.SystemSettingsService.class),
+                new com.fasterxml.jackson.databind.ObjectMapper(),
+                mock(com.eneik.production.services.advice.RoleAdviceLoopService.class),
+                mock(com.eneik.production.repositories.TaskConflictRepository.class),
+                mock(com.eneik.production.services.jules.JulesDispatchService.class),
+                mock(RoleCapabilityLoader.class),
+                mock(com.eneik.production.repositories.WishlistRepository.class),
+                mock(MLPredictionServiceClient.class),
+                mock(com.eneik.production.services.github.GitHubPullRequestService.class),
+                new com.eneik.production.services.github.GitHubApiBudgetService(),
+                mock(com.eneik.production.services.video.VideoAssetService.class),
+                mock(com.eneik.production.services.dashboard.ProjectOperationalContextService.class),
+                mock(com.eneik.production.services.monitor.SystemProgressTracker.class),
+                mock(CodeChangeClassifier.class),
+                mock(com.eneik.production.repositories.FeatureThreadRepository.class),
+                mock(ClaimService.class),
+                mock(com.eneik.production.repositories.ProjectRepository.class),
+                mock(ClientDeliverableReadinessService.class),
+                mock(com.eneik.production.services.GeminiContextService.class),
+                mock(com.eneik.production.services.ProjectFlowService.class),
+                mock(com.eneik.production.repositories.EvidenceNodeRepository.class),
+                mock(com.eneik.production.repositories.OperationalRealityFindingRepository.class));
+
+        var pr = new GitHubPullRequestService.GitHubPullRequest(
+                "https://github.com/org/repo/pull/99", 99, "Consolidate Flyway collisions",
+                "worker/123", "agent", false, "main", false, java.time.Instant.now());
+
+        TaskEntity recoveryTask = new TaskEntity();
+        recoveryTask.setTitle("Consolidate Flyway collisions");
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var payload = mapper.createObjectNode();
+        payload.put("toc_constraint_ref", "MAIN_CI_RECOVERY");
+        recoveryTask.setPayload(payload);
+
+        assertTrue(service.isMainCiRecoveryPr(pr, recoveryTask),
+                "isMainCiRecoveryPr must recognize payload.toc_constraint_ref == MAIN_CI_RECOVERY");
+
+        TaskEntity normalTask = new TaskEntity();
+        normalTask.setTitle("feat: normal task");
+        assertFalse(service.isMainCiRecoveryPr(pr, normalTask),
+                "Task without MAIN_CI_RECOVERY payload or title must not match");
+    }
+
 }

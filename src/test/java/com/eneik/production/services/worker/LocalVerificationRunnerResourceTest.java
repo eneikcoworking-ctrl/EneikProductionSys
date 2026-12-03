@@ -256,4 +256,36 @@ class LocalVerificationRunnerResourceTest {
         var lockResult = runner.verifyLevelOfAbstractionLock(tempDir);
         assertTrue(lockResult.passed(), "Abstraction lock must pass with institutional purity");
     }
+
+    @Test
+    @DisplayName("Popper D008/WO #60-B: extractFailureFeedback surfaces Surefire AssertionFailedError instead of Scanning/MojoFailureException")
+    void testExtractFailureFeedbackCapturesSurefireAssertionOverBoilerplate() {
+        String verboseLog = "[INFO] Scanning for projects...\n"
+                + "[INFO] Building eneik-factory-v2 0.0.1-SNAPSHOT\n"
+                + "[INFO] -------------------------------------------------------\n"
+                + "[INFO]  T E S T S\n"
+                + "[INFO] -------------------------------------------------------\n"
+                + "[INFO] Running com.eneik.factory.MeasurementSchemaMigrationTest\n"
+                + "[ERROR] Tests run: 5, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.42 s <<< FAILURE! - in com.eneik.factory.MeasurementSchemaMigrationTest\n"
+                + "[ERROR] com.eneik.factory.MeasurementSchemaMigrationTest.exactlyOneMigration  Time elapsed: 0.02 s  <<< FAILURE!\n"
+                + "org.opentest4j.AssertionFailedError: expected: <1> but was: <8>\n"
+                + "\tat org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)\n"
+                + "[INFO] Results:\n"
+                + "[ERROR] Failures:\n"
+                + "[ERROR]   MeasurementSchemaMigrationTest.exactlyOneMigration:62 expected: <1> but was: <8>\n"
+                + "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test (default-test) on project eneik-factory-v2: There are test failures. "
+                + "Please refer to /workspace/target/surefire-reports for the individual test results. "
+                + "Please refer to dump files (if any exist) [date].dump, [date]-jvmRun[N].dump and [date].dumpstream.\n"
+                + "[ERROR] -> [Help 1]\n"
+                + "[ERROR] To see the full stack trace of the errors, re-run Maven with the -X switch.\n"
+                + "[ERROR] Re-run Maven using the -X switch to enable X verbose logging.\n"
+                + "[ERROR] For more information about the errors and possible solutions, please read the following articles:\n";
+
+        String excerpt = LocalVerificationRunner.extractFailureFeedback(verboseLog, 1500);
+        assertTrue(excerpt.contains("AssertionFailedError"), "Excerpt must contain AssertionFailedError, got:\n" + excerpt);
+        assertTrue(excerpt.contains("<<< FAILURE!"), "Excerpt must contain <<< FAILURE!, got:\n" + excerpt);
+        assertTrue(excerpt.contains("expected: <1> but was: <8>"), "Excerpt must contain assertion details");
+        assertFalse(excerpt.contains("Scanning for projects..."), "Excerpt must not be dominated by head boilerplate");
+        assertFalse(excerpt.contains("Failed to execute goal"), "Excerpt must strip MojoFailureException boilerplate");
+    }
 }

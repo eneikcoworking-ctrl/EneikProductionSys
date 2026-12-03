@@ -52,7 +52,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
 
     private static final Logger log = LoggerFactory.getLogger(DeepSeekWorktreeExecutionEngine.class);
     private static final int BASE_DRAFT_ATTEMPTS = 2;
-    private static final int MAX_DRAFT_ATTEMPTS = 3;
+    private static final int MAX_DRAFT_ATTEMPTS = 4;
     private static final int MAX_READ_ONLY_CONTEXT_EXPANSION_FILES = 12;
 
     private final DeepSeekApiClient deepSeekClient;
@@ -232,7 +232,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                                         : scopedFilesContent + "\n\n" + expandedContent;
                             }
                             contextExpansionUsed = true;
-                            maxAttempts = Math.min(MAX_DRAFT_ATTEMPTS, maxAttempts + 1);
+                            maxAttempts = MAX_DRAFT_ATTEMPTS;
                             reflectionFeedback = "Read-only context expansion: the requested existing repository files "
                                     + existingMissingPaths + " have been added to the context as read-only reference "
                                     + "(write scope is unchanged). Implement the task within the declared write scope "
@@ -255,7 +255,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                         List<String> safeGreenfieldPaths = filterSafeGreenfieldPaths(nonExistentMissingPaths);
                         if (!safeGreenfieldPaths.isEmpty()) {
                             greenfieldRetryUsed = true;
-                            maxAttempts = Math.min(MAX_DRAFT_ATTEMPTS, maxAttempts + 1);
+                            maxAttempts = MAX_DRAFT_ATTEMPTS;
                             if (!declaredScope.isEmpty()) {
                                 for (String safePath : safeGreenfieldPaths) {
                                     if (!declaredScope.contains(safePath)) {
@@ -361,7 +361,7 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                     }
 
                     reflectionFeedback = "Popperian verification failed with signature: " + vResult.errorSignature()
-                            + "\nOutput excerpt:\n" + truncateLogs(vResult.output(), 500);
+                            + "\nOutput excerpt:\n" + LocalVerificationRunner.extractFailureFeedback(vResult.output(), 1500);
 
                     // Clean worktree before next draft attempt
                     fileScopeEnforcer.rollbackWorktree(worktreePath);

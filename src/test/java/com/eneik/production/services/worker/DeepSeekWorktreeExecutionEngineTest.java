@@ -1304,4 +1304,82 @@ class DeepSeekWorktreeExecutionEngineTest {
         assertEquals("scope_insufficient", lastSaved.getStatus());
         assertEquals(BelnapStatus.FALSE.name(), lastSaved.getBelnapStatus());
     }
+
+    @Test
+    @DisplayName("Popper D008/WO #60-B: Context expansion allows 4 attempts and reflectionFeedback surfaces Surefire AssertionFailedError")
+    void testContextExpansionAllowsFourAttemptsAndExtractsSurefireFeedback(@TempDir Path tempDir) throws Exception {
+        DeepSeekApiClient mockClient = mock(DeepSeekApiClient.class);
+        GitWorktreeExecutionManager mockWorktreeManager = mock(GitWorktreeExecutionManager.class);
+        FileScopeEnforcer mockEnforcer = mock(FileScopeEnforcer.class);
+        LocalVerificationRunner mockVerifier = mock(LocalVerificationRunner.class);
+        JulesSessionRepository mockSessionRepo = mock(JulesSessionRepository.class);
+        AccountRepository mockAccountRepo = mock(AccountRepository.class);
+        GitHubPullRequestService mockPrService = mock(GitHubPullRequestService.class);
+
+        when(mockSessionRepo.save(any())).thenAnswer(inv -> {
+            JulesSessionEntity s = inv.getArgument(0);
+            if (s.getId() == null) s.setId(UUID.randomUUID());
+            return s;
+        });
+
+        List<String> repoFiles = List.of(
+                "pom.xml",
+                "src/main/resources/db/migration/V1__init.sql",
+                "src/test/java/com/eneik/factory/MigrationTest.java"
+        );
+        when(mockWorktreeManager.resolveBaseRepository(any())).thenReturn(tempDir);
+        when(mockWorktreeManager.createWorktree(any(), any(), any())).thenReturn(tempDir);
+        when(mockWorktreeManager.listRepositoryFiles(any())).thenReturn(repoFiles);
+        when(mockEnforcer.parseDeclaredScope(any())).thenReturn(List.of("src/main/resources/db/migration/V1__init.sql"));
+        when(mockWorktreeManager.readScopedFiles(any(), any())).thenReturn("-- sql");
+
+        DeepSeekResponse draft1Scope = new DeepSeekResponse(
+                "Need test", "missing context", ScopeStatus.SCOPE_INSUFFICIENT,
+                List.of("src/test/java/com/eneik/factory/MigrationTest.java"), List.of(), 10, 5, 2, "deepseek-chat", "{}"
+        );
+        DeepSeekResponse draft2Bad = new DeepSeekResponse("Patch 2", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "deepseek-chat", "{2}");
+        DeepSeekResponse draft3Bad = new DeepSeekResponse("Patch 3", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "deepseek-chat", "{3}");
+        DeepSeekResponse draft4Good = new DeepSeekResponse("Patch 4", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "deepseek-chat", "{4}");
+
+        when(mockClient.generateSolution(any(), any(), any(), any()))
+                .thenReturn(draft1Scope, draft2Bad, draft3Bad, draft4Good);
+
+        String verboseFailure = "[INFO] Scanning for projects...\n"
+                + "[ERROR] Tests run: 1, Failures: 1, Errors: 0 <<< FAILURE!\n"
+                + "org.opentest4j.AssertionFailedError: expected: <1> but was: <8>\n"
+                + "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test: "
+                + "x".repeat(700);
+        when(mockVerifier.runVerification(any(), any()))
+                .thenReturn(com.eneik.production.services.worker.verification.VerificationResult.failure(1, verboseFailure, "SUREFIRE_FAILURE_1"))
+                .thenReturn(com.eneik.production.services.worker.verification.VerificationResult.failure(1, verboseFailure, "SUREFIRE_FAILURE_2"))
+                .thenReturn(com.eneik.production.services.worker.verification.VerificationResult.success(0, "Tests run: 1, Failures: 0"));
+
+        when(mockPrService.createPullRequest(any(), any(), any(), any(), any()))
+                .thenReturn(Optional.of(new GitHubPullRequestService.GitHubPullRequest(
+                        "https://github.com/eneikdru/eneik-factory-v2/pull/100", 100, "Fix migration",
+                        "worker/ds-branch", "agent", false, "main", false, java.time.Instant.now()
+                )));
+
+        DeepSeekWorktreeExecutionEngine engine = new DeepSeekWorktreeExecutionEngine(
+                mockClient, mockWorktreeManager, mockEnforcer, mockVerifier,
+                mockSessionRepo, mockAccountRepo, mockPrService);
+
+        ProjectEntity project = new ProjectEntity();
+        project.setName("eneik-factory-v2");
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+        task.setTitle("Fix migration");
+        task.setFileScope("[\"src/main/resources/db/migration/V1__init.sql\"]");
+        task.setProject(project);
+
+        WorkerDispatchResult result = engine.dispatch(task, null, "IMPLEMENTER");
+        assertTrue(result.success(), "Task should succeed on draft #4 after context expansion; got: " + result.errorMessage());
+
+        ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
+        verify(mockClient, times(4)).generateSolution(any(), any(), any(), feedbackCaptor.capture());
+        String draft3Feedback = feedbackCaptor.getAllValues().get(2);
+        assertNotNull(draft3Feedback);
+        assertTrue(draft3Feedback.contains("AssertionFailedError"), "Feedback must contain AssertionFailedError, got: " + draft3Feedback);
+        assertTrue(draft3Feedback.contains("<<< FAILURE!"), "Feedback must contain <<< FAILURE!, got: " + draft3Feedback);
+    }
 }

@@ -530,7 +530,7 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
 
     def handle_verify_worktree(self, payload):
         worktree_path = str(payload.get("worktreePath", "")).strip()
-        build_command = payload.get("command") or ["mvn", "test-compile"]
+        build_command = payload.get("command") or ["mvn", "test"]
         if worktree_path.startswith("/var/lib/eneik/"):
             host_path = "/var/lib/docker/volumes/eneikproductionsys_eneik-db/_data/" + worktree_path[len("/var/lib/eneik/"):]
         else:
