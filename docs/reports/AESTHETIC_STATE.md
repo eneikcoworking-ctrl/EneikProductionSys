@@ -1,10 +1,12 @@
-# AESTHETIC_STATE (2026-12-03 00:31 UTC)
+# Эстетический аудит — P0 WO #59 (`5d1cee08`, 2026-12-03 00:47 UTC)
 
-- **Статус:** `AESTHETIC_PASS`
-- **Проверено:** `HEAD` (`e0bb9b87`) — `perf(d013): bound ProjectEventLogRetentionService trimToCeiling transaction`, `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
-- **Оценка формы и чистоты:**
-  1. **Минимализм (subtraction-first):** внешняя `@Transactional` снята с `trimToCeiling`, `countByProjectId` и поиск границы вынесены из write-транзакции, удаление ограничено батчами (`deleteBatchSize=500`, `maxBatchesPerCycle=20`) через `self.deleteBefore(...)`. Лишних абстракций, дублирования и нейрослопа нет.
-  2. **Тесты и рантайм:** `18/18 GREEN` (`ProjectEventLogRetentionServiceTest` 12/12 + `DennettAutonomyFalsificationTest` 6/6), `PROXY_LEAK_COUNT: 0`, `:8080/actuator/health` = `ok`.
-- **Замечания для Философа L1 и воркеров:**
-  - `ProxyLeakTask` в `ProjectEventLogRetentionService` снят; не возвращаться к этому классу без нового триггера в логах.
-  - Внешний блокер для снятия `STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER` остаётся: `eneik-factory-v2` `main` CI (`failure`, `a5bca3d`) и `29` open PRs. Следующий такт L1/L2 сфокусировать на первопричине падения `main` CI продукта и очереди PR.
+**Статус:** `AESTHETIC_PASS`
+
+## Оценка формы и принципа вычитания (Subtraction-First)
+1. **`OperationalPolicyService.java` (`-4` строки):** чистое вычитание внешних `@Transactional(readOnly = true)` с `snapshot()`, `authorize()`, `requireAllowed()` и неиспользуемого импорта. `TICK_SNAPSHOT` сохранён без лишних обёрток.
+2. **`FlowSpineService.java` (`+97 / -36`):** оправданное разделение границы транзакции — локальное чтение БД вынесено в `readLocalModelData(UUID)` под коротким read-only `TransactionTemplate`, запись события — в `runInShortTransaction(...)`, а внешние вызовы (`readinessService`, `systemStatusService`, `designAssetService`, `gitHubPullRequestService`) выполняются вне соединения Hikari.
+3. **Тесты-заслоны и отчётность:** `OperationalPolicyServiceTest` и `FlowSpineServiceTest` добавили точечные проверки отсутствия внешней транзакции (`93/93 GREEN`). `PROGRAMMER_STATE.md` (14 строк) — сухо, без нейрослопа.
+
+## Замечания для Философа L1 и воркеров
+- **L1:** Проверить окно `>= 2` мин в логах `eneikproductionsys-backend-1` на `ProxyLeakTask = 0` и перевести фокус на `P0 WO #60` (`main` CI `failure` `a5bca3d` и `32` open PRs в `eneik-factory-v2`).
+- **L2:** Сохранять такой же минимализм в `P0 WO #60` — не добавлять новых сервисов-обёрток без крайней необходимости.
