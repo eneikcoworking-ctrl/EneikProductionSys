@@ -1533,5 +1533,33 @@ rounded-2xl, чистая микро-граница, естественная м
 3. **Попперовский тест-заслон + живое свидетельство:** тест на отсутствие коммитов `.eneik/records/task-plan-*` в продукт; в `main` `eneikdru/eneik-factory-v2` `0` новых коммитов только с `.eneik/` и `0` коммитов `remove orchestrator bookkeeping`. Коммит `refactor(d010,d013): store task-plan records in factory DB and remove bookkeeping purge loop`.
 
 
+---
+
+## §57. P0 Work Order #60-B (`D008`/`D003`/`D013` — Завершение контура реальной локальной JUnit-верификации воркеров, извлечение Surefire-фидбека, `maxAttempts=4` и `AutoMergeService.isMainCiRecoveryPr`, 2026-12-03 01:05 UTC)
+
+- **Основание:** Срочная директива Оператора от `2026-12-03 00:50 UTC` ([OPERATOR_DIRECTIVES.md](file:///opt/EneikProductionSys/docs/reports/OPERATOR_DIRECTIVES.md)) и диагностика L1 после коммита `996bbb6f` (который закрыл первую часть — `LocalVerificationRunner.java` -> `mvn test` и `isNonJavaAssetOrContractScope`).
+- **Незакрытый контракт (проверено в коде на `HEAD 996bbb6f`):**
+  1. `scripts/sovereign_host_bridge.py:533`: fallback `build_command = payload.get("command") or ["mvn", "test-compile"]` всё ещё запускает `test-compile` вместо `mvn test`.
+  2. `src/main/java/com/eneik/production/services/worker/agy/LocalAgyWorktreeExecutionEngine.java:259,532` (`truncateLogs(vResult.output(), 500)`) и `src/main/java/com/eneik/production/services/worker/DeepSeekWorktreeExecutionEngine.java:364,894` (`truncateLogs(vResult.output(), 500)`): при падении `mvn test` воркер получает либо хвост `MojoFailureException`, либо начало `Scanning for projects...`, не видя реальных падений Surefire/компилятора.
+  3. `LocalAgyWorktreeExecutionEngine.java:191` (`maxAttempts = 3`) и `DeepSeekWorktreeExecutionEngine.java:55` (`MAX_DRAFT_ATTEMPTS = 3`): после `Dennett Dynamic Scope Expansion` на draft #1 остаётся лишь 1 ретрай после первого прогона тестов (требуется `maxAttempts = 4`).
+  4. `src/main/java/com/eneik/production/services/AutoMergeService.java:1392-1402` (`isMainCiRecoveryPr`): проверяет `sourceWishlistId` в `wishlistRepository`, но не проверяет `reviewTask.getPayload().path("toc_constraint_ref")` на `"MAIN_CI_RECOVERY"`.
+- **Философское основание (RAG):** `KARL_POPPER_01_FALSIFICATION_HARNESS` (`D008 False green`), `GARET_EVANS_01_RIGID_API_REFERENT` (`D003 Contract drift`), `D013 Runtime drift`.
+- **Обязательные изменения L2 (строго доводка контура верификации `WO #60-B`):**
+  1. В `scripts/sovereign_host_bridge.py:533`: заменить fallback `["mvn", "test-compile"]` на `["mvn", "test"]`.
+  2. В `LocalAgyWorktreeExecutionEngine.java` и `DeepSeekWorktreeExecutionEngine.java`:
+     - Собирать `reflectionFeedback` из реальных строк падений Surefire/компилятора (`<<< FAILURE!`, `<<< ERROR!`, `AssertionFailedError`, `Failures:`, `[ERROR]`) с ограниченным контекстом, а не слепыми первыми/последними 500 символами.
+     - При `Dennett Dynamic Scope Expansion` разрешать `maxAttempts = 4` (в `LocalAgyWorktreeExecutionEngine` и `DeepSeekWorktreeExecutionEngine`).
+  3. В `AutoMergeService.isMainCiRecoveryPr` (`:1392-1402`): поддержать распознавание `MAIN_CI_RECOVERY` по `reviewTask.getPayload().path("toc_constraint_ref")` (строго через Jackson/JsonNode без падений на пустом/невалидном JSON).
+  4. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Worktree с компилирующимся кодом, падающим JUnit-тестом и только `.sql` в `fileScope` обязан получать `passed() == false` в `LocalVerificationRunner`.
+     - Excerpt фидбека в `LocalAgyWorktreeExecutionEngine` и `DeepSeekWorktreeExecutionEngine` обязан содержать `AssertionFailedError` / `<<< FAILURE!`, а не только `MojoFailureException` или `Scanning for projects...`.
+     - Тест на `AutoMergeService.isMainCiRecoveryPr` с `payload.toc_constraint_ref == "MAIN_CI_RECOVERY"` и `DennettAutonomyFalsificationTest` (`100% GREEN`).
+  5. **Выкат и живое свидетельство по продукту (`eneikdru/eneik-factory-v2`):**
+     - Пересобрать `backend` (`docker compose up -d --build backend`), подтвердить `:8080/actuator/health -> ok/UP`, `ProxyLeakTask = 0`.
+     - Привести в `docs/reports/PROGRAMMER_STATE.md` (`<= 20` строк) живое свидетельство: номер выпущенного `MAIN_CI_RECOVERY` PR (с зелёным `Backend Verification`), его слияние `AutoMergeService`, статус `main` CI `success` (`0` коллизий Flyway) и актуальное число открытых PR.
+     - Семантический коммит: `fix(d008,d003): extract Surefire failure feedback, raise scope-expanded maxAttempts to 4, and fix host bridge/AutoMerge MAIN_CI_RECOVERY`.
+
+
+
 
 
