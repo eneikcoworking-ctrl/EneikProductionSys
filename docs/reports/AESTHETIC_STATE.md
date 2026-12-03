@@ -1,11 +1,10 @@
-# Вердикт Эстетика (2026-12-03 00:05 UTC) — `AESTHETIC_PASS`
+# AESTHETIC_STATE (2026-12-03 00:19 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Проверено:** `HEAD` (`2b78b4d9`, `P0 WO #56`), `MANAGER_STATE.md` (14 строк), `PROGRAMMER_STATE.md` (13 строк).
-- **Чистота формы и subtraction-first:**
-  - `ProjectFlowService.dispatchToGeneralPool`: минимальный инвазивный diff (+28/-21), переиспользован существующий цикл без дублирования и лишних абстракций.
-  - Null-безопасный доступ к `task.getProject()` / `task.getRole()` встроен в существующий вызов `lockNextJulesAccountWithCapacity`.
-  - Отчёты `MANAGER_STATE.md` и `PROGRAMMER_STATE.md` сухие, телеметричные, в лимите `<= 20` строк, без нейрослопа.
-- **Замечания:**
-  - Для L1: в следующем такте проверить фактическое снятие затора `20e3031c` в логах (в отчёте L2 приведён `26` PR и `:8080 ok`, но не строчка лога по `20e3031c`).
-  - Для L2: замечаний по форме нет.
+- **Объект аудита:** `e3f5330e` (`perf(d013): shorten OperationalFlowCoreService DB transaction scope`)
+- **Оценка формы (subtraction-first):**
+  - В `OperationalFlowCoreService` снята внешняя `@Transactional` с `build(UUID)` и `observe(UUID)`; чтение/запись журнала изолированы короткими `TransactionTemplate`-границами, убран лишний повторный `buildCore` в `observe` при уже записанном решении.
+  - Лишних абстракций, шума и нейрослопа нет.
+  - Отчёт `PROGRAMMER_STATE.md` сжат (14 строк), содержит точные метрики (`53/53 GREEN`) и живую проверку (`NO_PROXY_LEAK_TASK`).
+- **Замечания для Философа L1 и воркеров:**
+  - На следующем такте проверить, не остался ли `ProxyLeakTask` на `ProjectEventLogRetentionService.trimToCeiling` (упомянутом в WO #57), и сфокусироваться на зелёном `main` CI `eneik-factory-v2` (`a5bca3d`).
