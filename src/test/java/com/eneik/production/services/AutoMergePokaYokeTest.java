@@ -184,6 +184,48 @@ class AutoMergePokaYokeTest {
         assertFalse(verdict.rejected());
     }
 
+    @Test
+    void mainCiRecoveryTaskMutatingMigrationPassesQuineanPokaYokeEvenWithPeripheryRole() throws Exception {
+        // WO #60-C: MAIN_CI_RECOVERY (e.g. consolidating Flyway migration collisions) may be dispatched to BARCAN-TAG-06.
+        // It must not be rejected by Quinean periphery boundary when payload or wishlist marks it MAIN_CI_RECOVERY.
+        var role = new com.eneik.production.models.persistence.RoleEntity();
+        role.setTag("BARCAN-TAG-06");
+        var task = new com.eneik.production.models.persistence.TaskEntity();
+        task.setRole(role);
+        task.setPayload(new com.fasterxml.jackson.databind.ObjectMapper()
+                .readTree("{\"toc_constraint_ref\":\"MAIN_CI_RECOVERY\"}"));
+
+        var verdictByPayload = AutoMergeService.judgeFactoryPokaYoke(
+                List.of("src/main/resources/db/migration/V20261129223425330__create_entity_weight_model.sql"),
+                "feat: Test Coverage (81ae6be6)",
+                classifier, task, null);
+        assertFalse(verdictByPayload.rejected());
+
+        var taskWithoutPayload = new com.eneik.production.models.persistence.TaskEntity();
+        taskWithoutPayload.setRole(role);
+        var verdictByFlag = AutoMergeService.judgeFactoryPokaYoke(
+                List.of("src/main/resources/db/migration/V20261129223425330__create_entity_weight_model.sql"),
+                "feat: Test Coverage (81ae6be6)",
+                classifier, taskWithoutPayload, null, true);
+        assertFalse(verdictByFlag.rejected());
+
+        // Without MAIN_CI_RECOVERY, BARCAN-TAG-06 mutating migrations is still blocked.
+        var verdictNonRecovery = AutoMergeService.judgeFactoryPokaYoke(
+                List.of("src/main/resources/db/migration/V20261129223425330__create_entity_weight_model.sql"),
+                "feat: Test Coverage (81ae6be6)",
+                classifier, taskWithoutPayload, null, false);
+        assertTrue(verdictNonRecovery.rejected());
+        assertEquals("core_violation", verdictNonRecovery.ciStatus());
+
+        // Metalanguage contamination is still rejected even for MAIN_CI_RECOVERY.
+        var verdictContaminated = AutoMergeService.judgeFactoryPokaYoke(
+                List.of("_temp_submit.sh", "src/main/resources/db/migration/V20261129223425330__create_entity_weight_model.sql"),
+                "feat: Test Coverage (81ae6be6)",
+                classifier, task, null, true);
+        assertTrue(verdictContaminated.rejected());
+        assertEquals("contaminated", verdictContaminated.ciStatus());
+    }
+
     private com.eneik.production.models.persistence.PrReviewEntity reviewWith(String ciStatus) {
         var review = new com.eneik.production.models.persistence.PrReviewEntity();
         review.setCiStatus(ciStatus);

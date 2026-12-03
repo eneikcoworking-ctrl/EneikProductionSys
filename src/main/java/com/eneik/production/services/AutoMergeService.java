@@ -2793,7 +2793,19 @@ public class AutoMergeService {
     static PokaYokeVerdict judgeQuineanEpistemicBoundary(com.eneik.production.models.persistence.TaskEntity task,
                                                          com.eneik.production.models.persistence.FeatureEntity feature,
                                                          List<String> changedFiles) {
+        return judgeQuineanEpistemicBoundary(task, feature, changedFiles, false);
+    }
+
+    static PokaYokeVerdict judgeQuineanEpistemicBoundary(com.eneik.production.models.persistence.TaskEntity task,
+                                                         com.eneik.production.models.persistence.FeatureEntity feature,
+                                                         List<String> changedFiles,
+                                                         boolean mainCiRecovery) {
         if (changedFiles == null || changedFiles.isEmpty()) {
+            return PokaYokeVerdict.pass();
+        }
+        if (mainCiRecovery || isMainRepairPr(null, task)
+                || (task != null && task.getPayload() != null
+                    && "MAIN_CI_RECOVERY".equals(task.getPayload().path("toc_constraint_ref").asText(null)))) {
             return PokaYokeVerdict.pass();
         }
         if (!isPeripheryTaskOrFeature(task, feature)) {
@@ -2834,6 +2846,14 @@ public class AutoMergeService {
                                                 CodeChangeClassifier classifier,
                                                 com.eneik.production.models.persistence.TaskEntity task,
                                                 com.eneik.production.models.persistence.FeatureEntity feature) {
+        return judgeFactoryPokaYoke(changedFiles, prTitle, classifier, task, feature, false);
+    }
+
+    static PokaYokeVerdict judgeFactoryPokaYoke(List<String> changedFiles, String prTitle,
+                                                CodeChangeClassifier classifier,
+                                                com.eneik.production.models.persistence.TaskEntity task,
+                                                com.eneik.production.models.persistence.FeatureEntity feature,
+                                                boolean mainCiRecovery) {
         List<String> contamination = new ArrayList<>();
         if (changedFiles != null) {
             for (String path : changedFiles) {
@@ -2856,8 +2876,9 @@ public class AutoMergeService {
 
         // Quine Web of Belief & Epistemic Layer Invariant (Prescription 33, D003 / D008):
         // Periphery tasks (BARCAN-TAG-11 UI, -05 docs, -06 QA, or PERIPHERY features) are strictly forbidden
-        // from mutating CORE files (database migrations, core security configs, factory orchestrators).
-        PokaYokeVerdict quineanVerdict = judgeQuineanEpistemicBoundary(task, feature, changedFiles);
+        // from mutating CORE files (database migrations, core security configs, factory orchestrators),
+        // EXCEPT when executing an authorized MAIN_CI_RECOVERY repair.
+        PokaYokeVerdict quineanVerdict = judgeQuineanEpistemicBoundary(task, feature, changedFiles, mainCiRecovery);
         if (quineanVerdict.rejected()) {
             return quineanVerdict;
         }
@@ -2911,7 +2932,8 @@ public class AutoMergeService {
         if (task != null && task.getFeatureId() != null && featureRepository != null) {
             feature = featureRepository.findById(task.getFeatureId()).orElse(null);
         }
-        PokaYokeVerdict verdict = judgeFactoryPokaYoke(changedFiles, title, codeChangeClassifier, task, feature);
+        boolean mainCiRecovery = isMainCiRecoveryPr(githubPr, task);
+        PokaYokeVerdict verdict = judgeFactoryPokaYoke(changedFiles, title, codeChangeClassifier, task, feature, mainCiRecovery);
 
         if (!verdict.rejected()) {
             // Clean product PR: strip the factory's transient record files off the branch before it merges,
