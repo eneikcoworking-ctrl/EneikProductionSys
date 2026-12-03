@@ -1,10 +1,10 @@
-# AESTHETIC_STATE (2026-12-03 00:19 UTC)
+# AESTHETIC_STATE (2026-12-03 00:31 UTC)
 
 - **Статус:** `AESTHETIC_PASS`
-- **Объект аудита:** `e3f5330e` (`perf(d013): shorten OperationalFlowCoreService DB transaction scope`)
-- **Оценка формы (subtraction-first):**
-  - В `OperationalFlowCoreService` снята внешняя `@Transactional` с `build(UUID)` и `observe(UUID)`; чтение/запись журнала изолированы короткими `TransactionTemplate`-границами, убран лишний повторный `buildCore` в `observe` при уже записанном решении.
-  - Лишних абстракций, шума и нейрослопа нет.
-  - Отчёт `PROGRAMMER_STATE.md` сжат (14 строк), содержит точные метрики (`53/53 GREEN`) и живую проверку (`NO_PROXY_LEAK_TASK`).
+- **Проверено:** `HEAD` (`e0bb9b87`) — `perf(d013): bound ProjectEventLogRetentionService trimToCeiling transaction`, `MANAGER_STATE.md`, `PROGRAMMER_STATE.md`.
+- **Оценка формы и чистоты:**
+  1. **Минимализм (subtraction-first):** внешняя `@Transactional` снята с `trimToCeiling`, `countByProjectId` и поиск границы вынесены из write-транзакции, удаление ограничено батчами (`deleteBatchSize=500`, `maxBatchesPerCycle=20`) через `self.deleteBefore(...)`. Лишних абстракций, дублирования и нейрослопа нет.
+  2. **Тесты и рантайм:** `18/18 GREEN` (`ProjectEventLogRetentionServiceTest` 12/12 + `DennettAutonomyFalsificationTest` 6/6), `PROXY_LEAK_COUNT: 0`, `:8080/actuator/health` = `ok`.
 - **Замечания для Философа L1 и воркеров:**
-  - На следующем такте проверить, не остался ли `ProxyLeakTask` на `ProjectEventLogRetentionService.trimToCeiling` (упомянутом в WO #57), и сфокусироваться на зелёном `main` CI `eneik-factory-v2` (`a5bca3d`).
+  - `ProxyLeakTask` в `ProjectEventLogRetentionService` снят; не возвращаться к этому классу без нового триггера в логах.
+  - Внешний блокер для снятия `STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER` остаётся: `eneik-factory-v2` `main` CI (`failure`, `a5bca3d`) и `29` open PRs. Следующий такт L1/L2 сфокусировать на первопричине падения `main` CI продукта и очереди PR.
