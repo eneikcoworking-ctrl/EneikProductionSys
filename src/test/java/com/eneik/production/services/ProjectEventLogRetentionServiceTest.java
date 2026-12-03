@@ -11,6 +11,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.data.domain.Pageable;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.lang.reflect.Method;
 import java.time.Instant;
@@ -20,8 +21,10 @@ import java.util.UUID;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -151,7 +154,7 @@ class ProjectEventLogRetentionServiceTest {
     }
 
     @Test
-    void trimToCeilingRequestsSingleRowPageEvenWithLargeExcess() {
+    void trimToCeilingRequestsSingleRowPageAndBoundsBatchOffsetWithLargeExcess() {
         UUID projectId = UUID.randomUUID();
         Instant cutoff = Instant.now().minus(5, ChronoUnit.DAYS);
         ProjectEventLogEntity boundary = new ProjectEventLogEntity();
@@ -161,17 +164,55 @@ class ProjectEventLogRetentionServiceTest {
         when(repository.countByProjectId(projectId)).thenReturn(56_382L);
         when(repository.findByProjectIdOrderByCreatedAtAsc(eq(projectId), any(Pageable.class)))
                 .thenReturn(List.of(boundary));
-        when(repository.deleteByProjectIdAndCreatedAtBefore(eq(projectId), eq(cutoff))).thenReturn(36_382);
+        when(repository.deleteByProjectIdAndCreatedAtBefore(eq(projectId), eq(cutoff))).thenReturn(500);
 
         int removed = service.trimToCeiling(projectId, 20_000);
 
-        org.assertj.core.api.Assertions.assertThat(removed).isEqualTo(36_382);
+        // 20 batches * 500 rows/batch = 10,000 rows bounded per cycle (never one 36k-row lock)
+        org.assertj.core.api.Assertions.assertThat(removed).isEqualTo(10_000);
         ArgumentCaptor<Pageable> pageableCaptor = ArgumentCaptor.forClass(Pageable.class);
-        verify(repository).findByProjectIdOrderByCreatedAtAsc(eq(projectId), pageableCaptor.capture());
+        verify(repository, times(20)).findByProjectIdOrderByCreatedAtAsc(eq(projectId), pageableCaptor.capture());
+        verify(repository, times(20)).deleteByProjectIdAndCreatedAtBefore(eq(projectId), eq(cutoff));
 
-        // ELVIN_GOLDMAN_01_RELIABILITY_CHAIN / D010: Page size must NEVER scale with excess (always 1)
-        org.assertj.core.api.Assertions.assertThat(pageableCaptor.getValue().getPageSize()).isEqualTo(1);
-        org.assertj.core.api.Assertions.assertThat(pageableCaptor.getValue().getPageNumber()).isEqualTo(36_381);
+        // ELVIN_GOLDMAN_01_RELIABILITY_CHAIN / D010 + D013: Page size is 1 and offset is bounded by batch size (499)
+        for (Pageable pageable : pageableCaptor.getAllValues()) {
+            org.assertj.core.api.Assertions.assertThat(pageable.getPageSize()).isEqualTo(1);
+            org.assertj.core.api.Assertions.assertThat(pageable.getPageNumber()).isEqualTo(499);
+        }
+    }
+
+    @Test
+    void trimToCeilingDoesNotHoldOuterTransactionalAnnotation() throws Exception {
+        Method trimMethod = ProjectEventLogRetentionService.class.getDeclaredMethod("trimToCeiling", UUID.class, int.class);
+        Method enforceMethod = ProjectEventLogRetentionService.class.getDeclaredMethod("enforceRetention");
+        Method deleteBeforeMethod = ProjectEventLogRetentionService.class.getDeclaredMethod("deleteBefore", UUID.class, Instant.class);
+
+        // D013 falsification guard: count + boundary lookup must NOT share an outer @Transactional with batch deletes
+        org.assertj.core.api.Assertions.assertThat(trimMethod.isAnnotationPresent(Transactional.class)).isFalse();
+        org.assertj.core.api.Assertions.assertThat(enforceMethod.isAnnotationPresent(Transactional.class)).isFalse();
+        org.assertj.core.api.Assertions.assertThat(deleteBeforeMethod.isAnnotationPresent(Transactional.class)).isTrue();
+    }
+
+    @Test
+    void trimToCeilingDelegatesEachBatchToSelfProxyAndStopsWhenZeroDeleted() {
+        UUID projectId = UUID.randomUUID();
+        Instant cutoff = Instant.now().minus(1, ChronoUnit.DAYS);
+        ProjectEventLogEntity boundary = new ProjectEventLogEntity();
+        boundary.setCreatedAt(cutoff);
+
+        ProjectEventLogRetentionService selfProxy = mock(ProjectEventLogRetentionService.class);
+        ReflectionTestUtils.setField(service, "self", selfProxy);
+
+        when(repository.countByProjectId(projectId)).thenReturn(21_200L);
+        when(repository.findByProjectIdOrderByCreatedAtAsc(eq(projectId), any(Pageable.class)))
+                .thenReturn(List.of(boundary));
+        when(selfProxy.deleteBefore(projectId, cutoff)).thenReturn(500, 0);
+
+        int removed = service.trimToCeiling(projectId, 20_000);
+
+        org.assertj.core.api.Assertions.assertThat(removed).isEqualTo(500);
+        verify(selfProxy, times(2)).deleteBefore(projectId, cutoff);
+        verify(repository, atLeastOnce()).findByProjectIdOrderByCreatedAtAsc(eq(projectId), any(Pageable.class));
     }
 
     @Test

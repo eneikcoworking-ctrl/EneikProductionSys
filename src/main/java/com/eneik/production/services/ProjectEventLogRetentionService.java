@@ -58,6 +58,14 @@ public class ProjectEventLogRetentionService {
     @Value("${project-event-log.max-entries-per-project:20000}")
     private int maxEntriesPerProject;
 
+    /** Maximum rows targeted per short delete transaction in trimToCeiling. */
+    @Value("${project-event-log.delete-batch-size:500}")
+    private int deleteBatchSize = 500;
+
+    /** Maximum delete batches per trimToCeiling call to avoid holding connections or starving the scheduler. */
+    @Value("${project-event-log.max-batches-per-cycle:20}")
+    private int maxBatchesPerCycle = 20;
+
     public ProjectEventLogRetentionService(ProjectEventLogRepository repository,
                                             ProjectRepository projectRepository,
                                             @org.springframework.context.annotation.Lazy ProjectEventLogRetentionService self) {
@@ -100,7 +108,7 @@ public class ProjectEventLogRetentionService {
                         continue;
                     }
                 }
-                removedByCeiling += self.trimToCeiling(project.getId(), maxEntriesPerProject);
+                removedByCeiling += trimToCeiling(project.getId(), maxEntriesPerProject);
             } catch (Exception e) {
                 // One project's failure must not stop the sweep - the same per-item isolation the
                 // orchestration loop needed on 2026-08-14.
@@ -122,7 +130,11 @@ public class ProjectEventLogRetentionService {
         return repository.deleteByProjectIdAndCreatedAtBefore(projectId, cutoff);
     }
 
-    @Transactional
+    /**
+     * Trims a project's event log down toward {@code ceiling} without holding a long outer transaction.
+     * Count and boundary lookups execute outside write transactions; each delete batch runs in its own
+     * short {@code @Transactional} {@link #deleteBefore(java.util.UUID, Instant)} call via {@code self}.
+     */
     public int trimToCeiling(java.util.UUID projectId, int ceiling) {
         if (ceiling <= 0) {
             return 0;
@@ -131,15 +143,29 @@ public class ProjectEventLogRetentionService {
         if (count <= ceiling) {
             return 0;
         }
-        int excess = (int) (count - ceiling);
-        // ELVIN_GOLDMAN_01_RELIABILITY_CHAIN / D010: Request exactly 1 boundary row at offset (excess - 1)
-        // with pageSize=1. Never load all excess entities (up to 36k rows) into JVM heap memory.
-        List<ProjectEventLogEntity> boundary =
-                repository.findByProjectIdOrderByCreatedAtAsc(projectId, PageRequest.of(excess - 1, 1));
-        if (boundary.isEmpty()) {
-            return 0;
+        long excess = count - ceiling;
+        int batchSize = Math.max(1, deleteBatchSize);
+        int maxBatches = Math.max(1, maxBatchesPerCycle);
+        int totalDeleted = 0;
+        ProjectEventLogRetentionService txTarget = self != null ? self : this;
+
+        for (int batch = 0; batch < maxBatches && excess > 0; batch++) {
+            int target = (int) Math.min(excess, batchSize);
+            // ELVIN_GOLDMAN_01_RELIABILITY_CHAIN / D010: Request exactly 1 boundary row at offset (target - 1)
+            // with pageSize=1 and bounded batch offset. Never load excess rows into JVM heap memory.
+            List<ProjectEventLogEntity> boundary =
+                    repository.findByProjectIdOrderByCreatedAtAsc(projectId, PageRequest.of(target - 1, 1));
+            if (boundary.isEmpty()) {
+                break;
+            }
+            Instant cutoff = boundary.get(0).getCreatedAt();
+            int deleted = txTarget.deleteBefore(projectId, cutoff);
+            if (deleted <= 0) {
+                break;
+            }
+            totalDeleted += deleted;
+            excess -= deleted;
         }
-        Instant cutoff = boundary.get(0).getCreatedAt();
-        return repository.deleteByProjectIdAndCreatedAtBefore(projectId, cutoff);
+        return totalDeleted;
     }
 }
