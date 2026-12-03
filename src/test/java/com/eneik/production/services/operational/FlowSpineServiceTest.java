@@ -1066,4 +1066,84 @@ class FlowSpineServiceTest {
         assertTrue(dto.counts().mainCiGreen());
         assertTrue(dto.isMainCiGreen());
     }
+
+    @Test
+    void buildAndObserveDoNotHoldOuterTransactionAcrossExternalCalls() throws NoSuchMethodException {
+        assertFalse(FlowSpineService.class.getMethod("build", UUID.class)
+                .isAnnotationPresent(org.springframework.transaction.annotation.Transactional.class));
+        assertFalse(FlowSpineService.class.getMethod("observe", UUID.class)
+                .isAnnotationPresent(org.springframework.transaction.annotation.Transactional.class));
+
+        var projects = mock(ProjectRepository.class);
+        var tasks = mock(TaskRepository.class);
+        var wishlist = mock(WishlistRepository.class);
+        var sessions = mock(JulesSessionRepository.class);
+        var reviews = mock(PrReviewRepository.class);
+        var events = mock(FlowSpineEventRepository.class);
+        var readiness = mock(ClientDeliverableReadinessService.class);
+        var status = mock(SystemStatusService.class);
+        var mlClient = mock(com.eneik.production.services.MLPredictionServiceClient.class);
+        var leverService = mock(com.eneik.production.services.lever.LeverPromotionService.class);
+        var gitHubService = mock(com.eneik.production.services.github.GitHubPullRequestService.class);
+
+        UUID projectId = UUID.randomUUID();
+        ProjectEntity project = new ProjectEntity();
+        project.setId(projectId);
+        project.setStatus(ProjectStatus.active);
+
+        when(projects.findById(projectId)).thenReturn(java.util.Optional.of(project));
+        when(tasks.findByProjectIdOrderByCreatedAtDesc(projectId)).thenReturn(List.of());
+        when(wishlist.findByProjectId(projectId)).thenReturn(List.of());
+        when(readiness.computeForProject(projectId)).thenReturn(
+                new ClientDeliverableReadinessService.Readiness(1, 1, 1.0));
+        when(status.getStatus(projectId)).thenReturn(java.util.Map.of("status", "ok"));
+        when(gitHubService.branchChecks(project, "main")).thenReturn(
+                new com.eneik.production.services.github.GitHubPullRequestService.PullRequestChecks(
+                        true, true, "success", "green"));
+
+        java.util.List<String> eventsOrder = new java.util.ArrayList<>();
+        org.springframework.transaction.PlatformTransactionManager txManager =
+                new org.springframework.transaction.PlatformTransactionManager() {
+                    @Override
+                    public org.springframework.transaction.TransactionStatus getTransaction(
+                            org.springframework.transaction.TransactionDefinition definition) {
+                        eventsOrder.add("tx_begin:" + (definition != null && definition.isReadOnly()));
+                        return new org.springframework.transaction.support.SimpleTransactionStatus();
+                    }
+
+                    @Override
+                    public void commit(org.springframework.transaction.TransactionStatus statusArg) {
+                        eventsOrder.add("tx_commit");
+                    }
+
+                    @Override
+                    public void rollback(org.springframework.transaction.TransactionStatus statusArg) {
+                        eventsOrder.add("tx_rollback");
+                    }
+                };
+
+        when(readiness.computeForProject(projectId)).thenAnswer(inv -> {
+            eventsOrder.add("readiness");
+            return new ClientDeliverableReadinessService.Readiness(1, 1, 1.0);
+        });
+        when(status.getStatus(projectId)).thenAnswer(inv -> {
+            eventsOrder.add("system_status");
+            return java.util.Map.of("status", "ok");
+        });
+        when(gitHubService.branchChecks(project, "main")).thenAnswer(inv -> {
+            eventsOrder.add("github_branch_checks");
+            return new com.eneik.production.services.github.GitHubPullRequestService.PullRequestChecks(
+                    true, true, "success", "green");
+        });
+
+        FlowSpineService service = new FlowSpineService(projects, tasks, wishlist, sessions, reviews, events,
+                readiness, status, mlClient, leverService);
+        service.setGitHubPullRequestService(gitHubService);
+        service.setTransactionTemplate(new org.springframework.transaction.support.TransactionTemplate(txManager));
+
+        service.build(projectId);
+
+        assertEquals(List.of("tx_begin:true", "tx_commit", "readiness", "system_status", "github_branch_checks"),
+                eventsOrder);
+    }
 }

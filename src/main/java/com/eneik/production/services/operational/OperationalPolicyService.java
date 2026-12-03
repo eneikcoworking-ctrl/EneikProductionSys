@@ -3,7 +3,6 @@ package com.eneik.production.services.operational;
 import com.eneik.production.dto.operational.FlowCoreDto;
 import com.eneik.production.dto.operational.FlowSpineDto;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Map;
@@ -48,7 +47,6 @@ public class OperationalPolicyService {
      */
     private static final ThreadLocal<Map.Entry<UUID, FlowCoreDto>> TICK_SNAPSHOT = new ThreadLocal<>();
 
-    @Transactional(readOnly = true)
     public OperationalDecision authorize(UUID projectId, OperationalAction action) {
         Map.Entry<UUID, FlowCoreDto> open = TICK_SNAPSHOT.get();
         if (open != null && open.getKey().equals(projectId)) {
@@ -70,7 +68,6 @@ public class OperationalPolicyService {
      * that ask more than once about the same tick take a snapshot here and pass it, which makes the
      * snapshot's lifetime the tick rather than the question.
      */
-    @Transactional(readOnly = true)
     public FlowCoreDto snapshot(UUID projectId) {
         FlowCoreDto core = flowCoreService.build(projectId);
         TICK_SNAPSHOT.set(Map.entry(projectId, core));
@@ -283,7 +280,6 @@ public class OperationalPolicyService {
         );
     }
 
-    @Transactional(readOnly = true)
     public void requireAllowed(UUID projectId, OperationalAction action) {
         OperationalDecision decision = authorize(projectId, action);
         if (!decision.allowed()) {

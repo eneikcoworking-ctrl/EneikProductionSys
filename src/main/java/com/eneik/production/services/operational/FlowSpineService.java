@@ -30,6 +30,7 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -43,6 +44,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Service
@@ -101,8 +103,15 @@ public class FlowSpineService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.eneik.production.services.github.GitHubPullRequestService gitHubPullRequestService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private TransactionTemplate transactionTemplate;
+
     public void setGitHubPullRequestService(com.eneik.production.services.github.GitHubPullRequestService gitHubPullRequestService) {
         this.gitHubPullRequestService = gitHubPullRequestService;
+    }
+
+    public void setTransactionTemplate(TransactionTemplate transactionTemplate) {
+        this.transactionTemplate = transactionTemplate;
     }
 
     private static final Logger log = LoggerFactory.getLogger(FlowSpineService.class);
@@ -148,12 +157,10 @@ public class FlowSpineService {
         this.traversalRepository = traversalRepository;
     }
 
-    @Transactional(readOnly = true)
     public FlowSpineDto build(UUID projectId) {
         return buildModel(projectId).dto();
     }
 
-    @Transactional
     public FlowSpineDto observe(UUID projectId) {
         FlowModel model = buildModel(projectId);
         FlowSpineEventEntity latest = model.latestEvent();
@@ -179,7 +186,7 @@ public class FlowSpineService {
             event.setEvidenceSummary(model.evidenceSummary());
             event.setBlockingReason(blankToNull(model.blockingReason()));
             event.setMode("observe_only");
-            flowSpineEventRepository.save(event);
+            runInShortTransaction(() -> flowSpineEventRepository.save(event));
         }
         return buildModel(projectId).dto();
     }
@@ -193,19 +200,81 @@ public class FlowSpineService {
                 .toList();
     }
 
-    private FlowModel buildModel(UUID projectId) {
+    private record LocalModelData(
+            ProjectEntity project,
+            List<TaskEntity> tasks,
+            List<WishlistEntity> wishlist,
+            List<JulesSessionEntity> sessions,
+            List<PrReviewEntity> reviews,
+            boolean duplicateContent,
+            long failedTheResolverCanAct,
+            int clientAcceptanceTraversals,
+            FlowSpineEventEntity latestEvent,
+            long eventCount) {
+    }
+
+    private <T> T runInReadOnlyTransaction(Supplier<T> action) {
+        if (transactionTemplate != null && transactionTemplate.getTransactionManager() != null) {
+            TransactionTemplate readOnlyTx = new TransactionTemplate(transactionTemplate.getTransactionManager());
+            readOnlyTx.setReadOnly(true);
+            return readOnlyTx.execute(status -> action.get());
+        }
+        return action.get();
+    }
+
+    private void runInShortTransaction(Runnable action) {
+        if (transactionTemplate != null && transactionTemplate.getTransactionManager() != null) {
+            transactionTemplate.executeWithoutResult(status -> action.run());
+        } else {
+            action.run();
+        }
+    }
+
+    private LocalModelData readLocalModelData(UUID projectId) {
         ProjectEntity project = projectRepository.findById(projectId)
                 .orElseThrow(() -> new IllegalArgumentException("Project not found: " + projectId));
         List<TaskEntity> tasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
         List<WishlistEntity> wishlist = wishlistRepository.findByProjectId(projectId);
         List<JulesSessionEntity> sessions = sessionsForTasks(tasks);
         List<PrReviewEntity> reviews = reviewsForSessions(sessions);
+        boolean duplicateContent = duplicateContent(tasks);
+        Map<UUID, WishlistEntity> briefById = wishlist.stream()
+                .collect(Collectors.toMap(WishlistEntity::getId, item -> item, (a, b) -> a));
+        // Resolve lazy TaskEntity.dependsOn inside the short read-only transaction before detaching.
+        long failedTheResolverCanAct = countFailedTheResolverCanAct(tasks, briefById);
+        int clientAcceptanceTraversals = traversalRepository != null && projectId != null
+                ? (int) traversalRepository.countByProjectIdAndWalkedByIgnoreCase(projectId, "client")
+                : 0;
+        FlowSpineEventEntity latestEvent = flowSpineEventRepository.findTop1ByProjectIdOrderByObservedAtDesc(projectId)
+                .orElse(null);
+        long eventCount = flowSpineEventRepository.countByProjectId(projectId);
+        return new LocalModelData(
+                project,
+                tasks,
+                wishlist,
+                sessions,
+                reviews,
+                duplicateContent,
+                failedTheResolverCanAct,
+                clientAcceptanceTraversals,
+                latestEvent,
+                eventCount
+        );
+    }
+
+    private FlowModel buildModel(UUID projectId) {
+        LocalModelData local = runInReadOnlyTransaction(() -> readLocalModelData(projectId));
+        ProjectEntity project = local.project();
+        List<TaskEntity> tasks = local.tasks();
+        List<WishlistEntity> wishlist = local.wishlist();
+        List<JulesSessionEntity> sessions = local.sessions();
+        List<PrReviewEntity> reviews = local.reviews();
         ClientDeliverableReadinessService.Readiness readiness = readinessService.computeForProject(projectId);
         String systemStatus = systemStallStatus(systemStatusService.getStatus(projectId));
-        boolean duplicateContent = duplicateContent(tasks);
+        boolean duplicateContent = local.duplicateContent();
 
-        StateInputs inputs = inputs(projectId, project.getStatus(), tasks, wishlist, sessions, reviews, readiness,
-                systemStatus, duplicateContent);
+        StateInputs inputs = inputs(projectId, project, project.getStatus(), tasks, wishlist, sessions, reviews, readiness,
+                systemStatus, duplicateContent, local.failedTheResolverCanAct(), local.clientAcceptanceTraversals());
         String currentState = decideState(inputs);
         FlowSpineDto.Transition next = nextTransition(currentState, inputs);
         String valueStatus = valueStatus(currentState, inputs);
@@ -216,9 +285,8 @@ public class FlowSpineService {
         List<FlowSpineDto.Bottleneck> bottlenecks = bottlenecks(currentState, inputs, next, ageInStateMinutes, blockingReason);
         String evidenceSummary = evidenceSummary(evidence, counts, blockingReason);
         String evidenceHash = evidenceHash(currentState, valueStatus, next.to(), evidenceSummary);
-        FlowSpineEventEntity latestEvent = flowSpineEventRepository.findTop1ByProjectIdOrderByObservedAtDesc(projectId)
-                .orElse(null);
-        long eventCount = flowSpineEventRepository.countByProjectId(projectId);
+        FlowSpineEventEntity latestEvent = local.latestEvent();
+        long eventCount = local.eventCount();
 
         FlowSpineDto dto = new FlowSpineDto(
                 Instant.now(),
@@ -417,10 +485,14 @@ public class FlowSpineService {
                                ClientDeliverableReadinessService.Readiness readiness,
                                String systemStatus,
                                boolean duplicateContent) {
-        return inputs(null, projectStatus, tasks, wishlist, sessions, reviews, readiness, systemStatus, duplicateContent);
+        java.util.Map<java.util.UUID, WishlistEntity> briefById = wishlist.stream()
+                .collect(java.util.stream.Collectors.toMap(WishlistEntity::getId, item -> item, (a, b) -> a));
+        return inputs(null, null, projectStatus, tasks, wishlist, sessions, reviews, readiness, systemStatus,
+                duplicateContent, countFailedTheResolverCanAct(tasks, briefById), 0);
     }
 
     private StateInputs inputs(UUID projectId,
+                               ProjectEntity project,
                                ProjectStatus projectStatus,
                                List<TaskEntity> tasks,
                                List<WishlistEntity> wishlist,
@@ -428,7 +500,9 @@ public class FlowSpineService {
                                List<PrReviewEntity> reviews,
                                ClientDeliverableReadinessService.Readiness readiness,
                                String systemStatus,
-                               boolean duplicateContent) {
+                               boolean duplicateContent,
+                               long failed,
+                               int clientAcceptanceTraversals) {
         long queued = countStatus(tasks, TaskStatus.queued);
         long active = tasks.stream().filter(task -> Set.of(TaskStatus.claimed, TaskStatus.in_progress).contains(task.getStatus())).count();
         long review = tasks.stream().filter(task -> Set.of(TaskStatus.pending_review, TaskStatus.review).contains(task.getStatus())).count();
@@ -462,9 +536,6 @@ public class FlowSpineService {
         // is the one definition, called with the brief this method already loaded (Charter invariant 10).
         // A task whose source brief is absent from that list is NOT excluded - nothing is established about
         // it, and 8.6's second line forbids removing what is merely unknown.
-        java.util.Map<java.util.UUID, WishlistEntity> briefById = wishlist.stream()
-                .collect(java.util.stream.Collectors.toMap(WishlistEntity::getId, item -> item, (a, b) -> a));
-        long failed = countFailedTheResolverCanAct(tasks, briefById);
         long failedTotal = countStatus(tasks, TaskStatus.failed);
         long blocked = countStatus(tasks, TaskStatus.blocked);
         // Charter invariant 8: an element that can structurally never reach done leaves the denominator,
@@ -637,35 +708,25 @@ public class FlowSpineService {
         // lines in thirty minutes about a fact that cannot change - and it ended by asking for a human
         // reading, which is a branch this factory no longer has (operator, same day).
 
-        int clientAcceptanceTraversals = traversalRepository != null && projectId != null
-                ? (int) traversalRepository.countByProjectIdAndWalkedByIgnoreCase(projectId, "client")
-                : 0;
-
         int totalScreens = 0;
         int acceptedScreens = 0;
         double acceptedScreensRatio = 0.0;
-        if (designAssetService != null && projectId != null) {
-            ProjectEntity project = projectRepository.findById(projectId).orElse(null);
-            if (project != null) {
-                var stats = designAssetService.getScreenAcceptanceStats(project);
-                totalScreens = stats.totalScreens();
-                acceptedScreens = stats.acceptedScreens();
-                acceptedScreensRatio = stats.acceptanceRatio();
-            }
+        if (designAssetService != null && project != null) {
+            var stats = designAssetService.getScreenAcceptanceStats(project);
+            totalScreens = stats.totalScreens();
+            acceptedScreens = stats.acceptedScreens();
+            acceptedScreensRatio = stats.acceptanceRatio();
         }
 
         String mainCiStatus = "unknown";
         String mainCiDetail = "GitHub check-runs unobserved";
         boolean mainCiGreen = false;
-        if (gitHubPullRequestService != null && projectId != null) {
-            ProjectEntity project = projectRepository.findById(projectId).orElse(null);
-            if (project != null) {
-                var checks = gitHubPullRequestService.branchChecks(project, "main");
-                if (checks != null) {
-                    mainCiStatus = checks.status() != null ? checks.status().toLowerCase(Locale.ROOT) : "unknown";
-                    mainCiDetail = checks.detail() != null ? checks.detail() : "";
-                    mainCiGreen = checks.successful();
-                }
+        if (gitHubPullRequestService != null && project != null) {
+            var checks = gitHubPullRequestService.branchChecks(project, "main");
+            if (checks != null) {
+                mainCiStatus = checks.status() != null ? checks.status().toLowerCase(Locale.ROOT) : "unknown";
+                mainCiDetail = checks.detail() != null ? checks.detail() : "";
+                mainCiGreen = checks.successful();
             }
         }
         int deliveredDeliverables = mainCiGreen ? readiness.mergedDeliverables() : 0;

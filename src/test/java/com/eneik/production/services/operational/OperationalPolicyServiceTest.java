@@ -328,4 +328,32 @@ class OperationalPolicyServiceTest {
         OperationalPolicyService.OperationalDecision decision = policyService.authorize(core, OperationalAction.DISPATCH_QUEUED_TASKS);
         assertTrue(decision.allowed(), "DISPATCH_QUEUED_TASKS must not be blocked globally when prohibition exempts recovery work");
     }
+
+    @Test
+    void snapshotAuthorizeAndRequireAllowedDoNotHoldOuterTransactionalAnnotation() throws NoSuchMethodException {
+        assertFalse(OperationalPolicyService.class.getMethod("snapshot", UUID.class)
+                .isAnnotationPresent(org.springframework.transaction.annotation.Transactional.class));
+        assertFalse(OperationalPolicyService.class.getMethod("authorize", UUID.class, OperationalAction.class)
+                .isAnnotationPresent(org.springframework.transaction.annotation.Transactional.class));
+        assertFalse(OperationalPolicyService.class.getMethod("requireAllowed", UUID.class, OperationalAction.class)
+                .isAnnotationPresent(org.springframework.transaction.annotation.Transactional.class));
+    }
+
+    @Test
+    void snapshotStillBindsAndClosesThreadLocalTickSnapshot() {
+        OperationalFlowCoreService flowCoreService = mock(OperationalFlowCoreService.class);
+        OperationalPolicyService policyService = new OperationalPolicyService(flowCoreService);
+        UUID projectId = UUID.randomUUID();
+        FlowCoreDto core = core("QUEUED", "active", 2, 0, 0, 1, 0);
+        when(flowCoreService.build(projectId)).thenReturn(core);
+
+        try {
+            FlowCoreDto snap = policyService.snapshot(projectId);
+            assertTrue(snap == core);
+            assertTrue(policyService.authorize(projectId, OperationalAction.DISPATCH_QUEUED_TASKS).allowed());
+            org.mockito.Mockito.verify(flowCoreService, org.mockito.Mockito.times(1)).build(projectId);
+        } finally {
+            policyService.closeTick();
+        }
+    }
 }
