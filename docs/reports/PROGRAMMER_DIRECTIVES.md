@@ -1560,6 +1560,32 @@ rounded-2xl, чистая микро-граница, естественная м
      - Семантический коммит: `fix(d008,d003): extract Surefire failure feedback, raise scope-expanded maxAttempts to 4, and fix host bridge/AutoMerge MAIN_CI_RECOVERY`.
 
 
+---
+
+## §58. P0 Work Order #61 (`D010`/`D003`/`D008`/`D013` — Восстановление родословной `MAIN_CI_RECOVERY` (`W_root -> W_slice -> Task`), снятие `110KB`-обрезки в `sovereign_host_bridge` и детекция тестов по префиксу версии Flyway, 2026-12-03 04:12 UTC)
+
+- **Основание:** Срочная директива Оператора от `2026-12-03 04:06 UTC` ([OPERATOR_DIRECTIVES.md](file:///opt/EneikProductionSys/docs/reports/OPERATOR_DIRECTIVES.md)) и диагностика L1 ([INCIDENT_DIAGNOSIS_2026-12-03_WO61_MAIN_CI_RECOVERY_LINEAGE_AND_BRIDGE.md](file:///opt/EneikProductionSys/docs/reports/INCIDENT_DIAGNOSIS_2026-12-03_WO61_MAIN_CI_RECOVERY_LINEAGE_AND_BRIDGE.md)).
+- **Философское основание (RAG):** `D010` (Голдман — сохранение каузальной родословной артефактов), `D003` (Эванс/Леонелли — контракт `toc_constraint_ref` и `FlywayCollisionBrief`), `D008` (Поппер — сквозной заслон), `D013` (Runtime drift — рестарт `eneik-sovereign-bridge.service`).
+- **Обязательные изменения L2 (строго без ручных правок продукта `eneik-factory-v2`):**
+  1. **Сохранение родословной `W_root -> W_slice -> Task`:**
+     - В `ContinuousOrchestrationService.recoverFailingMainCi` (`:1183`): при наличии непустого `collisionBrief` ставить `wishlist.setSourceRoleTag("BARCAN-TAG-08")` вместо `"BARCAN-TAG-06"`.
+     - В `ProjectFlowService.buildTaskGraphForOneEpic` / `compileSliceMetadata` (`:3198-3236`, `:3370-3423`): если корневой `wishlist` имеет `"MAIN_CI_RECOVERY".equals(wishlist.getTocConstraintRef())`, принудительно сохранять `"MAIN_CI_RECOVERY"` в `W_slice.tocConstraintRef` (не позволяя `slice.tocConstraintRef()` / `"TOC-CONSTRAINT-DECOMPOSITION"` его перезатереть).
+     - В `TechnicalLeadCompiler.createTaskFromWishlist` (`:689`, `:713`): гарантировать штамповку `payload.put("toc_constraint_ref", "MAIN_CI_RECOVERY")`, если у `wishlist` или его `originWishlistId` `tocConstraintRef == "MAIN_CI_RECOVERY"`.
+     - В `AutoMergeService.isMainCiRecoveryPr` (`:1392-1406`) и `ContinuousOrchestrationService.isMainCiRecoveryTask` (`:1126-1135`, `:1306-1328`): проверять как `sourceWishlist`, так и `sourceWishlist.getOriginWishlistId()`.
+     - В `AutoMergeService.executeMerge` (`:1260-1265`, `:1336`): вызывать `mainHealthCircuitBreaker.invalidate(project)` при успешном слиянии **любого** `MAIN_CI_RECOVERY` PR (включая полностью зелёный PR, когда `checks.successful() == true`).
+  2. **Доставка промпта без `110KB`-обрезки (`scripts/sovereign_host_bridge.py:398-496`) и поиск тестов в `GitHubPullRequestService.buildFlywayCollisionBrief` (`:797`):**
+     - В `scripts/sovereign_host_bridge.py`: удалить усечение `>110000` байт (`:398-402`), передавать `{"event":"user","message":{"content":prompt}}` через `stdin` в `agy --model <m> --input-format stream-json --output-format stream-json` и **выполнить `systemctl restart eneik-sovereign-bridge.service`**.
+     - В `GitHubPullRequestService.buildFlywayCollisionBrief` (`:797`): матчить тесты в `src/test/` по `testEntry.getValue().contains(fileName) || testEntry.getValue().contains(entry.getKey())` (чтобы попадали тесты, ссылающиеся только на префикс версии, например `MeasurementStorageMigrationTest.java`).
+  3. **Попперовские тесты-заслоны (Docker Maven `maven:3.9.9-eclipse-temurin-21`, `-m 2g`):**
+     - Интеграционный/сервисный тест: `W_root(MAIN_CI_RECOVERY, BARCAN-TAG-06) -> slice(tocConstraintRef перезаписан LLM) -> TaskEntity(title="feat: Test Coverage")` обязан сохранять `toc_constraint_ref = "MAIN_CI_RECOVERY"` и давать `isMainCiRecoveryPr == true`, `rejectByFactoryPokaYoke == false` на diff с `db/migration/*.sql`, а `executeMerge` зелёного `MAIN_CI_RECOVERY` PR обязан вызывать `mainHealthCircuitBreaker.invalidate(project)`.
+     - Тест на `GitHubPullRequestService.buildFlywayCollisionBrief`: тест, содержащий только `V20261129223435304` (без полного имени файла), попадает в `refs`.
+     - `DennettAutonomyFalsificationTest` — `100% GREEN`.
+  4. **Выкат и живое свидетельство по продукту (`eneikdru/eneik-factory-v2`):**
+     - Пересобрать `backend` (`docker compose up -d --build backend`), перезапустить `eneik-sovereign-bridge.service` (`systemctl restart eneik-sovereign-bridge.service`), проверить `:8080/actuator/health -> ok/UP`, `ProxyLeakTask = 0`.
+     - В `docs/reports/PROGRAMMER_STATE.md` (`<= 20` строк) привести ссылку на **слитый** `MAIN_CI_RECOVERY` PR и зелёный check-run ветки `main` в `eneikdru/eneik-factory-v2` (`0` коллизий Flyway).
+     - Семантический коммит: `fix(d010,d003,d008): preserve MAIN_CI_RECOVERY lineage across slices and stream bridge prompts via stdin`.
+
+
 
 
 
