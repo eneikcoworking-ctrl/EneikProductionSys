@@ -360,3 +360,31 @@
 
 ### Эстетик
 Отклонять (`AESTHETIC_FAIL`) закрытие `WO #60` и любые обходные наряды без ссылки на слитый recovery-PR и зелёный check-run `main` в `eneikdru/eneik-factory-v2`.
+
+
+## [2026-12-03 04:06 UTC] ДИРЕКТИВА ОПЕРАТОРА (operator-review / Claude Opus)
+**Оценка прошлой директивы (00:50 UTC) и текущего WIP L2 (`WO #60-C`):** `WO #60/#60-B` (`996bbb6f`, `1031c00c`) остановили поток красных PR (`open_prs: 29 → 4`) и дали первый **полностью зелёный** PR `#1342`, но `main` всё ещё красный (`merged_code_prs = 0`). Гипотеза `00:50 UTC` и текущий WIP L2 в `AutoMergeService.java` ошибочно считают, что `isMainCiRecoveryPr(githubPr, task)` возвращает `true` для нарезанных задач — в бою он возвращает **`false`**.
+
+### Факты
+- В `03:54:23Z` воркер `eaba3d8c` открыл PR `#1342` (`6a8f831f`, title `"feat: Test Coverage (81ae6be6)"`), консолидировавший все 4 группы коллизий Flyway (`15 → 4` файла); `Backend Verification = success` (run `47031213106`, job `143996241190`), ревьюер одобрил PR (`03:58:14Z`).
+- В **`03:59:26.115Z`** `AutoMergeService` закрыл зелёный PR `#1342` без слияния с `REJECTED_QUINEAN_CORE_VIOLATION` (`BARCAN-TAG-06` меняет `*migration*`).
+- До `#1342` 4 из 5 попыток `MAIN_CI_RECOVERY` (`2474a8d1`, `b14299de`, `77bc4f85`, `0dccd11a`, `03:38–03:46Z`) падали на draft #3 с `SCOPE_INSUFFICIENT`, так как `sovereign_host_bridge.py` (`PID 451226`, запущен `Dec 02` без рестарта) вырезал середину промпта `[95000:-12000]` (`...[middle truncated to fit Linux MAX_ARG_STRLEN 128KB]...`, journal `03:41:16Z`, `03:44:38Z`), а в БД накопилось `78` дублей recovery-задач. Диск `/` = `72%`.
+
+### Корень
+Обрыв родословной `MAIN_CI_RECOVERY` при компиляции срезов (`D010`):
+1. `ContinuousOrchestrationService.recoverFailingMainCi` (`:1183-1184`) создаёт `W_root` с `sourceRoleTag = "BARCAN-TAG-06"` и `tocConstraintRef = "MAIN_CI_RECOVERY"`.
+2. `ProjectFlowService.buildTaskGraphForOneEpic` (`:3209-3228`) создаёт дочерний `W_slice` (`originWishlistId = W_root.id`), но `compileSliceMetadata` (`TechnicalLeadCompiler.java:460`) **перезатирает `W_slice.tocConstraintRef`** ответом LLM (`"TOC-CONSTRAINT-DECOMPOSITION"`), а `TechnicalLeadCompiler.createTaskFromWishlist` (`:713`) ставит `task.sourceWishlistId = W_slice.id` без `payload.toc_constraint_ref`.
+3. Поэтому `AutoMergeService.isMainCiRecoveryPr` (`:1392-1405`), читая только `W_slice` без проверки `W_slice.originWishlistId`, возвращает **`false`**! Даже с текущим WIP `WO #60-C` следующий зелёный PR снова упадёт на `judgeQuineanEpistemicBoundary` (`:2800`), а затем на `:1350` (`only MAIN_CI_RECOVERY PRs allowed`) и `:1364`, при этом `:1336` не сбросит `mainHealthCircuitBreaker` на зелёном PR, а `ContinuousOrchestrationService.isMainCiRecoveryTask` (`:1310`) продолжит плодить дубли.
+4. Сопряжённый отказ доставки контекста: `sovereign_host_bridge.py:398-402,420-423` режет `argv`-промпты `>110KB` посередине `Dennett Dynamic Scope Expansion`, а `GitHubPullRequestService.buildFlywayCollisionBrief` (`:797`) ищет тесты только по `fileName` без префикса версии `entry.getKey()`, пропуская `MeasurementStorageMigrationTest.java`.
+
+### L1
+Не ломать текущий такт L2 (`WO #60-C`). Сразу после него **не ставить `AUDIT_READY`**, если `main` красный, и выдать **P0 WO #61** на восстановление родословной `W_root → W_slice → Task` и снятие `110KB`-обрезки в `eneik-sovereign-bridge`.
+
+### L2 (P0 WO #61 — родословная `MAIN_CI_RECOVERY` через `W_slice` и промпт через `stdin`)
+1. **Родословная и слияние (`ProjectFlowService:3198-3235`, `TechnicalLeadCompiler:713`, `ContinuousOrchestrationService:1126-1135,1183,1306-1328`, `AutoMergeService:1336,1392-1406,2796-2805`):** при `"MAIN_CI_RECOVERY".equals(wishlist.getTocConstraintRef())` сохранять `"MAIN_CI_RECOVERY"` в `W_slice.tocConstraintRef` и штамповать `payload.toc_constraint_ref = "MAIN_CI_RECOVERY"` в `TaskEntity`; при `collisionBrief` ставить `sourceRoleTag = "BARCAN-TAG-08"`; в `AutoMergeService.isMainCiRecoveryPr` и `ContinuousOrchestrationService.isMainCiRecoveryTask` проверять как `sourceWishlist`, так и `sourceWishlist.getOriginWishlistId()`; в `executeMerge` (`:1336`) вызывать `mainHealthCircuitBreaker.invalidate(project)` для любого слитого `MAIN_CI_RECOVERY` PR.
+2. **Доставка промпта без `MAX_ARG_STRLEN` (`scripts/sovereign_host_bridge.py:398-496`, `GitHubPullRequestService:797`):** удалить обрезку `110KB` (`:398-402`), передавать `{"event":"user","message":{"content":prompt}}` в `stdin` `agy --model <m> --input-format stream-json --output-format stream-json` и **выполнить `systemctl restart eneik-sovereign-bridge.service`**; в `buildFlywayCollisionBrief` матчить тесты по `fileName` или префиксу версии `entry.getKey()`.
+3. **Заслон-тест фабрики:** интеграционный тест `W_root(MAIN_CI_RECOVERY, BARCAN-TAG-06) -> buildTaskGraphFromSlices -> W_slice(tocConstraintRef перезаписан LLM в slice) -> TaskEntity(title="feat: Test Coverage")` обязан давать `isMainCiRecoveryPr == true` и `rejectByFactoryPokaYoke == false` на diff с `db/migration/*.sql`.
+4. **Критерий готовности по продукту:** `MAIN_CI_RECOVERY` PR проходит `Backend Verification = success`, реально вливается в `main` `eneikdru/eneik-factory-v2`, и check-run ветки `main` становится `success` (`0` коллизий Flyway).
+
+### Эстетик
+Отклонять (`AESTHETIC_REVISE`) закрытие `WO #60-C`/`WO #61` без ссылки на **слитый** recovery-PR и зелёный check-run ветки `main` в `eneikdru/eneik-factory-v2`.
