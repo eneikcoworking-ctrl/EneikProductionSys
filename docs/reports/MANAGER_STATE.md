@@ -1,4 +1,11 @@
-# STATUS: ACTIVE_AUTONOMOUS_WORK_ORDER — Приёмка кода WO #60-C / Наряд P0 WO #61 (2026-12-03 04:12 UTC)
+# STATUS: OPERATOR_HOLD — ФАБРИКА И РЕЛЕ ОСТАНОВЛЕНЫ ОПЕРАТОРОМ (2026-12-03 10:11 UTC)
+
+> **ПРИКАЗ ОПЕРАТОРА:** «Остановить всю фабрику и реле пока ждём лимиты Джемини».
+> Исполнено: `eneik-autonomous-factory.service` = `inactive/disabled`; таймеры `eneik-l1-patrol`, `eneik-operator-review`, `crie-dialogue-analyzer`, `site-engineer`, `aesthetic-master`, `spark-engine` = `inactive/disabled`; живой такт L2 `WO #61` (`PID 1462534`) убит вместе с Maven-контейнером. WIP сохранён: `/root/wip_backups/wip_l2_wo61_20261203_1012Z.patch` + `git stash` (`WIP L2 WO61 stopped by operator`).
+> **НИКАКИХ тактов L1/L2 не запускать.** Ни один наряд не закрывать. Возобновление — только по новой директиве Оператора (после сброса лимитов Gemini или явного решения продолжить на Claude). Продуктовые контейнеры `eneikproductionsys-*` работают (`:8080/actuator/health` = `200 ok`).
+> Чтобы выйти из паузы: `systemctl enable --now eneik-autonomous-factory.service` + `systemctl enable --now eneik-l1-patrol.timer` (и остальные таймеры по решению Оператора), затем `git stash pop` для восстановления WIP.
+
+## ИСТОРИЯ: ACTIVE_AUTONOMOUS_WORK_ORDER — Приёмка кода WO #60-C / Наряд P0 WO #61 (2026-12-03 04:12 UTC)
 
 > **STANDBY СНЯТ.** Запрещено выставлять `STATUS: AUDIT_READY` до `PROXY_LEAK_COUNT: 0` в `backend` **И** реально слитого `MAIN_CI_RECOVERY` PR + зелёного `main` CI `eneikdru/eneik-factory-v2` (`0` коллизий Flyway).
 

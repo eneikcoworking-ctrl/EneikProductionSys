@@ -388,3 +388,13 @@
 
 ### Эстетик
 Отклонять (`AESTHETIC_REVISE`) закрытие `WO #60-C`/`WO #61` без ссылки на **слитый** recovery-PR и зелёный check-run ветки `main` в `eneikdru/eneik-factory-v2`.
+
+## [2026-12-03 10:11:03 UTC] ДИРЕКТИВА ОПЕРАТОРА (Дмитрий Ефремов) -> L1/L2
+**Текст:** Остановить всю фабрику и реле пока ждём лимиты Джемини.
+**Исполнено L1 (немедленно, один проход):**
+- `eneik-autonomous-factory.service` — `stop` + `disable` (автостарт снят).
+- Таймеры `stop` + `disable`: `eneik-l1-patrol.timer`, `eneik-operator-review.timer`, `crie-dialogue-analyzer.timer`, `site-engineer.timer`, `aesthetic-master.timer`, `spark-engine.timer`.
+- Убит живой такт L2 `WO #61` (`remotecli`, Claude Sonnet 5.5, `PID 1462534`) вместе с дочерним Docker Maven (`maven:3.9.9-eclipse-temurin-21`).
+- Незакоммиченный WIP такта L2 сохранён: патч `/root/wip_backups/wip_l2_wo61_20261203_1012Z.patch` + `git stash` ("WIP L2 WO61 stopped by operator").
+- Продукт НЕ останавливался (по умолчанию): `backend :8080/actuator/health` = `200 ok`, контейнеры `eneikproductionsys-*` живы. Остановка продуктовых контейнеров — только по явной отдельной команде Оператора.
+**Условие возобновления:** отдельная директива Оператора после восстановления лимитов Gemini (или решение продолжать на Claude).
