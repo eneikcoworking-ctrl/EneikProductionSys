@@ -3981,31 +3981,37 @@ public class ProjectFlowService {
     private boolean dispatchToGeneralPool(TaskEntity task, java.util.Set<String> excludedAccountNames, String mode, String exactAccountName) {
         String excludedNamesCsv = excludedAccountNames.isEmpty() ? null : String.join(",", excludedAccountNames);
         String failedAccountName = null;
-        int maxAttempts = exactAccountName != null ? 1 : 3;
+        String targetExactAccount = exactAccountName;
+        boolean fellBackFromPinned = false;
+        int maxAttempts = exactAccountName != null ? 4 : 3;
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             String excludedForThisAttempt = failedAccountName;
+            String currentExactAccount = targetExactAccount;
             Optional<AccountEntity> accountOpt = self.claimAccountForTask(task.getId(), () ->
-                    exactAccountName != null
+                    currentExactAccount != null
                             ? accountRepository.lockAccountByNameWithCapacity(
-                                    exactAccountName, maxConcurrentJulesSessionsPerAccount)
+                                    currentExactAccount, maxConcurrentJulesSessionsPerAccount)
                             : accountRepository.lockNextJulesAccountWithCapacity(
-                                    task.getProject().getId(),
-                                    task.getRole().getTag(),
+                                    task.getProject() != null ? task.getProject().getId() : null,
+                                    task.getRole() != null ? task.getRole().getTag() : null,
                                     maxConcurrentJulesSessionsPerAccount,
                                     excludedForThisAttempt,
                                     maxDailySessionsPerAccount,
                                     excludedNamesCsv
                             ));
             if (accountOpt.isEmpty()) {
-                if (exactAccountName != null) {
+                if (currentExactAccount != null) {
                     NamedAccountAdmissionDecision decision = evaluateNamedAccountAdmissionDecision(
-                            accountOpt, exactAccountName, task.getId(), maxConcurrentJulesSessionsPerAccount);
-                    log.warn(decision.logMessage());
+                            accountOpt, currentExactAccount, task.getId(), maxConcurrentJulesSessionsPerAccount);
+                    log.warn("{} — falling back to eligible general pool", decision.logMessage());
                     if (!decision.dispatchStatus().equals(task.getJulesDispatchStatus())) {
                         task.setJulesDispatchStatus(decision.dispatchStatus());
                         taskRepository.save(task);
                     }
-                    return false;
+                    targetExactAccount = null;
+                    failedAccountName = currentExactAccount;
+                    fellBackFromPinned = true;
+                    continue;
                 }
                 GeneralPoolAdmissionDecision decision = evaluateGeneralPoolAdmissionDecision(
                         accountOpt,
@@ -4018,7 +4024,7 @@ public class ProjectFlowService {
                         maxDailySessionsPerAccount
                 );
                 log.warn(decision.logMessage());
-                if (!decision.dispatchStatus().equals(task.getJulesDispatchStatus())) {
+                if (!fellBackFromPinned && !decision.dispatchStatus().equals(task.getJulesDispatchStatus())) {
                     task.setJulesDispatchStatus(decision.dispatchStatus());
                     taskRepository.save(task);
                 }
@@ -4043,7 +4049,7 @@ public class ProjectFlowService {
                         return false;
                     }
                     claimService.releaseClaimToQueue(savedTask.getId(), dispatch.reason());
-                    if (exactAccountName != null) {
+                    if (currentExactAccount != null) {
                         long refusals = claimService.refusedSessionCreations(savedTask.getId());
                         long budget = claimService.dispatchAttemptBudget();
                         log.warn("Failed to dispatch compiler task {} to account {} (attempt {}/{} against budget {}): {}",

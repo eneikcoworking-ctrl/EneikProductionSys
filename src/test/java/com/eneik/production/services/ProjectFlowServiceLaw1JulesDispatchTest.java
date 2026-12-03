@@ -168,6 +168,48 @@ class ProjectFlowServiceLaw1JulesDispatchTest {
     }
 
     @Test
+    void compilerDispatchFallsBackToEligibleGeneralPoolWhenPinnedAccountIsDailyLimited() {
+        TaskEntity compilerTask = new TaskEntity();
+        compilerTask.setId(UUID.randomUUID());
+        compilerTask.setProject(project);
+        RoleEntity role = new RoleEntity();
+        role.setTag("BARCAN-TAG-09");
+        compilerTask.setRole(role);
+        compilerTask.setStatus(TaskStatus.queued);
+
+        AccountEntity pinnedRestingAccount = new AccountEntity();
+        pinnedRestingAccount.setId(UUID.randomUUID());
+        pinnedRestingAccount.setName("eneikdru");
+        pinnedRestingAccount.setEnabled(true);
+        pinnedRestingAccount.setStatus(com.eneik.production.models.persistence.AccountStatus.daily_limited);
+
+        AccountEntity fallbackAccount = new AccountEntity();
+        fallbackAccount.setId(UUID.randomUUID());
+        fallbackAccount.setName("remotecli4");
+        fallbackAccount.setEnabled(true);
+        fallbackAccount.setStatus(com.eneik.production.models.persistence.AccountStatus.idle);
+
+        when(taskRepository.findById(compilerTask.getId())).thenReturn(Optional.of(compilerTask));
+        when(accountRepository.lockAccountByNameWithCapacity(eq("eneikdru"), anyInt()))
+                .thenReturn(Optional.empty());
+        when(accountRepository.findByName("eneikdru")).thenReturn(Optional.of(pinnedRestingAccount));
+        when(accountRepository.countOpenSessions(pinnedRestingAccount.getId())).thenReturn(0);
+        when(accountRepository.lockNextJulesAccountWithCapacity(
+                eq(project.getId()), eq("BARCAN-TAG-09"), eq(3), eq("eneikdru"), eq(15), isNull()))
+                .thenReturn(Optional.of(fallbackAccount));
+        when(julesDispatchService.dispatch(any(TaskEntity.class), eq(fallbackAccount.getId())))
+                .thenReturn(new JulesDispatchResult(true, "session-fallback-1", "ok"));
+
+        boolean dispatched = ReflectionTestUtils.invokeMethod(service, "dispatchCompilerTask", compilerTask);
+
+        assertThat(dispatched).isTrue();
+        verify(accountRepository).lockAccountByNameWithCapacity("eneikdru", 3);
+        verify(accountRepository).lockNextJulesAccountWithCapacity(
+                eq(project.getId()), eq("BARCAN-TAG-09"), eq(3), eq("eneikdru"), eq(15), isNull());
+        verify(julesDispatchService).dispatch(compilerTask, fallbackAccount.getId());
+    }
+
+    @Test
     void falsificationHarness_allAccountsDisabledReportsDisabledStatusWithoutCapacityWord() {
         // Prescription 23 Falsification Barrier (NUEL_BELNAP_03_TRUTH_STATUS_TABLE / D012):
         // When all accounts are disabled, the factory reports "disabled" / "выключены",
