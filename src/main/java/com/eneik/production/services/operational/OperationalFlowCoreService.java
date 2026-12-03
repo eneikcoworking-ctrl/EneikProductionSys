@@ -4,9 +4,11 @@ import com.eneik.production.dto.operational.FlowCoreDto;
 import com.eneik.production.dto.operational.FlowSpineDto;
 import com.eneik.production.models.persistence.FlowSpineEventEntity;
 import com.eneik.production.repositories.FlowSpineEventRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -22,6 +24,8 @@ public class OperationalFlowCoreService {
 
     private final FlowSpineService flowSpineService;
     private final FlowSpineEventRepository flowSpineEventRepository;
+    @Autowired(required = false)
+    private TransactionTemplate transactionTemplate;
 
     public OperationalFlowCoreService(FlowSpineService flowSpineService,
                                       FlowSpineEventRepository flowSpineEventRepository) {
@@ -29,18 +33,21 @@ public class OperationalFlowCoreService {
         this.flowSpineEventRepository = flowSpineEventRepository;
     }
 
-    @Transactional(readOnly = true)
+    public void setTransactionTemplate(TransactionTemplate transactionTemplate) {
+        this.transactionTemplate = transactionTemplate;
+    }
+
     public FlowCoreDto build(UUID projectId) {
         return buildCore(projectId);
     }
 
-    @Transactional
     public FlowCoreDto observe(UUID projectId) {
         FlowCoreDto core = buildCore(projectId);
         if (!core.journal().currentDecisionRecorded()) {
-            saveDecisionEvent(core);
+            runInShortTransaction(() -> saveDecisionEvent(core));
+            return buildCore(projectId);
         }
-        return buildCore(projectId);
+        return core;
     }
 
     @Transactional(readOnly = true)
@@ -57,10 +64,7 @@ public class OperationalFlowCoreService {
         FlowSpineDto snapshot = flowSpineService.build(projectId);
         FlowCoreDto.Decision decision = decide(snapshot);
         FlowCoreDto.Authorization authorization = authorization(snapshot, decision);
-        FlowSpineEventEntity latestDecision = flowSpineEventRepository
-                .findTop1ByProjectIdAndModeOrderByObservedAtDesc(projectId, MODE)
-                .orElse(null);
-        long eventCount = flowSpineEventRepository.countByProjectIdAndMode(projectId, MODE);
+        JournalState journalState = readJournalState(projectId);
         return new FlowCoreDto(
                 Instant.now(),
                 MODE,
@@ -69,8 +73,37 @@ public class OperationalFlowCoreService {
                 decision,
                 authorization,
                 mathematicalContract(),
-                journal(latestDecision, decision, eventCount)
+                journal(journalState.latestDecision(), decision, journalState.eventCount())
         );
+    }
+
+    private record JournalState(FlowSpineEventEntity latestDecision, long eventCount) {
+    }
+
+    private JournalState readJournalState(UUID projectId) {
+        if (transactionTemplate != null && transactionTemplate.getTransactionManager() != null) {
+            TransactionTemplate readOnlyTx = new TransactionTemplate(transactionTemplate.getTransactionManager());
+            readOnlyTx.setReadOnly(true);
+            JournalState state = readOnlyTx.execute(status -> queryJournalState(projectId));
+            return state != null ? state : new JournalState(null, 0L);
+        }
+        return queryJournalState(projectId);
+    }
+
+    private JournalState queryJournalState(UUID projectId) {
+        FlowSpineEventEntity latestDecision = flowSpineEventRepository
+                .findTop1ByProjectIdAndModeOrderByObservedAtDesc(projectId, MODE)
+                .orElse(null);
+        long eventCount = flowSpineEventRepository.countByProjectIdAndMode(projectId, MODE);
+        return new JournalState(latestDecision, eventCount);
+    }
+
+    private void runInShortTransaction(Runnable action) {
+        if (transactionTemplate != null) {
+            transactionTemplate.executeWithoutResult(status -> action.run());
+        } else {
+            action.run();
+        }
     }
 
     private void saveDecisionEvent(FlowCoreDto core) {

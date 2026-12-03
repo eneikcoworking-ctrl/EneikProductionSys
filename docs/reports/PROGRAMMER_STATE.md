@@ -1,13 +1,14 @@
-# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-03 00:04 UTC)
+# Состояние Ведущего инженера L2 (Синхронизировано 2026-12-03 00:18 UTC)
 
-- **Закрыто — P0 WO #56 (`D002`/`D008`/`D013`, fallback закреплённого аккаунта компилятора):**
-  - `src/main/java/com/eneik/production/services/ProjectFlowService.java`: в `dispatchToGeneralPool(...)` при `exactAccountName != null` и `accountOpt.isEmpty()` (например, `daily_limited`/`resting`) после оценки `NamedAccountAdmissionDecision` и записи `julesDispatchStatus` выполняется сброс `targetExactAccount = null`, исключение `failedAccountName = currentExactAccount` и `continue` в общий пул (`lockNextJulesAccountWithCapacity` с null-безопасными `projectId`/`roleTag` и сохранением приоритета здорового `exactAccountName`). При полном отсутствии свободных аккаунтов в пуле сохраняется `decision.dispatchStatus()` закреплённого аккаунта.
-  - `src/test/java/com/eneik/production/services/ProjectFlowServiceLaw1JulesDispatchTest.java`: добавлен тест-заслон `compilerDispatchFallsBackToEligibleGeneralPoolWhenPinnedAccountIsDailyLimited` (подтверждает переключение на `remotecli4` при `daily_limited` на `eneikdru` и сохранение Law 1: строго по 1 вызову `lockAccountByNameWithCapacity` и `lockNextJulesAccountWithCapacity`).
+- **Закрыто — P0 WO #57 (`D013`/`D002`, сокращение области JDBC-транзакции в `OperationalFlowCoreService`):**
+  - `src/main/java/com/eneik/production/services/operational/OperationalFlowCoreService.java`: снята внешняя `@Transactional` с `build(UUID)` и `observe(UUID)` — `flowSpineService.build(projectId)` (включающий `ClientDeliverableReadinessService`) и чистые расчёты `decide`/`authorization` выполняются без удержания внешней JDBC-транзакции. Чтение журнала (`readJournalState`) и запись (`saveDecisionEvent`) вынесены в короткие границы `TransactionTemplate` (read-only для `readJournalState`, read-write для `saveDecisionEvent`, с fallback на прямые вызовы репозитория). В `observe(UUID)` при `currentDecisionRecorded() == true` убран повторный вызов `buildCore` и не открывается write-транзакция.
+  - `src/test/java/com/eneik/production/services/operational/OperationalFlowCoreFalsificationTest.java`: добавлены заслоны `buildAndObserveDoNotHoldOuterTransactionalAnnotation` и `buildAndObserveUseShortTransactionsStrictlyAroundJournalReadsAndWrites`.
 - **Тесты-заслоны (`100% GREEN`):**
-  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=ProjectFlowServiceLaw1JulesDispatchTest,NamedAccountAdmissionTruthTableTest,AccountSelectionFairnessTest,DennettAutonomyFalsificationTest`): **`27/27 GREEN`** (`ProjectFlowServiceLaw1JulesDispatchTest`: `5/5`, `NamedAccountAdmissionTruthTableTest`: `11/11`, `DennettAutonomyFalsificationTest`: `6/6`, `AccountSelectionFairnessTest`: `5/5`; `Failures: 0, Errors: 0, Skipped: 0`).
-- **Выкат и живое свидетельство (`2026-12-03 00:03 UTC`):**
+  - Docker Maven (`maven:3.9.9-eclipse-temurin-21`, `-m 2g`, `-Dtest=OperationalFlowCoreFalsificationTest,OperationalFlowCoreServiceTest,DennettAutonomyFalsificationTest`): **`53/53 GREEN`** (`OperationalFlowCoreFalsificationTest`: `41/41`, `OperationalFlowCoreServiceTest`: `6/6`, `DennettAutonomyFalsificationTest`: `6/6`; `Failures: 0, Errors: 0, Skipped: 0`).
+- **Выкат и живое свидетельство (`2026-12-03 00:18 UTC`):**
   - `docker compose up -d --build backend` -> `http://localhost:8080/actuator/health` = `{"status":"ok","springBootStatus":"UP"}`.
-  - `eneikdru/eneik-factory-v2`: открытых PR **`26`** (снизилось с 29), `main` CI: `CI = completed / failure` (`a5bca3d`).
+  - `GET /api/projects/a5e92846-907c-4f8a-ae55-f7f85403e7ab/flow-core` -> `HTTP/1.1 200`, в логах `eneikproductionsys-backend-1` `ProxyLeakTask` отсутствует (`NO_PROXY_LEAK_TASK`).
+  - `eneikdru/eneik-factory-v2`: открытых PR **`27`**, `main` CI: `completed / failure` (`a5bca3d`).
 - **Очередь:**
-  - [x] **P0 WO #56** — закрыт.
+  - [x] **P0 WO #57** — закрыт.
   - [ ] **Следующий такт:** ожидание приёмки L1 и нового наряда (`MANAGER_STATE.md`).

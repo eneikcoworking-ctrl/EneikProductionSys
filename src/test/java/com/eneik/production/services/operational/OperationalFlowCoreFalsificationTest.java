@@ -9,6 +9,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.util.List;
@@ -292,5 +299,79 @@ class OperationalFlowCoreFalsificationTest {
 
         // Save must NOT be called because currentDecisionRecorded() is true
         verify(mockRepo, never()).save(any(FlowSpineEventEntity.class));
+    }
+
+    @Test
+    @DisplayName("D013: build() and observe() must not hold outer @Transactional across FlowSpineService.build()")
+    void buildAndObserveDoNotHoldOuterTransactionalAnnotation() throws NoSuchMethodException {
+        assertThat(OperationalFlowCoreService.class.getMethod("build", UUID.class)
+                .isAnnotationPresent(Transactional.class)).isFalse();
+        assertThat(OperationalFlowCoreService.class.getMethod("observe", UUID.class)
+                .isAnnotationPresent(Transactional.class)).isFalse();
+    }
+
+    @Test
+    @DisplayName("D013: build() and observe() scope DB transactions strictly to journal reads and writes")
+    void buildAndObserveUseShortTransactionsStrictlyAroundJournalReadsAndWrites() {
+        FlowSpineService mockSpine = mock(FlowSpineService.class);
+        FlowSpineEventRepository mockRepo = mock(FlowSpineEventRepository.class);
+        PlatformTransactionManager txManager = mock(PlatformTransactionManager.class);
+        when(txManager.getTransaction(any())).thenAnswer(inv -> new SimpleTransactionStatus());
+
+        OperationalFlowCoreService service = new OperationalFlowCoreService(mockSpine, mockRepo);
+        service.setTransactionTemplate(new TransactionTemplate(txManager));
+
+        FlowSpineDto snapshot = buildSnapshot("active", "QUEUED", "in_progress", "", 1, 0, 0);
+        when(mockSpine.build(TEST_PROJECT_ID)).thenReturn(snapshot);
+        when(mockRepo.findTop1ByProjectIdAndModeOrderByObservedAtDesc(TEST_PROJECT_ID, OperationalFlowCoreService.MODE))
+                .thenReturn(Optional.empty());
+        when(mockRepo.countByProjectIdAndMode(TEST_PROJECT_ID, OperationalFlowCoreService.MODE))
+                .thenReturn(0L);
+
+        FlowCoreDto built = service.build(TEST_PROJECT_ID);
+
+        assertThat(built.decision().actionKey()).isNotBlank();
+        assertThat(built.journal().currentDecisionRecorded()).isFalse();
+
+        InOrder buildOrder = inOrder(mockSpine, txManager, mockRepo);
+        buildOrder.verify(mockSpine).build(TEST_PROJECT_ID);
+        ArgumentCaptor<TransactionDefinition> buildTxDef = ArgumentCaptor.forClass(TransactionDefinition.class);
+        buildOrder.verify(txManager).getTransaction(buildTxDef.capture());
+        assertThat(buildTxDef.getValue().isReadOnly()).isTrue();
+        buildOrder.verify(mockRepo).findTop1ByProjectIdAndModeOrderByObservedAtDesc(
+                TEST_PROJECT_ID, OperationalFlowCoreService.MODE);
+        buildOrder.verify(mockRepo).countByProjectIdAndMode(TEST_PROJECT_ID, OperationalFlowCoreService.MODE);
+        buildOrder.verify(txManager).commit(any(TransactionStatus.class));
+
+        // Now verify observe(): write happens in a short read-write transaction, and if already recorded, no 2nd build
+        clearInvocations(mockSpine, txManager, mockRepo);
+        FlowCoreDto observed = service.observe(TEST_PROJECT_ID);
+        assertThat(observed.decision().decisionHash()).isEqualTo(built.decision().decisionHash());
+
+        ArgumentCaptor<TransactionDefinition> observeTxDefs = ArgumentCaptor.forClass(TransactionDefinition.class);
+        verify(txManager, times(3)).getTransaction(observeTxDefs.capture());
+        assertThat(observeTxDefs.getAllValues().stream().map(TransactionDefinition::isReadOnly))
+                .containsExactly(true, false, true);
+        verify(mockRepo, times(1)).save(any(FlowSpineEventEntity.class));
+
+        // When currentDecisionRecorded() is already true, observe() does not re-build or open a write tx
+        clearInvocations(mockSpine, txManager, mockRepo);
+        FlowSpineEventEntity recorded = new FlowSpineEventEntity();
+        recorded.setId(UUID.randomUUID());
+        recorded.setObservedAt(Instant.now());
+        recorded.setDecisionHash(built.decision().decisionHash());
+        recorded.setEvidenceHash(built.decision().evidenceHash());
+        when(mockRepo.findTop1ByProjectIdAndModeOrderByObservedAtDesc(TEST_PROJECT_ID, OperationalFlowCoreService.MODE))
+                .thenReturn(Optional.of(recorded));
+        when(mockRepo.countByProjectIdAndMode(TEST_PROJECT_ID, OperationalFlowCoreService.MODE))
+                .thenReturn(1L);
+
+        FlowCoreDto alreadyRecorded = service.observe(TEST_PROJECT_ID);
+        assertThat(alreadyRecorded.journal().currentDecisionRecorded()).isTrue();
+        verify(mockSpine, times(1)).build(TEST_PROJECT_ID);
+        verify(mockRepo, never()).save(any(FlowSpineEventEntity.class));
+        ArgumentCaptor<TransactionDefinition> idempotentTxDef = ArgumentCaptor.forClass(TransactionDefinition.class);
+        verify(txManager, times(1)).getTransaction(idempotentTxDef.capture());
+        assertThat(idempotentTxDef.getValue().isReadOnly()).isTrue();
     }
 }
