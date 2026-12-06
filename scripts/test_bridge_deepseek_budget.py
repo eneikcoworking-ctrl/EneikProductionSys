@@ -88,6 +88,38 @@ class BridgeDeepSeekBudgetTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_bridge_default_provider_is_agy_first_with_deepseek_reserve(self):
+        bridge = load_module("sovereign_host_bridge_order_test", SCRIPTS_DIR / "sovereign_host_bridge.py")
+        bridge.budget_guard = self.bg
+        self.assertEqual(bridge.BRIDGE_PRIMARY_PROVIDER, "agy_first")
+        self.assertEqual(bridge.select_deepseek_models("anything", {}), ["deepseek-v4-pro", "deepseek-flash"])
+
+        server = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.SovereignBridgeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # When AGY is blocked/exhausted, bridge activates DeepSeek reserve automatically
+            with mock.patch.object(self.bg, "is_factory_paused", return_value=(False, "")), \
+                 mock.patch.object(self.bg, "can_use_agy", return_value=(False, "quota_exhausted")), \
+                 mock.patch.object(self.bg, "can_use_deepseek", return_value=(True, "ok")), \
+                 mock.patch.object(bridge, "call_deepseek_worker", return_value='{"ok": true}') as m_ds:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/execute-agy",
+                    data=json.dumps({"user": "remotecli3", "prompt": "Return JSON"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["provider"], "deepseek_reserve:deepseek-v4-pro")
+                    self.assertIn("quota_exhausted", body["fallbackReason"])
+                    m_ds.assert_called_once()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

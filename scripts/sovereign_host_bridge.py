@@ -26,7 +26,8 @@ import eneik_budget_guard as budget_guard
 HOST = "0.0.0.0"
 PORT = 8095
 DEEPSEEK_API_URL = os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/chat/completions")
-BRIDGE_PRIMARY_PROVIDER = os.environ.get("SOVEREIGN_BRIDGE_PROVIDER", "agy_only").strip().lower()
+# 2026-12-06 Operator directive: AGY Gemini subscription PRIMARY -> DeepSeek RESERVE only.
+BRIDGE_PRIMARY_PROVIDER = os.environ.get("SOVEREIGN_BRIDGE_PROVIDER", "agy_first").strip().lower()
 
 FORBIDDEN_USERS = {"remotecli", "remotecli2"}
 ALLOWED_WORKER_USERS = {f"remotecli{i}" for i in range(3, 11)} | {"root"}
@@ -137,13 +138,8 @@ def select_agy_models(raw_model, payload):
 
 
 def select_deepseek_models(raw_model, payload):
-    m = (raw_model or "").lower()
-    attempt = int(payload.get("attempt") or payload.get("retryCount") or 1)
-    escalate = bool(payload.get("escalate", False)) or attempt >= 2
-    heavy_hint = any(tok in m for tok in ("v4-pro", "pro", "argon", "carbon", "opus", "high", "compiler"))
-    if escalate or heavy_hint:
-        return ["deepseek-v4-pro", "deepseek-flash"]
-    return ["deepseek-flash", "deepseek-v4-pro"]
+    """Reserve DeepSeek cascade (used ONLY when Gemini subscription is exhausted/unavailable)."""
+    return ["deepseek-v4-pro", "deepseek-flash"]
 
 
 def call_deepseek_worker(prompt, model_name, timeout_sec=180):
@@ -348,9 +344,134 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 1. DeepSeek-first cascade (deepseek-flash -> deepseek-v4-pro) with 0% AGY quota usage
+        # 1. PRIMARY: Gemini subscription via AGY (Operator directive 2026-12-06)
+        agy_ok, agy_reason = budget_guard.can_use_agy(source="sovereign_bridge", is_worker_fallback=False)
+        agy_fail_reason = "" if agy_ok else f"agy_guard:{agy_reason}"
+        last_agy_error = ""
+        last_exit_code = 1
+        last_stdout = ""
+        last_stderr = ""
+        timed_out_last = False
+
+        if agy_ok:
+            raw_bytes = raw_prompt.encode("utf-8")
+            agy_raw_prompt = raw_prompt
+            if len(raw_bytes) > 110000:
+                head_part = raw_bytes[:95000].decode("utf-8", errors="ignore")
+                tail_part = raw_bytes[-12000:].decode("utf-8", errors="ignore")
+                agy_raw_prompt = head_part + "\n...[middle truncated to fit Linux MAX_ARG_STRLEN 128KB]...\n" + tail_part
+            prompt = no_tools_header + agy_raw_prompt + "\n\nREMINDER: DO NOT CALL ANY TOOLS. Output ONLY the raw JSON object now."
+            sandbox_dir = "/tmp/agy-worker-sandbox"
+            os.makedirs(sandbox_dir, exist_ok=True)
+            os.chmod(sandbox_dir, 0o777)
+
+            brain_base = "/root/.gemini/antigravity-cli/brain" if user == "root" else f"/home/{user}/.gemini/antigravity-cli/brain"
+            agy_cascade = select_agy_models(raw_model, payload)
+
+            for agy_model in agy_cascade:
+                attempt_start = time.time()
+                budget_guard.record_agy_call(source="sovereign_bridge", is_worker_fallback=False, model=agy_model)
+                if user == "root":
+                    cmd = ["/usr/local/bin/agy", "--model", agy_model, "-p", prompt]
+                else:
+                    bin_path = f"/home/{user}/.local/bin/agy"
+                    cmd = ["sudo", "-n", "-u", user, bin_path, "--model", agy_model, "-p", prompt]
+
+                proc_obj = None
+                try:
+                    proc_obj = subprocess.Popen(
+                        cmd,
+                        cwd=sandbox_dir,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        start_new_session=True
+                    )
+
+                    captured_content = None
+                    while (time.time() - attempt_start) < timeout_sec:
+                        # Check any transcript_full.jsonl modified after attempt_start whose last step is DONE PLANNER_RESPONSE
+                        if os.path.exists(brain_base):
+                            for b_id in os.listdir(brain_base):
+                                tf_path = os.path.join(brain_base, b_id, ".system_generated", "logs", "transcript_full.jsonl")
+                                if os.path.exists(tf_path) and os.path.getmtime(tf_path) >= attempt_start:
+                                    try:
+                                        with open(tf_path, "r", encoding="utf-8") as tf:
+                                            lines = [ln.strip() for ln in tf if ln.strip()]
+                                        if lines:
+                                            last_obj = json.loads(lines[-1])
+                                            if (last_obj.get("type") == "PLANNER_RESPONSE"
+                                                    and last_obj.get("status") == "DONE"
+                                                    and not last_obj.get("tool_calls")):
+                                                content = last_obj.get("content", "")
+                                                if content and content.strip():
+                                                    captured_content = content
+                                    except Exception:
+                                        pass
+                        if captured_content:
+                            break
+                        if proc_obj.poll() is not None:
+                            break
+                        time.sleep(0.5)
+
+                    if captured_content:
+                        try:
+                            os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
+                        except Exception:
+                            pass
+                        duration_ms = int((time.time() - start_time) * 1000)
+                        sys.stderr.write(f"[SovereignBridge] Fast-path transcript capture for {user} ({agy_model}) in {duration_ms}ms ({len(captured_content)} chars)\n")
+                        self._send_json(200, {
+                            "exitCode": 0,
+                            "stdout": captured_content,
+                            "stderr": "",
+                            "durationMs": duration_ms,
+                            "provider": f"agy:{agy_model}",
+                        })
+                        return
+
+                    if proc_obj.poll() is not None:
+                        stdout_str, stderr_str = proc_obj.communicate(timeout=5)
+                        if proc_obj.returncode == 0 and stdout_str and stdout_str.strip():
+                            duration_ms = int((time.time() - start_time) * 1000)
+                            self._send_json(200, {
+                                "exitCode": 0,
+                                "stdout": stdout_str,
+                                "stderr": stderr_str,
+                                "durationMs": duration_ms,
+                                "provider": f"agy:{agy_model}",
+                            })
+                            return
+                        last_exit_code = proc_obj.returncode
+                        last_stdout = stdout_str or ""
+                        last_stderr = stderr_str or ""
+                        last_agy_error = f"{agy_model} exit={proc_obj.returncode}: {(stderr_str or stdout_str or '')[:200]}"
+                        sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} failed for {user}: {last_agy_error}\n")
+                        continue
+
+                    # Timed out
+                    try:
+                        os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
+                    except Exception:
+                        pass
+                    timed_out_last = True
+                    last_agy_error = f"{agy_model} timed out after {timeout_sec}s"
+                    sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} timed out for {user}\n")
+                except Exception as e:
+                    if proc_obj is not None:
+                        try:
+                            os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
+                        except Exception:
+                            pass
+                    last_agy_error = f"{agy_model} exception: {e}"
+                    sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} error: {e}\n")
+            agy_fail_reason = last_agy_error or "agy_cascade_failed"
+
+        # 2. RESERVE: DeepSeek ONLY when AGY Gemini subscription is exhausted or failed
         deepseek_fail_reason = ""
         if BRIDGE_PRIMARY_PROVIDER != "agy_only":
+            sys.stderr.write(f"[SovereignBridge] AGY unavailable ({agy_fail_reason}), activating DeepSeek reserve...\n")
             ds_ok, ds_reason = budget_guard.can_use_deepseek(estimated_tokens=32_000)
             if ds_ok:
                 ds_prompt = no_tools_header + raw_prompt + "\n\nREMINDER: Output ONLY the raw JSON object now."
@@ -360,31 +481,30 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                         if ds_content and ds_content.strip():
                             duration_ms = int((time.time() - start_time) * 1000)
                             sys.stderr.write(
-                                f"[SovereignBridge] DeepSeek ({ds_model}) succeeded for {user} in {duration_ms}ms ({len(ds_content)} chars)\n"
+                                f"[SovereignBridge] DeepSeek reserve ({ds_model}) succeeded for {user} in {duration_ms}ms ({len(ds_content)} chars)\n"
                             )
                             self._send_json(200, {
                                 "exitCode": 0,
                                 "stdout": ds_content,
                                 "stderr": "",
                                 "durationMs": duration_ms,
-                                "provider": f"deepseek:{ds_model}",
+                                "provider": f"deepseek_reserve:{ds_model}",
+                                "fallbackReason": agy_fail_reason,
                             })
                             return
                     except Exception as ds_exc:
                         deepseek_fail_reason = str(ds_exc)
-                        sys.stderr.write(f"[SovereignBridge] DeepSeek ({ds_model}) failed: {deepseek_fail_reason[:200]}\n")
+                        sys.stderr.write(f"[SovereignBridge] DeepSeek reserve ({ds_model}) failed: {deepseek_fail_reason[:200]}\n")
                         still_ok, _ = budget_guard.can_use_deepseek(estimated_tokens=32_000, check_remote_balance=False)
                         if not still_ok:
                             break
             else:
                 deepseek_fail_reason = ds_reason
-                sys.stderr.write(f"[SovereignBridge] DeepSeek unavailable ({ds_reason}), activating bounded AGY reserve...\n")
+                sys.stderr.write(f"[SovereignBridge] DeepSeek reserve unavailable ({ds_reason})\n")
 
-        # 2. Bounded AGY Reserve (when DeepSeek balance runs out or fails)
-        agy_ok, agy_reason = budget_guard.can_use_agy(source="sovereign_bridge", is_worker_fallback=True)
+        duration_ms = int((time.time() - start_time) * 1000)
         if not agy_ok:
-            duration_ms = int((time.time() - start_time) * 1000)
-            err_msg = f"Both DeepSeek ({deepseek_fail_reason or 'disabled'}) and AGY reserve ({agy_reason}) exhausted"
+            err_msg = f"Both AGY Gemini primary ({agy_fail_reason}) and DeepSeek reserve ({deepseek_fail_reason or 'disabled'}) exhausted"
             sys.stderr.write(f"[SovereignBridge] 429 BUDGET_EXHAUSTED: {err_msg}\n")
             self._send_json(429, {
                 "exitCode": 1,
@@ -394,137 +514,18 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                 "provider": "exhausted",
             })
             return
-
-        raw_bytes = raw_prompt.encode("utf-8")
-        if len(raw_bytes) > 110000:
-            head_part = raw_bytes[:95000].decode("utf-8", errors="ignore")
-            tail_part = raw_bytes[-12000:].decode("utf-8", errors="ignore")
-            raw_prompt = head_part + "\n...[middle truncated to fit Linux MAX_ARG_STRLEN 128KB]...\n" + tail_part
-        prompt = no_tools_header + raw_prompt + "\n\nREMINDER: DO NOT CALL ANY TOOLS. Output ONLY the raw JSON object now."
-        sandbox_dir = "/tmp/agy-worker-sandbox"
-        os.makedirs(sandbox_dir, exist_ok=True)
-        os.chmod(sandbox_dir, 0o777)
-
-        brain_base = "/root/.gemini/antigravity-cli/brain" if user == "root" else f"/home/{user}/.gemini/antigravity-cli/brain"
-        agy_cascade = select_agy_models(raw_model, payload)
-        last_agy_error = ""
-        last_exit_code = 1
-        last_stdout = ""
-        last_stderr = ""
-        timed_out_last = False
-
-        for agy_model in agy_cascade:
-            attempt_start = time.time()
-            budget_guard.record_agy_call(source="sovereign_bridge", is_worker_fallback=True, model=agy_model)
-            if user == "root":
-                cmd = ["/usr/local/bin/agy", "--model", agy_model, "-p", prompt]
-            else:
-                bin_path = f"/home/{user}/.local/bin/agy"
-                cmd = ["sudo", "-n", "-u", user, bin_path, "--model", agy_model, "-p", prompt]
-
-            proc_obj = None
-            try:
-                proc_obj = subprocess.Popen(
-                    cmd,
-                    cwd=sandbox_dir,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    start_new_session=True
-                )
-
-                captured_content = None
-                while (time.time() - attempt_start) < timeout_sec:
-                    # Check any transcript_full.jsonl modified after attempt_start whose last step is DONE PLANNER_RESPONSE
-                    if os.path.exists(brain_base):
-                        for b_id in os.listdir(brain_base):
-                            tf_path = os.path.join(brain_base, b_id, ".system_generated", "logs", "transcript_full.jsonl")
-                            if os.path.exists(tf_path) and os.path.getmtime(tf_path) >= attempt_start:
-                                try:
-                                    with open(tf_path, "r", encoding="utf-8") as tf:
-                                        lines = [ln.strip() for ln in tf if ln.strip()]
-                                    if lines:
-                                        last_obj = json.loads(lines[-1])
-                                        if (last_obj.get("type") == "PLANNER_RESPONSE"
-                                                and last_obj.get("status") == "DONE"
-                                                and not last_obj.get("tool_calls")):
-                                            content = last_obj.get("content", "")
-                                            if content and content.strip():
-                                                captured_content = content
-                                except Exception:
-                                    pass
-                    if captured_content:
-                        break
-                    if proc_obj.poll() is not None:
-                        break
-                    time.sleep(0.5)
-
-                if captured_content:
-                    try:
-                        os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-                    except Exception:
-                        pass
-                    duration_ms = int((time.time() - start_time) * 1000)
-                    sys.stderr.write(f"[SovereignBridge] Fast-path transcript capture for {user} ({agy_model}) in {duration_ms}ms ({len(captured_content)} chars)\n")
-                    self._send_json(200, {
-                        "exitCode": 0,
-                        "stdout": captured_content,
-                        "stderr": "",
-                        "durationMs": duration_ms,
-                        "provider": f"agy:{agy_model}",
-                    })
-                    return
-
-                if proc_obj.poll() is not None:
-                    stdout_str, stderr_str = proc_obj.communicate(timeout=5)
-                    if proc_obj.returncode == 0 and stdout_str and stdout_str.strip():
-                        duration_ms = int((time.time() - start_time) * 1000)
-                        self._send_json(200, {
-                            "exitCode": 0,
-                            "stdout": stdout_str,
-                            "stderr": stderr_str,
-                            "durationMs": duration_ms,
-                            "provider": f"agy:{agy_model}",
-                        })
-                        return
-                    last_exit_code = proc_obj.returncode
-                    last_stdout = stdout_str or ""
-                    last_stderr = stderr_str or ""
-                    last_agy_error = f"{agy_model} exit={proc_obj.returncode}: {(stderr_str or stdout_str or '')[:200]}"
-                    sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} failed for {user}: {last_agy_error}\n")
-                    continue
-
-                # Timed out
-                try:
-                    os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-                except Exception:
-                    pass
-                timed_out_last = True
-                last_agy_error = f"{agy_model} timed out after {timeout_sec}s"
-                sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} timed out for {user}\n")
-            except Exception as e:
-                if proc_obj is not None:
-                    try:
-                        os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-                    except Exception:
-                        pass
-                last_agy_error = f"{agy_model} exception: {e}"
-                sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} error: {e}\n")
-
-        duration_ms = int((time.time() - start_time) * 1000)
         if timed_out_last and not last_stderr:
             self._send_json(504, {
                 "exitCode": 124,
                 "stdout": "",
-                "stderr": last_agy_error or f"Command timed out after {timeout_sec}s",
+                "stderr": f"{last_agy_error}; deepseek_reserve={deepseek_fail_reason}",
                 "durationMs": duration_ms,
             })
             return
         self._send_json(200, {
             "exitCode": last_exit_code or 1,
             "stdout": last_stdout,
-            "stderr": last_stderr or last_agy_error,
+            "stderr": last_stderr or f"{last_agy_error}; deepseek_reserve={deepseek_fail_reason}",
             "durationMs": duration_ms,
         })
 
