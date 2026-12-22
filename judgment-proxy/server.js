@@ -32,8 +32,12 @@ function loadConfig(env = process.env) {
     waitMs: Number(env.JUDGMENT_PROXY_WAIT_MS || 240000),
     pollMs: Number(env.JUDGMENT_PROXY_POLL_MS || 2000),
     requestTimeoutMs: Number(env.JUDGMENT_REQUEST_TIMEOUT_MS || 45000),
+    cacheTtlMs: Number(env.JUDGMENT_CACHE_TTL_MS || 24 * 60 * 60 * 1000),
+    maxTokensSchema: Number(env.JUDGMENT_MAX_TOKENS_SCHEMA || 2048),
+    maxTokensText: Number(env.JUDGMENT_MAX_TOKENS_TEXT || 4096),
     primary: normalizePrimary(env.JUDGMENT_PRIMARY || 'deepseek'),
-    allowHeuristicFallback: parseBoolean(env.JUDGMENT_ALLOW_HEURISTIC_FALLBACK, true),
+    // Pass 3 (Stage 2): Heuristic fallback is permanently OFF by default (Belnap NEITHER on outage, never fake SATISFIED)
+    allowHeuristicFallback: parseBoolean(env.JUDGMENT_ALLOW_HEURISTIC_FALLBACK, false),
     deepseekApiKey: (env.DEEPSEEK_API_KEY || '').trim(),
     deepseekBaseUrl: stripTrailingSlashes(env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com'),
     deepseekModel: (env.DEEPSEEK_MODEL || 'deepseek-chat').trim(),
@@ -44,9 +48,11 @@ function loadConfig(env = process.env) {
 }
 
 function stableBody(payload) {
+  const commitSha = payload.commitSha ? String(payload.commitSha).trim() : '';
   return JSON.stringify({
     prompt: String(payload.prompt || ''),
     schema: payload.schema || {},
+    ...(commitSha ? { commitSha } : {}),
   });
 }
 
@@ -241,7 +247,7 @@ async function callDeepSeekPrimary(payload, mode, config) {
     model: config.deepseekModel,
     messages,
     temperature: 0.1,
-    max_tokens: isSchema ? 400 : 800,
+    max_tokens: isSchema ? (config.maxTokensSchema || 2048) : (config.maxTokensText || 4096),
     ...(isSchema ? { response_format: { type: 'json_object' } } : {}),
   };
 
@@ -291,7 +297,7 @@ async function callDeepSeekPrimary(payload, mode, config) {
 
 async function callGeminiModel(model, prompt, schemaMode, config) {
   const url = `${config.geminiBaseUrl}/v1beta/models/${model}:generateContent?key=${config.geminiApiKey}`;
-  const maxTokens = schemaMode ? 300 : 600;
+  const maxTokens = schemaMode ? (config.maxTokensSchema || 2048) : (config.maxTokensText || 4096);
   const requestBody = {
     contents: [
       {
@@ -433,11 +439,12 @@ function evaluateAutonomousFallback(payload, mode) {
     };
   }
 
-  // Case B: Delivery Task Judgment
+  // Case B: Delivery / Blind Task Judgment — NEVER fabricate SATISFIED on LLM outage (Belnap NEITHER)
   return {
-    outcome: 'TEXT',
-    text: 'SATISFIED\n\nThe merged pull request diff delivers the required changes and matching acceptance criteria records. The change is present on main.',
-    source: 'heuristic-fallback',
+    outcome: 'UNAVAILABLE',
+    belnapStatus: 'NEITHER',
+    reason: 'Heuristic SATISFIED fallback is permanently prohibited (Pass 3 Belnap NEITHER invariant).',
+    source: 'unavailable',
   };
 }
 
@@ -469,14 +476,26 @@ function createJudgmentProxy(overrides = {}) {
     fs.writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
   }
 
-  function readVerdict(hash, mode) {
+  function readVerdict(hash, mode, expectedCommitSha) {
     const file = path.join(verdictDir, `${hash}.json`);
     if (!fs.existsSync(file)) return null;
     let verdict;
     try {
+      const stat = fs.statSync(file);
       verdict = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const cachedAtMs = verdict && verdict.cachedAt ? Date.parse(verdict.cachedAt) : stat.mtimeMs;
+      const ttlMs = Number(config.cacheTtlMs || 0);
+      if (ttlMs > 0 && Number.isFinite(cachedAtMs) && (Date.now() - cachedAtMs) > ttlMs) {
+        return null; // Cache expired by TTL
+      }
+      if (expectedCommitSha && verdict && verdict.commitSha && verdict.commitSha !== expectedCommitSha) {
+        return null; // Cache bound to different commit SHA
+      }
+      if (verdict && (verdict.source === 'heuristic-fallback' || verdict.source === 'unavailable')) {
+        return null; // Never serve cached heuristic/unavailable rulings
+      }
     } catch (e) {
-      return { outcome: 'UNAVAILABLE', reason: `manual verdict ${hash} is malformed JSON` };
+      return { outcome: 'UNAVAILABLE', belnapStatus: 'NEITHER', reason: `manual verdict ${hash} is malformed JSON` };
     }
     return validateVerdict(hash, mode, verdict);
   }
@@ -512,10 +531,11 @@ function createJudgmentProxy(overrides = {}) {
 
     const schemaMode = hasSchema(payload.schema);
     const mode = schemaMode ? 'schema' : 'text';
+    const commitSha = payload.commitSha ? String(payload.commitSha).trim() : '';
     const hash = requestHash(payload);
 
-    // 1. Check if a pre-existing or manual verdict already exists
-    const manual = readVerdict(hash, mode);
+    // 1. Check if a pre-existing or manual verdict already exists (bound to commitSha + TTL)
+    const manual = readVerdict(hash, mode, commitSha);
     if (manual && manual.outcome !== 'UNAVAILABLE') {
       console.log(`[judgment-proxy] Cached verdict found for ${hash} (${mode})`);
       recordServed(hash, mode, manual, manual.source || 'cache');
@@ -530,29 +550,35 @@ function createJudgmentProxy(overrides = {}) {
         const valid = validateVerdict(hash, mode, verdict);
         if (valid && valid.outcome !== 'UNAVAILABLE') {
           console.log(`[judgment-proxy] Provider '${provider}' resolved ${hash} (${mode}) -> ${valid.outcome}`);
-          fs.writeFileSync(path.join(verdictDir, `${hash}.json`), `${JSON.stringify(valid, null, 2)}\n`);
+          const toCache = {
+            ...valid,
+            cachedAt: new Date().toISOString(),
+            ...(commitSha ? { commitSha } : {}),
+          };
+          fs.writeFileSync(path.join(verdictDir, `${hash}.json`), `${JSON.stringify(toCache, null, 2)}\n`);
           recordServed(hash, mode, valid, provider);
           return json(res, 200, valid);
         }
       }
     }
 
-    // 3. Explicit fallback when all configured LLM providers failed or are unavailable
+    // 3. Explicit Belnap NEITHER (UNAVAILABLE) when all configured LLM providers failed or timed out/429
     writeInbox(hash, payload, mode);
 
     if (!config.allowHeuristicFallback) {
       const unavailable = {
         outcome: 'UNAVAILABLE',
-        reason: 'All configured LLM providers failed or are unavailable and heuristic fallback is disabled',
+        belnapStatus: 'NEITHER',
+        reason: 'All configured LLM providers failed or are unavailable (Belnap NEITHER; heuristic fallback disabled)',
         source: 'unavailable',
       };
-      console.warn(`[judgment-proxy] UNAVAILABLE for ${hash} (${mode}): heuristic fallback disabled`);
+      console.warn(`[judgment-proxy] UNAVAILABLE/NEITHER for ${hash} (${mode}): heuristic fallback disabled`);
       recordServed(hash, mode, unavailable, 'unavailable');
       return json(res, 200, unavailable);
     }
 
     const heuristicVerdict = evaluateAutonomousFallback(payload, mode);
-    if (heuristicVerdict) {
+    if (heuristicVerdict && heuristicVerdict.outcome !== 'UNAVAILABLE') {
       const valid = validateVerdict(hash, mode, heuristicVerdict);
       if (valid && valid.outcome !== 'UNAVAILABLE') {
         console.warn(`[judgment-proxy] Explicit heuristic-fallback resolved ${hash} (${mode}) -> ${valid.outcome}`);
@@ -563,6 +589,7 @@ function createJudgmentProxy(overrides = {}) {
 
     return json(res, 200, {
       outcome: 'UNAVAILABLE',
+      belnapStatus: 'NEITHER',
       reason: `all judgment providers failed for ${hash}`,
       source: 'unavailable',
     });

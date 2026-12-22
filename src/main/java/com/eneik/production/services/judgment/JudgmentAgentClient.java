@@ -1,5 +1,6 @@
 package com.eneik.production.services.judgment;
 
+import com.eneik.production.services.worker.BelnapStatus;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -85,7 +86,7 @@ public class JudgmentAgentClient {
     private final String sidecarUrl;
 
     @Value("${judgment-agent.request-timeout-seconds:300}")
-    private int requestTimeoutSeconds;
+    private int requestTimeoutSeconds = 300;
 
     public JudgmentAgentClient(ObjectMapper objectMapper,
                                @Value("${judgment-agent.url:http://judgment-sidecar:8092}") String sidecarUrl) {
@@ -272,7 +273,7 @@ public class JudgmentAgentClient {
             body.set("schema", verdictSchema());
 
             HttpRequest request = HttpRequest.newBuilder(URI.create(sidecarUrl + "/judge"))
-                    .timeout(Duration.ofSeconds(requestTimeoutSeconds))
+                    .timeout(Duration.ofSeconds(Math.max(5, requestTimeoutSeconds)))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                     .build();
@@ -302,31 +303,62 @@ public class JudgmentAgentClient {
      * session, never as evidence against it.
      */
     public String judgeAsText(String prompt, String systemInstruction) {
+        TextJudgmentResult res = judgeBlindText(prompt, systemInstruction, null);
+        return res.belnapStatus() == BelnapStatus.TRUE ? res.text() : null;
+    }
+
+    /**
+     * Pass 3 (Stage 2): Blind text judgment bound to commitSha with explicit BelnapStatus.
+     * Any HTTP error (429/5xx), timeout, UNAVAILABLE, or heuristic-fallback returns BelnapStatus.NEITHER
+     * (fail-closed: retry/escalate, NEVER fake SATISFIED).
+     */
+    public TextJudgmentResult judgeBlindText(String prompt, String systemInstruction, String commitSha) {
         try {
             ObjectNode body = objectMapper.createObjectNode();
             body.put("prompt", withinChannel(
                     (systemInstruction == null ? "" : systemInstruction + "\n\n") + prompt));
             body.set("schema", objectMapper.createObjectNode()); // no schema: the caller parses its own format
+            if (commitSha != null && !commitSha.isBlank()) {
+                body.put("commitSha", commitSha.trim());
+            }
 
             HttpRequest request = HttpRequest.newBuilder(URI.create(sidecarUrl + "/judge"))
-                    .timeout(Duration.ofSeconds(requestTimeoutSeconds))
+                    .timeout(Duration.ofSeconds(Math.max(5, requestTimeoutSeconds)))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                     .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                log.warn("[JUDGMENT] text judgment: sidecar answered HTTP {}", response.statusCode());
-                return null;
+                log.warn("[JUDGMENT] blind text judgment: sidecar answered HTTP {} -> Belnap NEITHER", response.statusCode());
+                return TextJudgmentResult.neither("sidecar HTTP " + response.statusCode(), "http_error");
             }
             JsonNode root = objectMapper.readTree(response.body());
-            if (!"TEXT".equals(root.path("outcome").asText(""))) {
-                log.warn("[JUDGMENT] text judgment: {} - {}", root.path("outcome").asText(""), root.path("reason").asText(""));
-                return null;
+            String outcome = root.path("outcome").asText("");
+            String source = root.path("source").asText("unknown");
+            String reason = root.path("reason").asText("");
+            if ("heuristic-fallback".equalsIgnoreCase(source)) {
+                log.warn("[JUDGMENT] rejecting heuristic-fallback verdict -> Belnap NEITHER");
+                return TextJudgmentResult.neither("heuristic-fallback prohibited", source);
             }
-            return root.path("text").asText("");
+            if (!"TEXT".equals(outcome)) {
+                log.warn("[JUDGMENT] blind text judgment: {} - {} -> Belnap NEITHER", outcome, reason);
+                return TextJudgmentResult.neither(reason.isBlank() ? outcome : reason, source);
+            }
+            String text = root.path("text").asText("");
+            if (text.isBlank()) {
+                return TextJudgmentResult.neither("empty text from judgment-proxy", source);
+            }
+            return new TextJudgmentResult(BelnapStatus.TRUE, text, source, "");
         } catch (Exception e) {
-            log.warn("[JUDGMENT] text judgment failed: {}", e.getMessage());
-            return null;
+            log.warn("[JUDGMENT] blind text judgment failed ({}) -> Belnap NEITHER", e.getMessage());
+            return TextJudgmentResult.neither("judgment-proxy error: " + e.getMessage(), "exception");
+        }
+    }
+
+    public record TextJudgmentResult(BelnapStatus belnapStatus, String text, String source, String reason) {
+        public static TextJudgmentResult neither(String reason, String source) {
+            return new TextJudgmentResult(BelnapStatus.NEITHER, "", source == null ? "unavailable" : source,
+                    reason == null ? "unavailable" : reason);
         }
     }
 
@@ -419,6 +451,14 @@ public class JudgmentAgentClient {
 
         public boolean isRuling() {
             return outcome == Outcome.FINDING || outcome == Outcome.ABSTAIN;
+        }
+
+        public BelnapStatus belnapStatus() {
+            return switch (outcome) {
+                case ABSTAIN -> BelnapStatus.TRUE;
+                case FINDING -> BelnapStatus.FALSE;
+                case UNAVAILABLE, UNJUDGEABLE -> BelnapStatus.NEITHER;
+            };
         }
 
         static Ruling unjudgeable(String reason) {

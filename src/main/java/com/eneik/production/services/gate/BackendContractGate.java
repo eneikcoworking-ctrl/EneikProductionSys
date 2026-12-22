@@ -44,7 +44,8 @@ public class BackendContractGate implements GateCheck {
 
     @Override
     public boolean isBuildPhaseExempt() {
-        return true;
+        // Pass 3 (Stage 2): BackendContractGate is ALWAYS enforced on real diffs — no build-phase exemption.
+        return false;
     }
 
     @Override
@@ -64,7 +65,7 @@ public class BackendContractGate implements GateCheck {
         // production code path was ever found to actually populate - reading the real unified diff
         // instead of a self-reported/always-empty list closes both problems at once).
         List<String> changedFiles = realChangedFiles(task);
-        boolean hasTestFile = changedFiles.stream().anyMatch(f -> f.endsWith("Test.java"));
+        boolean hasTestFile = changedFiles.stream().anyMatch(BackendContractGate::isTestFile);
         if (!hasTestFile) {
             failureReasons.add("missing test file (*Test.java)");
         }
@@ -99,6 +100,16 @@ public class BackendContractGate implements GateCheck {
         return gitHubPullRequestService.fetchDiffText(task.getProject(), pullNumber)
                 .map(GitHubPullRequestService::changedFilePathsFromDiff)
                 .orElse(List.of());
+    }
+
+    private static boolean isTestFile(String path) {
+        if (path == null) return false;
+        String lower = path.toLowerCase(java.util.Locale.ROOT);
+        int slash = Math.max(lower.lastIndexOf('/'), lower.lastIndexOf('\\'));
+        String name = slash >= 0 ? lower.substring(slash + 1) : lower;
+        return name.endsWith("test.java") || name.endsWith("tests.java")
+                || (name.startsWith("test_") && name.endsWith(".py")) || name.endsWith("_test.py")
+                || name.contains(".test.") || name.contains(".spec.");
     }
 
     // Same implementer-session lookup used elsewhere (JulesDispatchService.applyReviewVerdictToTask):

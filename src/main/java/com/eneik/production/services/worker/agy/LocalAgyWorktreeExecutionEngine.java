@@ -61,6 +61,12 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
     private final SovereignWorkerContextAssembler workerContextAssembler;
     @Autowired(required = false)
     private TaskRepository taskRepository;
+    @Autowired(required = false)
+    private com.eneik.production.services.verification.FactoryRecordService factoryRecordService;
+
+    public void setFactoryRecordService(com.eneik.production.services.verification.FactoryRecordService factoryRecordService) {
+        this.factoryRecordService = factoryRecordService;
+    }
 
     public LocalAgyWorktreeExecutionEngine(
             LocalAgyCliClient agyClient,
@@ -229,6 +235,12 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                 // Apply surgical patch
                 worktreeManager.applyPatches(worktreePath, response.files());
 
+                // Pass 3 (Stage 1): Capture any .eneik/records/* into Factory DB and clean worktree
+                // BEFORE Raz FileScopeEnforcer runs, eliminating the gate-vs-scope conflict permanently.
+                if (factoryRecordService != null) {
+                    factoryRecordService.captureAndCleanWorktreeRecords(worktreePath, task, sessionId);
+                }
+
                 // Epistemic Pulse: RAZ_SCOPE_VERIFIED (Deontic Gate D006)
                 try {
                     fileScopeEnforcer.enforce(worktreePath, task);
@@ -250,6 +262,9 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
 
                 if (vResult.passed()) {
                     log.info("Task {}: draft #{} passed Popperian Severe Test!", taskId, attempt);
+                    if (factoryRecordService != null && !(task != null && (task.isWishlistCompiler() || task.isCarrier()))) {
+                        factoryRecordService.recordVerificationEvidence(task, sessionId, vResult, null);
+                    }
                     session.setSevereTestPassed(Boolean.TRUE);
                     success = true;
                     break;

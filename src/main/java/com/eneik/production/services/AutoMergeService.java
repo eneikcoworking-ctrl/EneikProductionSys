@@ -143,6 +143,29 @@ public class AutoMergeService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private OperationalPolicyService operationalPolicyService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.judgment.BlindAdversarialJudgeService blindAdversarialJudgeService;
+
+    public void setBlindAdversarialJudgeService(
+            com.eneik.production.services.judgment.BlindAdversarialJudgeService blindAdversarialJudgeService) {
+        this.blindAdversarialJudgeService = blindAdversarialJudgeService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.coherence.EvidenceCoherenceService evidenceCoherenceService;
+
+    public void setEvidenceCoherenceService(
+            com.eneik.production.services.coherence.EvidenceCoherenceService evidenceCoherenceService) {
+        this.evidenceCoherenceService = evidenceCoherenceService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.verdict.VerdictGate verdictGate;
+
+    public void setVerdictGate(com.eneik.production.services.verdict.VerdictGate verdictGate) {
+        this.verdictGate = verdictGate;
+    }
+
     public AutoMergeService(PrReviewRepository prReviewRepository,
                             com.eneik.production.repositories.JulesSessionRepository julesSessionRepository,
                             com.eneik.production.repositories.TaskRepository taskRepository,
@@ -1273,6 +1296,64 @@ public class AutoMergeService {
                 } else {
                     log.warn("AutoMergeService: Refusing to merge PR {} because GitHub CI is {}: {}",
                             review.getPrUrl(), checks.status(), checks.detail());
+                    return;
+                }
+            }
+
+            // Pass 3 (Stage 2): Pre-merge blocking gates — VerdictGate (5 layers), Thagard Coherence,
+            // and Blind Adversarial Judge (Popper/Tarski/Belnap). None of these may be bypassed before main.
+            boolean isMainRepairMerge = mainRepairProject != null;
+            if (verdictGate != null && reviewTask.getProject() != null) {
+                var prohibition = verdictGate.evaluateActionProhibition(
+                        reviewTask.getProject(), "MERGE_PR", isMainRepairMerge);
+                if (prohibition.prohibited()) {
+                    review.setCiStatus("verdict_blocked");
+                    prReviewRepository.save(review);
+                    log.warn("AutoMergeService: VerdictGate BLOCKED merge of PR {}: {}",
+                            review.getPrUrl(), prohibition.explanation());
+                    return;
+                }
+            }
+
+            if (evidenceCoherenceService != null && reviewTask.getProject() != null && !isMainRepairMerge) {
+                UUID pid = reviewTask.getProject().getId();
+                boolean coherent = evidenceCoherenceService.isCoherent(pid)
+                        && (reviewTask.getFeatureId() == null
+                            || evidenceCoherenceService.isFeatureCoherent(pid, reviewTask.getFeatureId()));
+                if (!coherent) {
+                    review.setCiStatus("coherence_block");
+                    prReviewRepository.save(review);
+                    log.warn("AutoMergeService: Thagard EvidenceCoherenceService BLOCKED merge of PR {} (project={} feature={})",
+                            review.getPrUrl(), pid, reviewTask.getFeatureId());
+                    return;
+                }
+            }
+
+            if (blindAdversarialJudgeService != null) {
+                String prDiff = gitHubPullRequestService
+                        .fetchDiffText(reviewTask.getProject(), Integer.parseInt(pullRequestTarget.pullNumber()))
+                        .orElse("");
+                String headMarker = (githubPr != null && githubPr.headRef() != null && !githubPr.headRef().isBlank())
+                        ? githubPr.headRef()
+                        : "pr-" + pullRequestTarget.pullNumber();
+                String commitKey = headMarker + ":" + Integer.toHexString(prDiff.hashCode());
+                var blindDecision = blindAdversarialJudgeService.judgeBeforeMerge(
+                        reviewTask, reviewSession.getId(), commitKey, prDiff, checks.detail());
+                if (!blindDecision.permitsMerge()) {
+                    if (blindDecision.belnapStatus() == com.eneik.production.services.worker.BelnapStatus.FALSE) {
+                        review.setCiStatus("judge_refuted");
+                        review.setDiffSummary(PrReviewEntity.REJECTION_PREFIX
+                                + ": BLIND_JUDGE_REFUTED - " + blindDecision.reason());
+                        prReviewRepository.save(review);
+                        log.warn("AutoMergeService: Blind Adversarial Judge REFUTED PR {} before merge: {}",
+                                review.getPrUrl(), blindDecision.reason());
+                    } else {
+                        // Belnap NEITHER (timeout / 429 / UNAVAILABLE): fail-closed, retry/escalate, NEVER SATISFIED
+                        review.setCiStatus("judge_neither");
+                        prReviewRepository.save(review);
+                        log.warn("AutoMergeService: Blind Adversarial Judge returned Belnap {} for PR {} — blocking merge (fail-closed): {}",
+                                blindDecision.belnapStatus(), review.getPrUrl(), blindDecision.reason());
+                    }
                     return;
                 }
             }

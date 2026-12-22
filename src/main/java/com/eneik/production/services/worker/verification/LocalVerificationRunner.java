@@ -81,13 +81,17 @@ public class LocalVerificationRunner {
         log.info("Popper Severe Test D008: acquiring host verification semaphore (available: {})...",
                 HOST_VERIFICATION_SEMAPHORE.availablePermits());
 
-        // Alvin Goldman Level of Abstraction Lock (D010): Conjugated build step compiling/syncing Svelte to static/index.html
+        // Alvin Goldman Level of Abstraction Lock (D010): Strict conjugated build step compiling Svelte to static/index.html.
+        // Pass 3 (Stage 1): Broken frontend build MUST fail honestly (zero synthesizeStaticHtmlFromSvelte fake HTML).
         // Mechanism #13 (4C): Skip UI sync for projects whose UI is externally owned by aesthetic-master.
         if (isExternalUiOwned(task)) {
-            log.info("Mechanism #13 (4C): Skipping compileAndSyncFrontendToStatic for external-UI-owned project {}",
+            log.info("Mechanism #13 (4C): Skipping compileAndSyncFrontendStrict for external-UI-owned project {}",
                     task.getProject() != null ? task.getProject().getName() : "unknown");
         } else {
-            compileAndSyncFrontendToStatic(worktreePath);
+            VerificationResult frontendResult = compileAndSyncFrontendStrict(worktreePath);
+            if (!frontendResult.passed()) {
+                return frontendResult;
+            }
         }
 
         boolean acquired = false;
@@ -213,7 +217,8 @@ public class LocalVerificationRunner {
                 String targetTest = extractTargetTest(task);
                 if (targetTest != null && !targetTest.isBlank()) {
                     cmd.add("-Dtest=" + targetTest);
-                    cmd.add("-DfailIfNoTests=false");
+                    // Pass 3 (Stage 1): -DfailIfNoTests=false is FORBIDDEN (Popper D008).
+                    // If a targeted test does not exist or runs 0 tests, Maven must fail honestly.
                 }
             }
             return cmd;
@@ -223,12 +228,47 @@ public class LocalVerificationRunner {
             return List.of("npm", "test", "--", "--run");
         }
 
-        if (Files.exists(worktreePath.resolve("requirements.txt")) || Files.exists(worktreePath.resolve("pytest.ini"))) {
+        if (Files.exists(worktreePath.resolve("requirements.txt"))
+                || Files.exists(worktreePath.resolve("pytest.ini"))
+                || Files.exists(worktreePath.resolve("pyproject.toml"))) {
             return List.of("pytest", "-q");
         }
 
         // Generic fallback check
         return List.of("mvn", "test");
+    }
+
+    /**
+     * Pass 3 (Stage 1): Selects the isolated verification Docker image matching the real project stack
+     * (Java / Node / Python) instead of hardcoding maven:3.9.9-eclipse-temurin-21 for every stack.
+     */
+    public String resolveDockerImage(Path worktreePath, List<String> buildCommand) {
+        if (buildCommand != null && !buildCommand.isEmpty()) {
+            String bin = buildCommand.get(0).toLowerCase(java.util.Locale.ROOT);
+            if ("npm".equals(bin) || "npx".equals(bin) || "node".equals(bin) || "vitest".equals(bin)) {
+                return "node:20-alpine";
+            }
+            if ("pytest".equals(bin) || "python".equals(bin) || "python3".equals(bin)) {
+                return "python:3.12-slim";
+            }
+            if ("mvn".equals(bin) || "./mvnw".equals(bin)) {
+                return "maven:3.9.9-eclipse-temurin-21";
+            }
+        }
+        if (worktreePath != null) {
+            if (Files.exists(worktreePath.resolve("pom.xml"))) {
+                return "maven:3.9.9-eclipse-temurin-21";
+            }
+            if (Files.exists(worktreePath.resolve("package.json"))) {
+                return "node:20-alpine";
+            }
+            if (Files.exists(worktreePath.resolve("requirements.txt"))
+                    || Files.exists(worktreePath.resolve("pytest.ini"))
+                    || Files.exists(worktreePath.resolve("pyproject.toml"))) {
+                return "python:3.12-slim";
+            }
+        }
+        return "maven:3.9.9-eclipse-temurin-21";
     }
 
     private static boolean requiresFullMavenSuite(TaskEntity task) {
@@ -257,6 +297,7 @@ public class LocalVerificationRunner {
      */
     public VerificationResult executeInIsolatedContainer(Path worktreePath, List<String> buildCommand) {
         boolean dockerAvailable = isDockerAvailable();
+        String dockerImage = resolveDockerImage(worktreePath, buildCommand);
 
         List<String> fullCmd = new ArrayList<>();
         if (dockerAvailable) {
@@ -267,11 +308,11 @@ public class LocalVerificationRunner {
                     "--cpus=1.5",
                     "-v", worktreePath.toAbsolutePath().normalize().toString() + ":/workspace",
                     "-w", "/workspace",
-                    "maven:3.9.9-eclipse-temurin-21"
+                    dockerImage
             ));
             fullCmd.addAll(buildCommand);
         } else {
-            VerificationResult bridgeResult = tryVerifyViaHostBridge(worktreePath, buildCommand);
+            VerificationResult bridgeResult = tryVerifyViaHostBridge(worktreePath, buildCommand, dockerImage);
             if (bridgeResult != null) {
                 return bridgeResult;
             }
@@ -279,11 +320,15 @@ public class LocalVerificationRunner {
             fullCmd.addAll(buildCommand);
         }
 
-        log.info("Executing verification command: {}", fullCmd);
-        return runProcess(worktreePath, fullCmd, TIMEOUT_SECONDS);
+        log.info("Executing verification command (image={}): {}", dockerImage, fullCmd);
+        return runProcess(worktreePath, fullCmd, TIMEOUT_SECONDS, true);
     }
 
-    private boolean isNonJavaAssetOrContractScope(Path worktreePath, String rawScope) {
+    /**
+     * Pass 3 (Stage 1): Only pure documentation / license files may skip test execution.
+     * Code, .sql migrations, resources, Python, Node/TS/Svelte, HTML/CSS/JSON NEVER skip tests.
+     */
+    boolean isNonJavaAssetOrContractScope(Path worktreePath, String rawScope) {
         if (rawScope == null || rawScope.isBlank()) {
             return false;
         }
@@ -291,33 +336,24 @@ public class LocalVerificationRunner {
         if (clean.isEmpty()) {
             return false;
         }
-        boolean hasFrontendSources = worktreePath != null
-                && (Files.exists(worktreePath.resolve("package.json"))
-                || Files.exists(worktreePath.resolve("frontend/package.json"))
-                || Files.exists(worktreePath.resolve("frontend/src/App.svelte"))
-                || Files.exists(worktreePath.resolve("frontend/index.html")));
         for (String part : clean.split("[,\\r\\n]+")) {
-            String p = part.trim().toLowerCase();
+            String p = part.trim().toLowerCase(java.util.Locale.ROOT);
             if (p.isEmpty()) continue;
-            if (p.endsWith(".java") || p.endsWith("pom.xml") || p.endsWith(".gradle")
-                    || p.endsWith(".sql") || p.endsWith(".properties")
-                    || p.endsWith(".yml") || p.endsWith(".yaml")
-                    || p.contains("src/main/resources") || p.contains("src/test/resources")) {
-                return false;
-            }
-            if ((hasFrontendSources || p.endsWith(".svelte"))
-                    && (p.endsWith(".svelte") || p.endsWith(".ts") || p.endsWith(".tsx") || p.endsWith(".js") || p.endsWith(".jsx"))) {
+            // Pure documentation/license files only; every code/config/resource/SQL/frontend file triggers tests
+            boolean pureDoc = p.endsWith(".md") || p.endsWith(".txt") || p.equals("license") || p.endsWith("/license");
+            if (!pureDoc) {
                 return false;
             }
         }
         return true;
     }
 
-    private VerificationResult tryVerifyViaHostBridge(Path worktreePath, List<String> buildCommand) {
+    private VerificationResult tryVerifyViaHostBridge(Path worktreePath, List<String> buildCommand, String dockerImage) {
         try {
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
             var reqNode = mapper.createObjectNode();
             reqNode.put("worktreePath", worktreePath.toAbsolutePath().normalize().toString());
+            reqNode.put("image", dockerImage);
             var cmdArr = reqNode.putArray("command");
             for (String c : buildCommand) {
                 cmdArr.add(c);
@@ -334,14 +370,7 @@ public class LocalVerificationRunner {
                 var body = mapper.readTree(response.body());
                 int exitCode = body.path("exitCode").asInt(1);
                 String output = body.path("output").asText("");
-                if (exitCode == 0) {
-                    log.info("Popper Severe Test PASSED via Host Bridge (exit code 0)");
-                    return VerificationResult.success(output);
-                } else {
-                    String sig = DuhemQuineDetector.extractErrorSignature(output);
-                    log.warn("Popper Severe Test FAILED via Host Bridge (exit code {}): {}", exitCode, sig);
-                    return VerificationResult.failure(exitCode, output, sig);
-                }
+                return evaluateTestExecutionOutcome(exitCode, output, true);
             }
         } catch (Exception ignored) {
         }
@@ -349,6 +378,7 @@ public class LocalVerificationRunner {
     }
 
     public List<String> buildDockerCommandTokens(Path worktreePath, List<String> buildCommand) {
+        String dockerImage = resolveDockerImage(worktreePath, buildCommand);
         List<String> tokens = new ArrayList<>(Arrays.asList(
                 "docker", "run", "--rm",
                 "--memory=1200m",
@@ -356,13 +386,13 @@ public class LocalVerificationRunner {
                 "--cpus=1.5",
                 "-v", worktreePath.toAbsolutePath().normalize().toString() + ":/workspace",
                 "-w", "/workspace",
-                "maven:3.9.9-eclipse-temurin-21"
+                dockerImage
         ));
         tokens.addAll(buildCommand);
         return tokens;
     }
 
-    private VerificationResult runProcess(Path workDir, List<String> command, int timeoutSeconds) {
+    private VerificationResult runProcess(Path workDir, List<String> command, int timeoutSeconds, boolean enforceNonZeroTests) {
         StringBuilder output = new StringBuilder();
         try {
             ProcessBuilder pb = new ProcessBuilder(command)
@@ -385,19 +415,139 @@ public class LocalVerificationRunner {
                 return VerificationResult.failure(124, output.toString(), "COMMAND_TIMEOUT");
             }
 
-            int exitCode = process.exitValue();
-            if (exitCode == 0) {
-                log.info("Popper Severe Test PASSED (exit code 0)");
-                return VerificationResult.success(output.toString());
-            } else {
-                String signature = DuhemQuineDetector.extractErrorSignature(output.toString());
-                log.warn("Popper Severe Test FAILED (exit code {}): {}", exitCode, signature);
-                return VerificationResult.failure(exitCode, output.toString(), signature);
-            }
+            return evaluateTestExecutionOutcome(process.exitValue(), output.toString(), enforceNonZeroTests);
         } catch (Exception e) {
             log.error("Failed to execute verification process {}: {}", command, e.getMessage());
             return VerificationResult.failure(1, output.toString() + "\n" + e.getMessage(), "EXECUTION_EXCEPTION: " + e.getMessage());
         }
+    }
+
+    public record TestCounts(int testsRun, int testsPassed, int testsFailed, int testsSkipped) {}
+
+    /**
+     * Pass 3 (Stage 1): Deterministic parser for Surefire (Maven), pytest, and Vitest/Jest test counts.
+     */
+    public static TestCounts parseTestCounts(String output) {
+        if (output == null || output.isBlank()) {
+            return new TestCounts(0, 0, 0, 0);
+        }
+        // 1. Maven Surefire summary (prefer final Results block line, else last summary line)
+        java.util.regex.Pattern surefire = java.util.regex.Pattern.compile(
+                "Tests run:\\s*(\\d+),\\s*Failures:\\s*(\\d+),\\s*Errors:\\s*(\\d+),\\s*Skipped:\\s*(\\d+)");
+        java.util.regex.Matcher m = surefire.matcher(output);
+        boolean foundSurefire = false;
+        int sfRun = 0, sfFail = 0, sfSkip = 0;
+        int resultsIdx = output.lastIndexOf("Results:");
+        if (resultsIdx >= 0) {
+            java.util.regex.Matcher rm = surefire.matcher(output.substring(resultsIdx));
+            if (rm.find()) {
+                sfRun = Integer.parseInt(rm.group(1));
+                sfFail = Integer.parseInt(rm.group(2)) + Integer.parseInt(rm.group(3));
+                sfSkip = Integer.parseInt(rm.group(4));
+                foundSurefire = true;
+            }
+        }
+        if (!foundSurefire) {
+            while (m.find()) {
+                sfRun = Integer.parseInt(m.group(1));
+                sfFail = Integer.parseInt(m.group(2)) + Integer.parseInt(m.group(3));
+                sfSkip = Integer.parseInt(m.group(4));
+                foundSurefire = true;
+            }
+        }
+        if (foundSurefire) {
+            int passed = Math.max(0, sfRun - sfFail - sfSkip);
+            return new TestCounts(sfRun, passed, sfFail, sfSkip);
+        }
+
+        // 2. pytest summary (e.g. "5 passed, 1 failed in 0.42s" or "no tests ran in 0.01s")
+        if (output.toLowerCase(java.util.Locale.ROOT).contains("no tests ran")) {
+            return new TestCounts(0, 0, 0, 0);
+        }
+        int pyPassed = extractLastInt(output, "(\\d+)\\s+passed");
+        int pyFailed = extractLastInt(output, "(\\d+)\\s+failed") + extractLastInt(output, "(\\d+)\\s+error");
+        int pySkipped = extractLastInt(output, "(\\d+)\\s+skipped");
+        if (pyPassed > 0 || pyFailed > 0 || pySkipped > 0) {
+            return new TestCounts(pyPassed + pyFailed + pySkipped, pyPassed, pyFailed, pySkipped);
+        }
+
+        // 3. Vitest / Jest summary (e.g. "Tests: 3 passed, 3 total" or "Tests  4 passed (4)")
+        java.util.regex.Matcher vitest = java.util.regex.Pattern.compile(
+                "Tests\\s+.*?(\\d+)\\s+passed", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(output);
+        if (vitest.find()) {
+            int p = Integer.parseInt(vitest.group(1));
+            int f = extractLastInt(output, "Tests\\s+.*?(\\d+)\\s+failed");
+            return new TestCounts(p + f, p, f, 0);
+        }
+
+        return new TestCounts(0, 0, 0, 0);
+    }
+
+    private static int extractLastInt(String text, String regex) {
+        java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(regex, java.util.regex.Pattern.CASE_INSENSITIVE).matcher(text);
+        int val = 0;
+        while (matcher.find()) {
+            val = Integer.parseInt(matcher.group(1));
+        }
+        return val;
+    }
+
+    /**
+     * Pass 3 (Stage 1, Popper D008): Evaluates test runner exit code AND falsifiability (`testsRun > 0`).
+     * Exit code 0 with 0 executed tests is NEVER a PASS — it is a falsification failure (`ZERO_TESTS_EXECUTED`).
+     */
+    public VerificationResult evaluateTestExecutionOutcome(int exitCode, String output, boolean enforceNonZeroTests) {
+        TestCounts counts = parseTestCounts(output);
+        if (exitCode != 0) {
+            String signature = DuhemQuineDetector.extractErrorSignature(output);
+            log.warn("Popper Severe Test FAILED (exit code {}, testsRun={}, testsFailed={}): {}",
+                    exitCode, counts.testsRun(), counts.testsFailed(), signature);
+            return VerificationResult.failureWithCounts(exitCode, output, signature,
+                    counts.testsRun(), counts.testsPassed(), counts.testsFailed());
+        }
+        if (counts.testsFailed() > 0) {
+            return VerificationResult.failureWithCounts(1, output,
+                    "TEST_FAILURES_REPORTED: " + counts.testsFailed() + " failed",
+                    counts.testsRun(), counts.testsPassed(), counts.testsFailed());
+        }
+        if (enforceNonZeroTests && counts.testsRun() <= 0) {
+            log.warn("Popper Severe Test D008 REJECTED: exit code 0 but testsRun=0 (zero tests executed is not falsification)");
+            return VerificationResult.failureWithCounts(103, output,
+                    "ZERO_TESTS_EXECUTED: Popper D008 requires testsRun > 0; 0 tests ran is not falsification",
+                    0, 0, 0);
+        }
+        log.info("Popper Severe Test PASSED (exit code 0, testsRun={}, testsPassed={})",
+                counts.testsRun(), counts.testsPassed());
+        return VerificationResult.successWithCounts(0, output,
+                counts.testsRun(), counts.testsPassed(), counts.testsFailed(), false);
+    }
+
+    /**
+     * Pass 3 (Stage 1, Popper Red-to-Green): Verifies that after the fix, tests actually ran (`testsRun > 0`),
+     * all passed, AND either the baseline was red (failed test transitioned Red -> Green) or test coverage grew.
+     */
+    public VerificationResult verifyRedToGreen(VerificationResult beforeBaseline, VerificationResult afterFix) {
+        if (afterFix == null || !afterFix.passed() || afterFix.testsRun() <= 0 || afterFix.testsFailed() > 0) {
+            return VerificationResult.failureWithCounts(
+                    afterFix != null ? (afterFix.exitCode() == 0 ? 103 : afterFix.exitCode()) : 1,
+                    afterFix != null ? afterFix.output() : "",
+                    afterFix != null && afterFix.errorSignature() != null
+                            ? afterFix.errorSignature()
+                            : "RED_TO_GREEN_FAILED: afterFix did not pass with testsRun > 0",
+                    afterFix != null ? afterFix.testsRun() : 0,
+                    afterFix != null ? afterFix.testsPassed() : 0,
+                    afterFix != null ? afterFix.testsFailed() : 0);
+        }
+        boolean wasRed = beforeBaseline != null && (!beforeBaseline.passed() || beforeBaseline.testsFailed() > 0);
+        boolean testCountGrew = beforeBaseline == null || afterFix.testsRun() > beforeBaseline.testsRun();
+        if (!wasRed && !testCountGrew) {
+            return VerificationResult.failureWithCounts(104, afterFix.output(),
+                    "RED_TO_GREEN_NOT_DEMONSTRATED: neither a failing baseline test turned green nor did testsRun increase ("
+                            + beforeBaseline.testsRun() + " -> " + afterFix.testsRun() + ")",
+                    afterFix.testsRun(), afterFix.testsPassed(), afterFix.testsFailed());
+        }
+        return VerificationResult.successWithCounts(0, afterFix.output(),
+                afterFix.testsRun(), afterFix.testsPassed(), afterFix.testsFailed(), true);
     }
 
     private boolean isDockerAvailable() {
@@ -434,17 +584,22 @@ public class LocalVerificationRunner {
      * Synchronizes and compiles the component interface into src/main/resources/static/index.html
      * so that client runtime (:8097) always serves the authentic Svelte frontend.
      */
-    public boolean compileAndSyncFrontendToStatic(Path worktreePath) {
+    /**
+     * Pass 3 (Stage 1): Strict frontend compilation and sync.
+     * `synthesizeStaticHtmlFromSvelte` is permanently REMOVED: if a Svelte/frontend build fails
+     * or only raw uncompiled Svelte source exists without a built index.html, returns honest FAIL.
+     */
+    public VerificationResult compileAndSyncFrontendStrict(Path worktreePath) {
         if (worktreePath == null || !Files.isDirectory(worktreePath)) {
-            return false;
+            return VerificationResult.success(0, "No worktree");
         }
 
         Path appSvelte = worktreePath.resolve("frontend/src/App.svelte");
         Path frontendIndex = worktreePath.resolve("frontend/index.html");
         Path frontendPkg = worktreePath.resolve("frontend/package.json");
 
-        if (!Files.exists(appSvelte) && !Files.exists(frontendIndex)) {
-            return false;
+        if (!Files.exists(appSvelte) && !Files.exists(frontendIndex) && !Files.exists(frontendPkg)) {
+            return VerificationResult.success(0, "No frontend sources present");
         }
 
         try {
@@ -452,66 +607,98 @@ public class LocalVerificationRunner {
             Files.createDirectories(staticDir);
             Path targetIndex = staticDir.resolve("index.html");
 
-            // 1. If frontend has a package.json and npm is available, run build if needed
+            // 1. If frontend/package.json exists, npm run build MUST succeed honestly — no silent fallback.
             if (Files.exists(frontendPkg)) {
-                try {
-                    Process p = new ProcessBuilder("npm", "run", "build")
-                            .directory(worktreePath.resolve("frontend").toFile())
-                            .redirectErrorStream(true)
-                            .start();
-                    boolean done = p.waitFor(60, TimeUnit.SECONDS);
-                    if (done && p.exitValue() == 0) {
-                        Path distIndex = worktreePath.resolve("frontend/dist/index.html");
-                        if (Files.exists(distIndex)) {
-                            Files.copy(distIndex, targetIndex, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                            log.info("ELVIN_GOLDMAN_16 (D010): Compiled Svelte frontend from dist to {}", targetIndex);
-                            syncToTargetClassesIfPresent(worktreePath, targetIndex);
-                            return true;
+                StringBuilder buildOut = new StringBuilder();
+                Process p = new ProcessBuilder("npm", "run", "build")
+                        .directory(worktreePath.resolve("frontend").toFile())
+                        .redirectErrorStream(true)
+                        .start();
+                try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        buildOut.append(line).append('\n');
+                    }
+                }
+                boolean done = p.waitFor(60, TimeUnit.SECONDS);
+                if (!done) {
+                    p.destroyForcibly();
+                    return VerificationResult.failure(124, buildOut.toString(),
+                            "FRONTEND_BUILD_TIMEOUT: npm run build timed out");
+                }
+                if (p.exitValue() != 0) {
+                    return VerificationResult.failure(p.exitValue(), buildOut.toString(),
+                            "FRONTEND_BUILD_FAILED: npm run build exited with code " + p.exitValue());
+                }
+                Path distIndex = worktreePath.resolve("frontend/dist/index.html");
+                if (!Files.exists(distIndex)) {
+                    return VerificationResult.failure(105, buildOut.toString(),
+                            "FRONTEND_BUILD_MISSING_DIST: npm run build succeeded but frontend/dist/index.html is missing");
+                }
+                String distHtml = cleanseAndEnforceInstitutionalIntegrity(Files.readString(distIndex, StandardCharsets.UTF_8));
+                Files.writeString(targetIndex, distHtml, StandardCharsets.UTF_8);
+                log.info("ELVIN_GOLDMAN_16 (D010): Compiled Svelte frontend from dist to {}", targetIndex);
+                syncToTargetClassesIfPresent(worktreePath, targetIndex);
+                return VerificationResult.success(0, "Frontend compiled cleanly");
+            }
+
+            // 2. Plain HTML frontend (no package.json): copy authentic frontend/index.html if valid
+            if (Files.exists(frontendIndex)) {
+                String sourceHtml = Files.readString(frontendIndex, StandardCharsets.UTF_8);
+                if (!sourceHtml.isBlank()) {
+                    sourceHtml = cleanseAndEnforceInstitutionalIntegrity(sourceHtml);
+                    if (containsRawUncompiledSvelte(sourceHtml)) {
+                        return VerificationResult.failure(105, sourceHtml,
+                                "FRONTEND_UNCOMPILED_SVELTE: frontend/index.html contains raw uncompiled Svelte syntax");
+                    }
+                    boolean needsSync = true;
+                    if (Files.exists(targetIndex)) {
+                        String existingTarget = Files.readString(targetIndex, StandardCharsets.UTF_8);
+                        boolean targetHasLeakyBranding = existingTarget.contains("DeepSeek") || existingTarget.contains("ChatGPT");
+                        if (!targetHasLeakyBranding && existingTarget.equals(sourceHtml)) {
+                            needsSync = false;
                         }
                     }
-                } catch (Exception ignored) {
-                }
-            }
-
-            // 2. Conjugated build step: synchronize frontend bundle/transpiled index into static/index.html
-            String sourceHtml = null;
-            if (Files.exists(frontendIndex)) {
-                sourceHtml = Files.readString(frontendIndex, StandardCharsets.UTF_8);
-            }
-
-            String svelteCode = Files.exists(appSvelte) ? Files.readString(appSvelte, StandardCharsets.UTF_8) : "";
-
-            if (sourceHtml != null && !sourceHtml.isBlank()) {
-                // Mechanism #8 (D010): Domain-neutral UI purity (strip LLM model branding leaks, no client-specific hardcodes)
-                sourceHtml = cleanseAndEnforceInstitutionalIntegrity(sourceHtml);
-
-                boolean needsSync = true;
-                if (Files.exists(targetIndex)) {
-                    String existingTarget = Files.readString(targetIndex, StandardCharsets.UTF_8);
-                    boolean targetHasLeakyBranding = existingTarget.contains("DeepSeek") || existingTarget.contains("ChatGPT");
-                    if (!targetHasLeakyBranding && existingTarget.equals(sourceHtml)) {
-                        needsSync = false;
+                    if (needsSync) {
+                        Files.writeString(targetIndex, sourceHtml, StandardCharsets.UTF_8);
+                        log.info("ELVIN_GOLDMAN_16 (D010): Synchronized authentic frontend to static/index.html ({} bytes)", sourceHtml.length());
+                        syncToTargetClassesIfPresent(worktreePath, targetIndex);
                     }
+                    return VerificationResult.success(0, "Frontend index synchronized");
                 }
+            }
 
-                if (needsSync) {
-                    Files.writeString(targetIndex, sourceHtml, StandardCharsets.UTF_8);
-                    log.info("ELVIN_GOLDMAN_16 (D010): Synchronized authentic frontend to static/index.html ({} bytes)", sourceHtml.length());
-                    syncToTargetClassesIfPresent(worktreePath, targetIndex);
-                    return true;
-                }
-            } else if (!svelteCode.isBlank()) {
-                String synthesizedHtml = synthesizeStaticHtmlFromSvelte(svelteCode);
-                synthesizedHtml = cleanseAndEnforceInstitutionalIntegrity(synthesizedHtml);
-                Files.writeString(targetIndex, synthesizedHtml, StandardCharsets.UTF_8);
-                log.info("ELVIN_GOLDMAN_16 (D010): Synthesized static/index.html from App.svelte");
-                syncToTargetClassesIfPresent(worktreePath, targetIndex);
-                return true;
+            // 3. Raw App.svelte without package.json or built index.html is NEVER wrapped in fake HTML
+            if (Files.exists(appSvelte)) {
+                return VerificationResult.failure(105,
+                        "App.svelte exists without frontend/package.json or built frontend/index.html",
+                        "FRONTEND_BUILD_FAILED: uncompiled App.svelte cannot be served as static HTML (synthesizeStaticHtmlFromSvelte removed)");
             }
         } catch (Exception e) {
-            log.error("ELVIN_GOLDMAN_16 (D010): Failed to compile/sync Svelte frontend: {}", e.getMessage());
+            log.error("ELVIN_GOLDMAN_16 (D010): Failed to compile/sync frontend: {}", e.getMessage());
+            return VerificationResult.failure(105, e.getMessage(),
+                    "FRONTEND_BUILD_FAILED: " + e.getMessage());
         }
-        return false;
+        return VerificationResult.success(0, "No frontend changes");
+    }
+
+    public boolean compileAndSyncFrontendToStatic(Path worktreePath) {
+        if (worktreePath == null || !Files.isDirectory(worktreePath)) {
+            return false;
+        }
+        Path appSvelte = worktreePath.resolve("frontend/src/App.svelte");
+        Path frontendIndex = worktreePath.resolve("frontend/index.html");
+        Path frontendPkg = worktreePath.resolve("frontend/package.json");
+        if (!Files.exists(appSvelte) && !Files.exists(frontendIndex) && !Files.exists(frontendPkg)) {
+            return false;
+        }
+        return compileAndSyncFrontendStrict(worktreePath).passed();
+    }
+
+    private static boolean containsRawUncompiledSvelte(String html) {
+        if (html == null) return false;
+        return html.contains("{#if ") || html.contains("{#each ") || html.contains("on:click=")
+                || html.contains("<script lang=\"ts\">");
     }
 
     /**
@@ -581,11 +768,6 @@ public class LocalVerificationRunner {
             }
         } catch (Exception ignored) {
         }
-    }
-
-    private String synthesizeStaticHtmlFromSvelte(String svelteCode) {
-        return "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"UTF-8\">\n<title>Application</title>\n</head>\n<body>\n"
-                + "<div id=\"app\">\n" + svelteCode + "\n</div>\n</body>\n</html>";
     }
 
     /**

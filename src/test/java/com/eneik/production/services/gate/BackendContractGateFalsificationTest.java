@@ -148,10 +148,10 @@ public class BackendContractGateFalsificationTest {
     }
 
     @Test
-    @DisplayName("Falsify GateCheck Contract: Stage is IMPLEMENTATION_RESULT and build phase exempt is true")
+    @DisplayName("Falsify GateCheck Contract: Stage is IMPLEMENTATION_RESULT and build phase exempt is false (Pass 3)")
     void falsifyGateCheckContract_stageAndBuildPhaseExemptAreRigid() {
         assertEquals(GateStage.IMPLEMENTATION_RESULT, gate.stage());
-        assertTrue(gate.isBuildPhaseExempt(), "BackendContractGate is a mechanical polish gate, exempt during build phase");
+        assertFalse(gate.isBuildPhaseExempt(), "Pass 3: BackendContractGate is never exempt during build phase");
     }
 
     private void stubRealDiff(TaskEntity task, String... changedFilePaths) {

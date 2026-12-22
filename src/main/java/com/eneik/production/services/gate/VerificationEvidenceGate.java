@@ -40,6 +40,12 @@ public class VerificationEvidenceGate implements GateCheck {
     private final JulesSessionRepository julesSessionRepository;
     private final GitHubPullRequestService gitHubPullRequestService;
     private final ObjectMapper objectMapper;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.verification.FactoryRecordService factoryRecordService;
+
+    public void setFactoryRecordService(com.eneik.production.services.verification.FactoryRecordService factoryRecordService) {
+        this.factoryRecordService = factoryRecordService;
+    }
 
     public VerificationEvidenceGate(JulesSessionRepository julesSessionRepository,
                                      GitHubPullRequestService gitHubPullRequestService,
@@ -82,6 +88,37 @@ public class VerificationEvidenceGate implements GateCheck {
             return new GateResult(false, CHECK_NAME, List.of("no PR found to verify verification evidence against"));
         }
 
+        List<String> failureReasons = new ArrayList<>();
+
+        // Pass 3 (Stage 1+2): Independent verification evidence from Factory DB (deterministic LocalVerificationRunner)
+        // or GitHub CI checks. Pure worker self-attestation in `.eneik/records/qa-verification-*.json` is NEVER
+        // sufficient on its own.
+        if (factoryRecordService != null && task.getId() != null) {
+            var runnerEvidenceOpt = factoryRecordService.findLatestByTaskAndType(
+                    task.getId(), com.eneik.production.services.verification.FactoryRecordService.TYPE_VERIFICATION_RUNNER);
+            if (runnerEvidenceOpt.isPresent() && runnerEvidenceOpt.get().getPayloadJson() != null) {
+                JsonNode ev = runnerEvidenceOpt.get().getPayloadJson();
+                boolean runnerPassed = ev.path("passed").asBoolean(false);
+                int testsRun = ev.path("testsRun").asInt(0);
+                int testsFailed = ev.path("testsFailed").asInt(0);
+                if (!runnerPassed) {
+                    failureReasons.add("independent runner evidence failed (passed=false)");
+                }
+                if (testsRun < 1) {
+                    failureReasons.add("independent runner evidence reports testsRun=" + testsRun + " (must be >= 1)");
+                }
+                if (testsFailed > 0) {
+                    failureReasons.add("independent runner evidence reports testsFailed=" + testsFailed);
+                }
+                return new GateResult(failureReasons.isEmpty(), CHECK_NAME, failureReasons);
+            }
+        }
+
+        // Fallback: check real GitHub CI check-runs when Factory DB runner evidence is absent.
+        GitHubPullRequestService.PullRequestChecks ciChecks =
+                gitHubPullRequestService.pullRequestChecks(task.getProject(), pullNumber);
+        boolean independentCiGreen = ciChecks != null && ciChecks.available() && ciChecks.successful();
+
         List<String> changedFiles = gitHubPullRequestService.fetchDiffText(task.getProject(), pullNumber)
                 .map(GitHubPullRequestService::changedFilePathsFromDiff)
                 .orElse(List.of());
@@ -90,16 +127,31 @@ public class VerificationEvidenceGate implements GateCheck {
                 .orElse(null);
 
         String reportPath = verificationReportPath(task);
-        List<String> failureReasons = new ArrayList<>();
+        Optional<String> content = Optional.empty();
+        if (factoryRecordService != null && task.getId() != null) {
+            content = factoryRecordService.findLatestByTaskAndPath(task.getId(), reportPath)
+                    .map(com.eneik.production.models.persistence.FactoryRecordEntity::getTextContent);
+        }
+        boolean inDiff = headRef != null && changedFiles.contains(reportPath);
+        if (content.isEmpty() && inDiff) {
+            content = gitHubPullRequestService.fetchFileContent(task.getProject(), headRef, reportPath);
+        }
 
-        if (headRef == null || !changedFiles.contains(reportPath)) {
-            failureReasons.add("missing real verification report at " + reportPath);
+        if (content.isEmpty()) {
+            if (independentCiGreen) {
+                return new GateResult(true, CHECK_NAME, List.of());
+            }
+            if (!inDiff) {
+                failureReasons.add("missing real verification report at " + reportPath);
+            } else {
+                failureReasons.add("verification report at " + reportPath + " could not be fetched from GitHub");
+            }
             return new GateResult(false, CHECK_NAME, failureReasons);
         }
 
-        Optional<String> content = gitHubPullRequestService.fetchFileContent(task.getProject(), headRef, reportPath);
-        if (content.isEmpty()) {
-            failureReasons.add("verification report at " + reportPath + " could not be fetched from GitHub");
+        if (!independentCiGreen && factoryRecordService != null) {
+            failureReasons.add("self-attestation rejected: worker report at " + reportPath
+                    + " has no corroborating independent verification_runner_evidence or green CI checks");
             return new GateResult(false, CHECK_NAME, failureReasons);
         }
 

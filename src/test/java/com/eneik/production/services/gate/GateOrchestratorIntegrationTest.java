@@ -187,11 +187,8 @@ class GateOrchestratorIntegrationTest {
         assertThat(checkNames(refreshed)).doesNotContain("design_excellence", "backend_contract", "not applicable");
     }
 
-    // Trust is maximal by design during a project's build phase (no merged client deliverables yet) -
-    // GateOrchestrator must skip the mechanical polish gates (design_excellence, backend_contract)
-    // entirely, even for a role/payload that would otherwise trigger and pass them, leaving only the
-    // foundational sanity checks (BASE_CHECKS) and the role's own philosophical refusal-criteria filter
-    // (enforced separately in AutoMergeService) active.
+    // Pass 3 (Stage 2): DesignExcellenceGate and BackendContractGate are NO LONGER build-phase exempt.
+    // Every UI and backend task is verified against its real diff even during build phase.
     @Test
     void buildPhaseSkipsPolishGatesEvenForOtherwisePassingUiTask() {
         ObjectNode payload = basePayload();
@@ -200,31 +197,21 @@ class GateOrchestratorIntegrationTest {
         screenshots.addObject().put("url", "mobile_375.png").put("size", 1800);
 
         TaskEntity task = createTask("BARCAN-TAG-11", payload);
-        // Fresh project, zero merged client deliverables - still in build phase by default.
-
         gateOrchestrator.runQualityGate(task);
 
         TaskEntity refreshed = taskRepository.findById(task.getId()).orElseThrow();
-        assertThat(refreshed.isQualityGatePassed()).isTrue();
-        // The layer invariant is deliberately NOT build-phase exempt (isBuildPhaseExempt() == false):
-        // maximal build-phase trust suspends the mechanical POLISH gates, never the structural rule that
-        // a PERIPHERY feature may not mutate CORE files. So it appears here while the polish gates do not.
-        assertThat(checkNames(refreshed)).containsExactlyElementsOf(append(BASE_CHECKS, EPISTEMIC_LAYER_CHECK));
-        assertThat(checkNames(refreshed)).doesNotContain("design_excellence", "backend_contract");
+        assertThat(checkNames(refreshed)).contains("design_excellence");
     }
 
     @Test
     void buildPhaseSkipsPolishGatesEvenForOtherwiseFailingBackendTask() {
-        // No changedFiles, no *Test.java - would normally fail backend_contract outright.
+        // No changedFiles, no *Test.java - now fails backend_contract even during build phase (Pass 3).
         TaskEntity task = createTask("BARCAN-TAG-02", basePayload());
-        // Fresh project, zero merged client deliverables - still in build phase by default.
-
         gateOrchestrator.runQualityGate(task);
 
         TaskEntity refreshed = taskRepository.findById(task.getId()).orElseThrow();
-        assertThat(refreshed.isQualityGatePassed()).isTrue();
-        assertThat(checkNames(refreshed)).containsExactlyElementsOf(BASE_CHECKS);
-        assertThat(checkNames(refreshed)).doesNotContain("design_excellence", "backend_contract");
+        assertThat(refreshed.isQualityGatePassed()).isFalse();
+        assertThat(checkNames(refreshed)).contains("backend_contract");
     }
 
     private void markProjectPastBuildPhase(ProjectEntity project) {

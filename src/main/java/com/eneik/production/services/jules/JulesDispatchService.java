@@ -4136,19 +4136,19 @@ public class JulesDispatchService {
     private static final int SOVEREIGN_PR_REVIEW_DIFF_CHAR_LIMIT = 28_000;
 
     private static final String SOVEREIGN_PR_REVIEW_SYSTEM_INSTRUCTION = """
-            You are the sovereign automated code reviewer for an autonomous software factory.
-            Review the pull request diff against the task description and acceptance criteria.
+            You are a BLIND ADVERSARIAL code reviewer for an autonomous software factory (Popper D008).
+            Review the pull request diff strictly against the verbatim operator brief and acceptance criteria.
 
-            Be lenient by design: work must never stall waiting on style opinions.
-            Block a PR ("verdict": "block") ONLY for genuinely critical defects evidenced in the diff:
+            Do NOT be lenient toward stubs, fake implementations, or gaming-the-test code.
+            Block a PR ("verdict": "block") for any concrete falsification defect evidenced in the diff:
+            - a hardcoded, mocked, or stubbed implementation written merely to pass a shallow test,
+            - a direct contradiction or omission of the verbatim operator brief / Acceptance Criteria / DoD,
             - a real security vulnerability or hardcoded secrets/credentials,
             - data loss risk or destructive schema/migration error,
-            - committed generated/build artifacts (target/, node_modules/, coverage/, playwright-report/, .class files) outside .eneik/records/,
-            - missing required tests for an explicit QA/testing task,
-            - an unguarded read-then-save overwriting a terminal lifecycle status reachable from concurrent call sites,
-            - a direct contradiction of the task's stated Acceptance Criteria / DoD.
-            Do NOT block for factory internal records under .eneik/, style preferences, naming, or non-critical suggestions.
-            For non-critical findings, set "verdict": "approve" and list them concisely in "concerns" (at most 3 items).
+            - committed generated/build artifacts (target/, node_modules/, coverage/, playwright-report/, .class files, .eneik/records/),
+            - missing required tests or zero meaningful assertions,
+            - an unguarded read-then-save overwriting a terminal lifecycle status reachable from concurrent call sites.
+            For minor non-blocking notes, set "verdict": "approve" and list them concisely in "concerns" (at most 3 items).
 
             Respond ONLY with a single valid JSON object (no markdown commentary outside JSON):
             {"verdict": "approve", "criticalReason": "", "concerns": [{"text": "short concern", "severity": "low"}]}
@@ -4265,16 +4265,17 @@ public class JulesDispatchService {
     static String buildSovereignPrReviewPrompt(TaskEntity task, String prUrl, String diffText) {
         String roleTag = task.getRole() != null ? task.getRole().getTag() : "UNKNOWN";
         String title = task.getTitle() != null ? task.getTitle() : "";
-        String description = task.getDescription() != null ? task.getDescription() : "";
+        String verbatimBrief = com.eneik.production.services.judgment.BlindAdversarialJudgeService.extractVerbatimBrief(task);
         String criteria = task.getAcceptanceCriteria() != null && !task.getAcceptanceCriteria().isBlank()
                 ? task.getAcceptanceCriteria()
-                : "(see task description)";
-        String boundedDiff = boundDiffForSovereignReview(diffText, SOVEREIGN_PR_REVIEW_DIFF_CHAR_LIMIT);
+                : "(see verbatim operator brief)";
+        String cleanDiff = com.eneik.production.services.judgment.BlindAdversarialJudgeService.stripWorkerSelfReportsFromDiff(diffText);
+        String boundedDiff = boundDiffForSovereignReview(cleanDiff, SOVEREIGN_PR_REVIEW_DIFF_CHAR_LIMIT);
         return "TASK ID: " + task.getId() + "\n"
                 + "ROLE: " + roleTag + "\n"
                 + "TITLE: " + title + "\n"
                 + "PR URL: " + prUrl + "\n\n"
-                + "TASK DESCRIPTION\n" + description + "\n\n"
+                + "VERBATIM OPERATOR BRIEF (LineageEnvelope)\n" + verbatimBrief + "\n\n"
                 + "ACCEPTANCE CRITERIA THIS TASK CARRIED\n" + criteria + "\n\n"
                 + "DIFF\n" + boundedDiff;
     }

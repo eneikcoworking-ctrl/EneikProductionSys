@@ -211,6 +211,19 @@ public class VerdictGate {
                             j.reason()
                     );
                 }
+                // Rule 3 (Pass 3 Stage 2): 5-layer VerdictGate merge blocker (MERGE_PR).
+                // Any layer withholding verdict blocks merging non-recovery PRs into main.
+                if ("MERGE_PR".equalsIgnoreCase(action)) {
+                    if (isRecoveryWork) {
+                        continue;
+                    }
+                    return ActionProhibition.deniedWithRecoveryExemption(
+                            j.layer(),
+                            j.proposition(),
+                            "VERDICT_GATE_MERGE_PROHIBITION",
+                            j.reason() == null ? "verdict layer withheld merge approval" : j.reason()
+                    );
+                }
             }
             return ActionProhibition.permitted();
         } catch (RuntimeException e) {
@@ -264,7 +277,11 @@ public class VerdictGate {
             if (scoped == null || scoped.isBlank()) {
                 return false;
             }
-            return scoped.trim().equalsIgnoreCase(project.getSlug() == null ? "" : project.getSlug().trim());
+            String trimmed = scoped.trim();
+            if ("*".equals(trimmed)) {
+                return true;
+            }
+            return trimmed.equalsIgnoreCase(project.getSlug() == null ? "" : project.getSlug().trim());
         } catch (RuntimeException e) {
             // An unreadable flag is not an enabled flag.
             return false;

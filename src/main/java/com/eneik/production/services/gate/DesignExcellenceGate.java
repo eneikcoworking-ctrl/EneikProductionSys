@@ -40,6 +40,12 @@ public class DesignExcellenceGate implements GateCheck {
     private final JulesSessionRepository julesSessionRepository;
     private final GitHubPullRequestService gitHubPullRequestService;
     private final com.eneik.production.services.design.LayoutGeometryAuditService layoutGeometryAuditService;
+    @Autowired(required = false)
+    private com.eneik.production.services.verification.FactoryRecordService factoryRecordService;
+
+    public void setFactoryRecordService(com.eneik.production.services.verification.FactoryRecordService factoryRecordService) {
+        this.factoryRecordService = factoryRecordService;
+    }
 
     @Autowired
     public DesignExcellenceGate(JulesSessionRepository julesSessionRepository,
@@ -64,7 +70,8 @@ public class DesignExcellenceGate implements GateCheck {
 
     @Override
     public boolean isBuildPhaseExempt() {
-        return true;
+        // Pass 3 (Stage 2): DesignExcellenceGate is ALWAYS enforced on real diffs — no build-phase exemption.
+        return false;
     }
 
     @Override
@@ -199,6 +206,13 @@ public class DesignExcellenceGate implements GateCheck {
     // fetchable from GitHub at the PR's head ref - a path merely mentioned in the diff header (e.g. a
     // rename or delete) without real fetchable bytes must not count as "present".
     private long realFileSize(TaskEntity task, String headRef, String path, List<String> changedFiles) {
+        // Pass 3 (Stage 1): Prefer Factory DB record captured before commit (zero .eneik/records pollution in product repo)
+        if (factoryRecordService != null && task != null && task.getId() != null) {
+            var dbRec = factoryRecordService.findLatestByTaskAndPath(task.getId(), path);
+            if (dbRec.isPresent() && dbRec.get().getByteSize() > 0) {
+                return dbRec.get().getByteSize();
+            }
+        }
         if (headRef == null || !changedFiles.contains(path)) {
             return -1;
         }

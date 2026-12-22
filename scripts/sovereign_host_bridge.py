@@ -1006,33 +1006,55 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
 
     def handle_verify_worktree(self, payload):
         worktree_path = str(payload.get("worktreePath", "")).strip()
-        build_command = payload.get("command") or ["mvn", "test"]
+        build_command = [str(c) for c in (payload.get("command") or ["mvn", "test"])]
         if worktree_path.startswith("/var/lib/eneik/"):
             host_path = "/var/lib/docker/volumes/eneikproductionsys_eneik-db/_data/" + worktree_path[len("/var/lib/eneik/"):]
         else:
             host_path = worktree_path
 
-        os.makedirs("/root/.m2", exist_ok=True)
+        # Pass 3 (Stage 1): Select verification Docker image by real project stack (allowlisted)
+        allowed_images = {
+            "maven:3.9.9-eclipse-temurin-21",
+            "node:20-alpine",
+            "python:3.12-slim",
+        }
+        requested_image = str(payload.get("image") or "").strip()
+        if requested_image in allowed_images:
+            docker_image = requested_image
+        else:
+            first_bin = (build_command[0].lower() if build_command else "mvn")
+            if first_bin in ("npm", "npx", "node", "vitest"):
+                docker_image = "node:20-alpine"
+            elif first_bin in ("pytest", "python", "python3"):
+                docker_image = "python:3.12-slim"
+            else:
+                docker_image = "maven:3.9.9-eclipse-temurin-21"
+
         cmd = [
             "docker", "run", "--rm",
             "--memory=1200m",
             "--memory-swap=1600m",
             "--cpus=1.5",
             "-v", f"{host_path}:/workspace",
-            "-v", "/root/.m2:/root/.m2",
             "-w", "/workspace",
-            "maven:3.9.9-eclipse-temurin-21",
-        ] + [str(c) for c in build_command]
+        ]
+        if docker_image.startswith("maven:"):
+            os.makedirs("/root/.m2", exist_ok=True)
+            cmd.extend(["-v", "/root/.m2:/root/.m2"])
+        cmd.append(docker_image)
+        cmd.extend(build_command)
 
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=280)
             self._send_json(200, {
                 "exitCode": proc.returncode,
+                "image": docker_image,
                 "output": (proc.stdout or "") + "\n" + (proc.stderr or ""),
             })
         except Exception as e:
             self._send_json(500, {
                 "exitCode": 1,
+                "image": docker_image,
                 "output": f"Host bridge verification error: {str(e)}",
             })
 

@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const {
+  loadConfig,
   createJudgmentProxy,
   sanitizeJsonControlChars,
   parseJsonResilient,
@@ -417,10 +418,85 @@ test('POST /judge uses explicit heuristic-fallback on HTTP 429 when allowed, and
     assert.equal(res.status, 200);
     const verdict = await res.json();
     assert.equal(verdict.outcome, 'UNAVAILABLE');
+    assert.equal(verdict.belnapStatus, 'NEITHER');
     assert.equal(verdict.source, 'unavailable');
   } finally {
     await closeServer(proxyDisabled.server);
     await closeServer(mockDeepSeek429.server);
     fs.rmSync(shadowDisabled, { recursive: true, force: true });
+  }
+});
+
+test('Pass 3: default config disables heuristic fallback, raises maxOutputTokens, binds cache to commitSha & TTL, and never fabricates SATISFIED on 429', async () => {
+  const defaultCfg = loadConfig({});
+  assert.equal(defaultCfg.allowHeuristicFallback, false);
+  assert.ok(defaultCfg.maxTokensSchema >= 2048);
+  assert.ok(defaultCfg.maxTokensText >= 4096);
+  assert.ok(defaultCfg.cacheTtlMs > 0);
+
+  let callCount = 0;
+  let observedMaxTokens = 0;
+  const mockDeepSeek = await startMockHttpServer((req, res, parsed) => {
+    callCount += 1;
+    observedMaxTokens = parsed?.max_tokens || 0;
+    const content = parsed?.messages?.[0]?.content || '';
+    if (content.includes('FAIL_429')) {
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'rate limited' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{ message: { content: `VERDICT: CORROBORATED\ncall=${callCount}` } }],
+    }));
+  });
+
+  const shadowDir = createTempShadowDir();
+  const proxy = createJudgmentProxy({
+    shadowDir,
+    primary: 'deepseek',
+    deepseekApiKey: 'sk-mock-deepseek',
+    deepseekBaseUrl: mockDeepSeek.baseUrl,
+    geminiApiKey: '',
+    cacheTtlMs: 60000,
+  });
+  const url = await startServer(proxy.server);
+
+  try {
+    // 1. Same prompt with two different commitShas must NOT share cache
+    const r1 = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Judge PR diff', schema: {}, commitSha: 'sha-111' }),
+    }).then((r) => r.json());
+    const r1Cached = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Judge PR diff', schema: {}, commitSha: 'sha-111' }),
+    }).then((r) => r.json());
+    const r2 = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Judge PR diff', schema: {}, commitSha: 'sha-222' }),
+    }).then((r) => r.json());
+
+    assert.ok(observedMaxTokens >= 4096, 'max_tokens limit must be raised above 300..800');
+    assert.equal(r1.text, 'VERDICT: CORROBORATED\ncall=1');
+    assert.equal(r1Cached.text, 'VERDICT: CORROBORATED\ncall=1', 'same commitSha hits cache');
+    assert.equal(r2.text, 'VERDICT: CORROBORATED\ncall=2', 'new commitSha invalidates cache');
+
+    // 2. Text-mode 429 MUST return UNAVAILABLE / Belnap NEITHER — NEVER fake SATISFIED
+    const r429 = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'FAIL_429 blind judge', schema: {}, commitSha: 'sha-429' }),
+    }).then((r) => r.json());
+    assert.equal(r429.outcome, 'UNAVAILABLE');
+    assert.equal(r429.belnapStatus, 'NEITHER');
+    assert.notEqual(r429.text, 'SATISFIED');
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(mockDeepSeek.server);
+    fs.rmSync(shadowDir, { recursive: true, force: true });
   }
 });

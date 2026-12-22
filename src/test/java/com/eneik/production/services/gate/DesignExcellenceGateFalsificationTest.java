@@ -174,10 +174,10 @@ class DesignExcellenceGateFalsificationTest {
     }
 
     @Test
-    @DisplayName("Contract Invariant: stage is IMPLEMENTATION_RESULT and isBuildPhaseExempt is true")
+    @DisplayName("Contract Invariant: stage is IMPLEMENTATION_RESULT and isBuildPhaseExempt is false (Pass 3)")
     void falsifyGateCheckContract_stageIsImplementationResultAndBuildPhaseExemptIsTrue() {
         assertThat(gate.stage()).isEqualTo(GateStage.IMPLEMENTATION_RESULT);
-        assertThat(gate.isBuildPhaseExempt()).isTrue();
+        assertThat(gate.isBuildPhaseExempt()).isFalse();
     }
 
     private TaskEntity createUiTask(String tag) {

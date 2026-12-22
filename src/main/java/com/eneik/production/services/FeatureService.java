@@ -91,8 +91,13 @@ public class FeatureService {
         if (evidenceCoherenceService != null && wishlist.getContent() != null) {
             var evaluation = evidenceCoherenceService.evaluateFeatureHypothesis(
                     projectId, wishlist.getContent(), score, feature.getEpistemicLayer());
-            log.info("[E3-HYPOTHESIS] Feature from wishlist {} coherence verdict: accepted={}, confidence={}, explanation={}",
-                    wishlist.getId(), evaluation.accepted(), evaluation.confidence(), evaluation.explanation());
+            if (!evaluation.accepted()) {
+                log.warn("[E3-HYPOTHESIS-INCOHERENT] Feature from wishlist {} rejected by Thagard coherence (confidence={}): {}",
+                        wishlist.getId(), evaluation.confidence(), evaluation.explanation());
+            } else {
+                log.info("[E3-HYPOTHESIS] Feature from wishlist {} coherence verdict: accepted={}, confidence={}, explanation={}",
+                        wishlist.getId(), evaluation.accepted(), evaluation.confidence(), evaluation.explanation());
+            }
         }
 
         feature = featureRepository.save(feature);
