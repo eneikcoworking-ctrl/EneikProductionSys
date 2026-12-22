@@ -338,7 +338,9 @@ public class AutoMergeService {
         // (task 529e5252), already approved with no problems of its own, sat unmerged for hours purely
         // because of this. Like "conflict", there is no separate "is it safe now" check to add - the real
         // policy check against live Flow Core state IS that check, it just needs to be allowed to run again.
-        return java.util.Set.of("success", "pending", "unavailable", "conflict", "policy_denied")
+        return java.util.Set.of(
+                        "success", "pending", "unavailable", "conflict", "policy_denied",
+                        "judge_neither", "verdict_blocked", "coherence_block")
                 .contains(ciStatus.toLowerCase(java.util.Locale.ROOT));
     }
 
@@ -357,7 +359,10 @@ public class AutoMergeService {
         // invalid_pr, unowned, owner_mismatch), not just one. Reusing the same canonical predicate here
         // closes the whole class at once (engineering invariant #14), not one ciStatus value at a time.
         List<PrReviewEntity> unmergedReviews = prReviewRepository.findByMergedFalseOrMergedIsNull().stream()
-                .filter(AutoMergeService::isReviewPollCandidate)
+                .filter(r -> isReviewPollCandidate(r)
+                        || ("failure".equalsIgnoreCase(r.getCiStatus())
+                                && r.getDiffSummary() != null
+                                && r.getDiffSummary().contains(PrReviewEntity.APPROVAL_TOKEN)))
                 .toList();
         for (PrReviewEntity review : unmergedReviews) {
             try {
@@ -393,6 +398,32 @@ public class AutoMergeService {
                     reconciled++;
                     log.info("AutoMergeService: PR {} is closed without merge on GitHub; terminalized local review.",
                             review.getPrUrl());
+                } else if ("failure".equalsIgnoreCase(review.getCiStatus())
+                        && review.getDiffSummary() != null
+                        && review.getDiffSummary().contains(PrReviewEntity.APPROVAL_TOKEN)) {
+                    // Wittgenstein D013 (Anti-Mirror Telemetry): if an approved open PR was marked "failure"
+                    // while CI was still running or before a re-run, reconcile against live GitHub checks.
+                    com.eneik.production.models.persistence.ProjectEntity proj = null;
+                    if (review.getJulesSessionId() != null) {
+                        proj = julesSessionRepository.findById(review.getJulesSessionId())
+                                .flatMap(s -> taskRepository.findById(s.getTaskId()))
+                                .map(TaskEntity::getProject)
+                                .orElse(null);
+                    }
+                    if (proj == null && projectRepository != null) {
+                        proj = projectRepository.findFirstByRepositoryNameIgnoreCase(target.repo()).orElse(null);
+                    }
+                    if (proj != null) {
+                        var liveChecks = gitHubPullRequestService.pullRequestChecks(
+                                proj, Integer.parseInt(target.pullNumber()));
+                        if (liveChecks != null && liveChecks.available() && liveChecks.successful()) {
+                            review.setCiStatus("success");
+                            prReviewRepository.save(review);
+                            reconciled++;
+                            log.info("AutoMergeService: PR {} live GitHub CI is now success (reconciled from stale failure).",
+                                    review.getPrUrl());
+                        }
+                    }
                 }
             } catch (Exception e) {
                 log.warn("AutoMergeService: terminal GitHub-state reconciliation failed for review {} (PR {}): {}",

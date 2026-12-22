@@ -140,7 +140,7 @@ public class ProjectWorkspaceFactoryService {
                         run: |
                           python -m pip install --upgrade pip
                           pip install -r requirements.txt
-                          python -m pytest || true
+                          python -m pytest
                 """;
 
         String projectBrief = """

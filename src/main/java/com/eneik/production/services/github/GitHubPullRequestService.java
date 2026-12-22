@@ -2136,7 +2136,13 @@ public class GitHubPullRequestService {
         RepoRef repoRef = repoRef(project);
         if (repoRef == null) return false;
 
-        String javaVersion = detectJavaVersionFromPom(repoRef, token);
+        java.util.Optional<String> detectedJavaVersion = detectJavaVersionFromPom(repoRef, token);
+        if (detectedJavaVersion.isEmpty()) {
+            log.info("[CI-SYNC] Skipping Java CI sync for {}/{}: pom.xml not present (preserving multi-stack workflow)",
+                    repoRef.owner(), repoRef.repo());
+            return false;
+        }
+        String javaVersion = detectedJavaVersion.get();
         String path = "/repos/" + encode(repoRef.owner()) + "/" + encode(repoRef.repo()) + "/contents/.github/workflows/ci.yml";
         String ciYaml = """
                 name: CI
@@ -2290,26 +2296,28 @@ public class GitHubPullRequestService {
         return new RepoRef(githubConfig.getOrganization(), project.getRepositoryName());
     }
 
-    private String detectJavaVersionFromPom(RepoRef repoRef, String token) {
+    private java.util.Optional<String> detectJavaVersionFromPom(RepoRef repoRef, String token) {
         try {
             String path = "/repos/" + encode(repoRef.owner()) + "/" + encode(repoRef.repo()) + "/contents/pom.xml";
             HttpRequest getReq = baseRequest(path, token).GET().build();
             HttpResponse<String> getRes = sendGitHub(getReq);
-            if (getRes.statusCode() == 200) {
-                JsonNode json = objectMapper.readTree(getRes.body());
-                String base64Content = json.path("content").asText("");
-                String pomXml = new String(java.util.Base64.getMimeDecoder().decode(base64Content), StandardCharsets.UTF_8);
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("<(?:java\\.version|maven\\.compiler\\.release|maven\\.compiler\\.target)>\\s*(\\d+)\\s*</").matcher(pomXml);
-                if (m.find()) {
-                    String ver = m.group(1);
-                    log.info("[CI-SYNC] Detected Java version {} from pom.xml for {}/{}", ver, repoRef.owner(), repoRef.repo());
-                    return ver;
-                }
+            if (getRes.statusCode() != 200) {
+                return java.util.Optional.empty();
             }
+            JsonNode json = objectMapper.readTree(getRes.body());
+            String base64Content = json.path("content").asText("");
+            String pomXml = new String(java.util.Base64.getMimeDecoder().decode(base64Content), StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("<(?:java\\.version|maven\\.compiler\\.release|maven\\.compiler\\.target)>\\s*(\\d+)\\s*</").matcher(pomXml);
+            if (m.find()) {
+                String ver = m.group(1);
+                log.info("[CI-SYNC] Detected Java version {} from pom.xml for {}/{}", ver, repoRef.owner(), repoRef.repo());
+                return java.util.Optional.of(ver);
+            }
+            return java.util.Optional.of("17");
         } catch (Exception e) {
-            log.warn("[CI-SYNC] Failed to detect JDK version from pom.xml for {}/{}, defaulting to 17", repoRef.owner(), repoRef.repo(), e);
+            log.warn("[CI-SYNC] Failed to inspect pom.xml for {}/{}: {}", repoRef.owner(), repoRef.repo(), e.getMessage());
+            return java.util.Optional.empty();
         }
-        return "17";
     }
 
     private String sessionToken(String externalSessionId) {

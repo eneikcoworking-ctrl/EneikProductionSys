@@ -4142,7 +4142,7 @@ public class JulesDispatchService {
             Do NOT be lenient toward stubs, fake implementations, or gaming-the-test code.
             Block a PR ("verdict": "block") for any concrete falsification defect evidenced in the diff:
             - a hardcoded, mocked, or stubbed implementation written merely to pass a shallow test,
-            - a direct contradiction or omission of the verbatim operator brief / Acceptance Criteria / DoD,
+            - a direct contradiction of the verbatim operator brief (wrong domain/stack/constraints) or an omission of THIS TASK'S Acceptance Criteria / DoD (do NOT block a slice PR solely for other slices of the larger brief assigned to sibling tasks),
             - a real security vulnerability or hardcoded secrets/credentials,
             - data loss risk or destructive schema/migration error,
             - committed generated/build artifacts (target/, node_modules/, coverage/, playwright-report/, .class files, .eneik/records/),
@@ -4254,7 +4254,16 @@ public class JulesDispatchService {
                 GitHubPullRequestService.PullRequestChecks checks =
                         gitHubPullRequestService.pullRequestChecks(task.getProject(), pullNumber);
                 if (checks != null && checks.available()) {
-                    ciStatus = checks.successful() ? "success" : "failure";
+                    String rawStatus = checks.status() != null
+                            ? checks.status().trim().toLowerCase(java.util.Locale.ROOT)
+                            : "";
+                    if (checks.successful() || "success".equals(rawStatus)) {
+                        ciStatus = "success";
+                    } else if ("pending".equals(rawStatus) || "in_progress".equals(rawStatus) || "queued".equals(rawStatus)) {
+                        ciStatus = "pending";
+                    } else {
+                        ciStatus = "failure";
+                    }
                 }
             }
             SovereignDiffMetrics metrics = extractSovereignDiffMetrics(diffText);

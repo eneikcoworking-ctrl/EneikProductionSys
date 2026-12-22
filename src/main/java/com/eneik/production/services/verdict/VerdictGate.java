@@ -212,9 +212,14 @@ public class VerdictGate {
                     );
                 }
                 // Rule 3 (Pass 3 Stage 2): 5-layer VerdictGate merge blocker (MERGE_PR).
-                // Any layer withholding verdict blocks merging non-recovery PRs into main.
+                // Any layer withholding verdict blocks merging non-recovery PRs into main,
+                // EXCEPT scope-expansion guards (OPEN_DEFECT_WORK / UNRECOVERED_FAILED_WORK),
+                // because merging an already-approved green PR closes work rather than expanding scope.
                 if ("MERGE_PR".equalsIgnoreCase(action)) {
-                    if (isRecoveryWork) {
+                    boolean isScopeExpansionOnly = "doctrine".equalsIgnoreCase(j.layer())
+                            && ("OPEN_DEFECT_WORK".equals(j.reasonCode())
+                                    || "UNRECOVERED_FAILED_WORK".equals(j.reasonCode()));
+                    if (isRecoveryWork || isScopeExpansionOnly) {
                         continue;
                     }
                     return ActionProhibition.deniedWithRecoveryExemption(

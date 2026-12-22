@@ -36,7 +36,8 @@ services:
 
     port_map = _remap_ports(compose_file)
 
-    assert port_map == {"app": EXTERNAL_PORT_BASE}
+    assert port_map == {"app": (EXTERNAL_PORT_BASE, "8080")}
+    assert EXTERNAL_PORT_BASE >= 18200, "must not collide with host production ports 18080..18113"
     rewritten = yaml.safe_load(compose_file.read_text())
     assert rewritten["services"]["app"]["ports"] == [f"{EXTERNAL_PORT_BASE}:8080"]
     # Every other key must survive untouched - the whole point is a surgical port rewrite, not a
@@ -58,7 +59,7 @@ services:
 
     port_map = _remap_ports(compose_file)
 
-    assert port_map == {"app": EXTERNAL_PORT_BASE, "admin": EXTERNAL_PORT_BASE + 1}
+    assert port_map == {"app": (EXTERNAL_PORT_BASE, "8080"), "admin": (EXTERNAL_PORT_BASE + 1, "9000")}
     rewritten = yaml.safe_load(compose_file.read_text())
     assert rewritten["services"]["app"]["ports"] == [f"{EXTERNAL_PORT_BASE}:8080"]
     assert rewritten["services"]["admin"]["ports"] == [f"{EXTERNAL_PORT_BASE + 1}:9000"]

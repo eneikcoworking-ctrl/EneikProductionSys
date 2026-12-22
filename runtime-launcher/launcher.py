@@ -47,7 +47,10 @@ COMPOSE_PROJECT_NAME = "runtime-observe"
 # a fixed range starting here instead - never requires the client project's own compose file to change
 # in its repo, and stays deterministic (exactly one project is ever launched at a time, per the
 # operator's own architecture decision - see module docstring).
-EXTERNAL_PORT_BASE = 18080
+# 2026-12-22 (Pass 5 pre-flight): host ports 18080..18113 are occupied by production services on Hetzner
+# (dmitryefremov-backend on 18080, preview on 18085, intake on 18086, CRIE workers on 18101..18113).
+# Configurable via EXTERNAL_PORT_BASE with safe default 18280.
+EXTERNAL_PORT_BASE = int(os.environ.get("EXTERNAL_PORT_BASE", "18280"))
 
 _current_project_slug: Optional[str] = None
 

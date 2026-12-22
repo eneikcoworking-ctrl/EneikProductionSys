@@ -65,6 +65,7 @@ services:
     # beside every other limit in this factory, rather than chosen inside the launcher.
     environment:
       CLIENT_STACK_MEM_LIMIT: ${CLIENT_STACK_MEM_LIMIT:-384m}
+      EXTERNAL_PORT_BASE: ${EXTERNAL_PORT_BASE:-18280}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

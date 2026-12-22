@@ -15,12 +15,13 @@ import sovereign_host_bridge as bridge
 
 
 def test_hydrogen_banned_and_claude_forbidden():
-    assert bridge.normalize_model_name("Gemini 4 Hydrogen (Medium)") == "Gemini 4 Neon (Medium)"
-    assert bridge.normalize_model_name("Gemini 4 Hydrogen (Low)") == "Gemini 4 Neon (Medium)"
-    assert bridge.normalize_model_name("deepseek-flash") == "Gemini 4 Neon (Medium)"
-    assert bridge.normalize_model_name("Gemini 4 Neon (High)") == "Gemini 4 Neon (High)"
-    assert bridge.normalize_model_name("Gemini 4 Carbon (Medium)") == "Gemini 4 Carbon (Medium)"
-    assert bridge.normalize_model_name("Gemini 4 Carbon (High)") == "Gemini 4 Carbon (High)"
+    assert bridge.normalize_model_name("Gemini 4 Hydrogen (Medium)") == "Gemini Neon (Medium)"
+    assert bridge.normalize_model_name("Gemini 4 Hydrogen (Low)") == "Gemini Neon (Medium)"
+    assert bridge.normalize_model_name("deepseek-flash") == "Gemini Neon (Medium)"
+    assert bridge.normalize_model_name("Gemini 4 Neon (High)") == "Gemini Neon (High)"
+    assert bridge.normalize_model_name("Gemini Neon (High)") == "Gemini Neon (High)"
+    assert bridge.normalize_model_name("Gemini 4 Carbon (Medium)") == "Gemini Carbon (Medium)"
+    assert bridge.normalize_model_name("Gemini 4 Carbon (High)") == "Gemini Carbon (High)"
 
     with pytest.raises(ValueError):
         bridge.normalize_model_name("claude-sonnet-4")
@@ -30,23 +31,23 @@ def test_hydrogen_banned_and_claude_forbidden():
 
 def test_select_agy_models_respects_requested_model_and_attempt_escalation():
     assert bridge.select_agy_models("Gemini 4 Neon (Medium)", {"attempt": 1}) == [
-        "Gemini 4 Neon (Medium)",
-        "Gemini 4 Neon (High)",
+        "Gemini Neon (Medium)",
+        "Gemini Neon (High)",
     ]
     assert bridge.select_agy_models("Gemini 4 Neon (Medium)", {"attempt": 2}) == [
-        "Gemini 4 Neon (High)",
-        "Gemini 4 Carbon (Medium)",
+        "Gemini Neon (High)",
+        "Gemini Carbon (Medium)",
     ]
     assert bridge.select_agy_models("Gemini 4 Neon (High)", {"attempt": 1}) == [
-        "Gemini 4 Neon (High)",
-        "Gemini 4 Carbon (Medium)",
+        "Gemini Neon (High)",
+        "Gemini Carbon (Medium)",
     ]
     assert bridge.select_agy_models("Gemini 4 Neon (High)", {"attempt": 2}) == [
-        "Gemini 4 Carbon (Medium)",
-        "Gemini 4 Carbon (High)",
+        "Gemini Carbon (Medium)",
+        "Gemini Carbon (High)",
     ]
     assert bridge.select_agy_models("Gemini 4 Carbon (Medium)", {"escalate": True}) == [
-        "Gemini 4 Carbon (High)",
+        "Gemini Carbon (High)",
     ]
     # Legacy Hydrogen request must never leak Hydrogen into the cascade
     cascade = bridge.select_agy_models("Gemini 4 Hydrogen (Medium)", {"attempt": 1})

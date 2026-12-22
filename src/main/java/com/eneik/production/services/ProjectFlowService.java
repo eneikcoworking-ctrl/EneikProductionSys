@@ -384,18 +384,20 @@ public class ProjectFlowService {
     }
 
     private void retirePriorActiveProjectsLocally() {
-        projectRepository.findFirstByStatusOrderByCreatedAtDesc(ProjectStatus.active)
-                .ifPresent(p -> {
-                    p.setStatus(ProjectStatus.frozen);
-                    projectRepository.save(p);
-                    for (TaskEntity task : taskRepository.findByProjectIdOrderByCreatedAtDesc(p.getId())) {
-                        TaskStatus status = task.getStatus();
-                        if (status != TaskStatus.done && status != TaskStatus.failed && status != TaskStatus.spike_completed) {
-                            claimService.closeTaskAsFailed(task.getId(),
-                                    "Project frozen: superseded by a new greenfield project");
-                        }
-                    }
-                });
+        for (ProjectEntity p : projectRepository.findAll()) {
+            if (p.getStatus() != ProjectStatus.active && p.getStatus() != ProjectStatus.stalled) {
+                continue;
+            }
+            p.setStatus(ProjectStatus.frozen);
+            projectRepository.save(p);
+            for (TaskEntity task : taskRepository.findByProjectIdOrderByCreatedAtDesc(p.getId())) {
+                TaskStatus status = task.getStatus();
+                if (status != TaskStatus.done && status != TaskStatus.failed && status != TaskStatus.spike_completed) {
+                    claimService.closeTaskAsFailed(task.getId(),
+                            "Project frozen: superseded by a new greenfield project");
+                }
+            }
+        }
         for (ClaimEntity staleClaim : claimRepository.findByReleasedAtIsNull()) {
             claimService.releaseClaimToQueue(staleClaim.getTask().getId(),
                     "Released: new greenfield project created, account freed from a stale prior-project claim");

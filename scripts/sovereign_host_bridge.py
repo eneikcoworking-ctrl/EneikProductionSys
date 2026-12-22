@@ -71,11 +71,12 @@ FORBIDDEN_USERS = {"remotecli", "remotecli2"}
 ALLOWED_WORKER_USERS = {f"remotecli{i}" for i in range(3, 11)} | {"root"}
 
 # Ordered capability ladder for Factory code/architecture workers (Hydrogen Low/Medium strictly banned).
+# Exact model names recognized by live `agy` CLI (verified via `agy --model __list__`).
 MODEL_LADDER = (
-    "Gemini 4 Neon (Medium)",
-    "Gemini 4 Neon (High)",
-    "Gemini 4 Carbon (Medium)",
-    "Gemini 4 Carbon (High)",
+    "Gemini Neon (Medium)",
+    "Gemini Neon (High)",
+    "Gemini Carbon (Medium)",
+    "Gemini Carbon (High)",
 )
 FORBIDDEN_MODEL_SUBSTRINGS = ("claude", "anthropic", "sonnet", "haiku", "opus")
 BANNED_WEAK_MODEL_SUBSTRINGS = ("hydrogen",)
@@ -166,20 +167,20 @@ def normalize_model_name(model_str):
     - Hydrogen Low/Medium are banned for Factory code/architecture workers and upgraded to Neon (Medium).
     """
     if not model_str:
-        return "Gemini 4 Neon (Medium)"
+        return "Gemini Neon (Medium)"
     m = str(model_str).strip().lower()
     if any(tok in m for tok in FORBIDDEN_MODEL_SUBSTRINGS):
         raise ValueError(f"Model '{model_str}' is strictly forbidden (Claude/Anthropic prohibited).")
     if "carbon" in m:
         if "high" in m or "xhigh" in m:
-            return "Gemini 4 Carbon (High)"
-        return "Gemini 4 Carbon (Medium)"
+            return "Gemini Carbon (High)"
+        return "Gemini Carbon (Medium)"
     if "neon" in m or "argon" in m or "pro" in m or "vision" in m or "compiler" in m:
         if "high" in m or "xhigh" in m:
-            return "Gemini 4 Neon (High)"
-        return "Gemini 4 Neon (Medium)"
+            return "Gemini Neon (High)"
+        return "Gemini Neon (Medium)"
     # Any legacy hydrogen / flash / low / unknown request upgrades to minimum sanctioned Neon (Medium).
-    return "Gemini 4 Neon (Medium)"
+    return "Gemini Neon (Medium)"
 
 
 def select_agy_models(raw_model, payload):
@@ -1041,8 +1042,26 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         if docker_image.startswith("maven:"):
             os.makedirs("/root/.m2", exist_ok=True)
             cmd.extend(["-v", "/root/.m2:/root/.m2"])
+        elif docker_image.startswith("python:"):
+            os.makedirs("/root/.cache/pip", exist_ok=True)
+            cmd.extend(["-v", "/root/.cache/pip:/root/.cache/pip"])
         cmd.append(docker_image)
-        cmd.extend(build_command)
+        if docker_image.startswith("python:") and build_command and build_command[0].lower() in ("pytest", "python", "python3"):
+            import shlex
+            if build_command[0].lower() == "pytest":
+                py_args = " ".join(shlex.quote(a) for a in build_command[1:])
+                py_run = f"PYTHONPATH=/workspace python -m pytest {py_args}".strip()
+            else:
+                py_run = "PYTHONPATH=/workspace " + " ".join(shlex.quote(a) for a in build_command)
+            bootstrap = (
+                "set -e; "
+                "if [ -f requirements.txt ]; then pip install -q -r requirements.txt; fi; "
+                "python -c 'import pytest' >/dev/null 2>&1 || pip install -q pytest; "
+                + py_run
+            )
+            cmd.extend(["sh", "-c", bootstrap])
+        else:
+            cmd.extend(build_command)
 
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=280)

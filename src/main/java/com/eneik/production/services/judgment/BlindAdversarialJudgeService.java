@@ -44,9 +44,20 @@ public class BlindAdversarialJudgeService {
 
             Actively search for refutations:
               - Mock/hardcoded/fake implementations written only to pass a shallow test ("gaming the test").
-              - Missing required behavior from the verbatim operator brief.
+              - Missing required behavior from THIS TASK'S declared ACCEPTANCE CRITERIA.
+              - Direct contradiction of the verbatim operator brief (wrong domain, wrong stack, invented unrelated features, or violated constraints).
               - Stubs, TODO placeholders, swallowed exceptions, or zero meaningful assertions.
               - Mismatch between declared acceptance criteria and actual code in the diff.
+
+            IMPORTANT SCOPE RULE (Part vs Whole):
+              - A multi-task wishlist is decomposed into vertical slices. This PR is responsible for
+                completely implementing and testing THIS TASK'S ACCEPTANCE CRITERIA while staying strictly
+                faithful to the domain, stack, language, and constraints of the VERBATIM OPERATOR BRIEF.
+              - Do NOT refute a slice PR solely because other slices of the larger operator brief
+                (e.g., UI, Dockerfile, or separate endpoints not listed in THIS TASK'S acceptance criteria)
+                are assigned to sibling tasks.
+              - DO refute if ANY part of THIS TASK'S acceptance criteria is missing/stubbed/hardcoded,
+                or if the code contradicts the verbatim operator brief or introduces an alien domain.
 
             Output strictly starting with one of these three verdicts on the first line:
               VERDICT: REFUTED
@@ -54,7 +65,7 @@ public class BlindAdversarialJudgeService {
               VERDICT: UNDECIDABLE
 
             Follow with concise, concrete evidence citing file names and lines from the diff or test log.
-            NEVER answer CORROBORATED if the implementation looks hardcoded to a test or omits required brief behavior.""";
+            NEVER answer CORROBORATED if the implementation looks hardcoded to a test or omits required task behavior.""";
 
     private final JudgmentAgentClient judgmentAgentClient;
     private FactoryRecordService factoryRecordService;
