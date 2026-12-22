@@ -193,6 +193,13 @@ public class ProjectFlowService {
     @Value("${falsification.readiness-threshold:0.9}")
     private double falsificationReadinessThreshold;
 
+    /**
+     * Pass 2 (Stack neutrality): greenfield bootstrap must NOT force Java Spring Boot + Svelte 4
+     * onto projects before reading the brief unless explicitly opted in.
+     */
+    @Value("${bootstrap.auto-scaffold-java-svelte:false}")
+    private boolean bootstrapAutoScaffoldJavaSvelte = false;
+
     private final RequirementGroundingService requirementGroundingService;
     private final GeminiContextService geminiContextService;
 
@@ -1117,8 +1124,15 @@ public class ProjectFlowService {
         // the scaffold's own .gitignore did not, the task reported done, 21 dependent tasks were dispatched
         // against a boundary that was never fully established, and the missing target/ ignore rule made
         // every pair of compiling tasks conflict. A task that says done must mean its work was delivered.
-        boolean backendScaffolded = commitDeterministicJavaScaffoldIfAbsent(project);
-        boolean frontendScaffolded = commitDeterministicFrontendScaffoldIfAbsent(project);
+        // Pass 2 (Stack neutrality): do NOT force Java Spring Boot + Svelte 4 onto greenfield repos
+        // before reading the operator brief. Commit only the stack-neutral bootstrap boundary doc unless
+        // bootstrap.auto-scaffold-java-svelte=true is explicitly opted in.
+        boolean backendScaffolded = true;
+        boolean frontendScaffolded = true;
+        if (bootstrapAutoScaffoldJavaSvelte) {
+            backendScaffolded = commitDeterministicJavaScaffoldIfAbsent(project);
+            frontendScaffolded = commitDeterministicFrontendScaffoldIfAbsent(project);
+        }
 
         if (committed && backendScaffolded && frontendScaffolded) {
             if (!task.isTerminal()) {
@@ -4805,20 +4819,25 @@ public class ProjectFlowService {
      * compiler read it as "this market has no obligations" - which is false, and is the same confusion
      * between "undecided" and "never considered" that the verdict lattice exists to prevent.
      */
-    private String regulatoryFloorFromCorpus(ProjectEntity project) {
+    /**
+     * Pass 2 (Scope hygiene / Barcan Marcus actualism):
+     * Never inject DE/US statutory duties by default when project.targetMarkets is empty/undeclared.
+     * Only markets explicitly declared on the project are evaluated against the corpus.
+     */
+    String regulatoryFloorFromCorpus(ProjectEntity project) {
         if (marketCorpusService == null) {
             return "";
         }
         java.util.List<String> declared = declaredMarkets(project);
+        if (declared.isEmpty()) {
+            return "                  (No target markets declared on this project. Do NOT add jurisdiction-specific "
+                    + "DE/US compliance epics or duties unless explicitly requested in the operator brief or "
+                    + "declared in project.targetMarkets.)\n";
+        }
         java.util.List<String> covered = declared.stream().filter(CORPUS_MARKETS::contains).toList();
         java.util.List<String> uncovered = declared.stream().filter(m -> !CORPUS_MARKETS.contains(m)).toList();
 
         StringBuilder preamble = new StringBuilder();
-        if (declared.isEmpty()) {
-            preamble.append("                  (This project declares no target market, so BOTH markets' ")
-                    .append("duties are listed. Apply only those whose stated condition holds for this ")
-                    .append("brief.)\n");
-        }
         if (!uncovered.isEmpty()) {
             preamble.append("                  (This project also serves ").append(String.join("/", uncovered))
                     .append(", which this corpus holds no duties for. That is a gap in the corpus, NOT a ")
@@ -4828,7 +4847,7 @@ public class ProjectFlowService {
 
         java.util.List<com.eneik.production.services.market.MarketCorpusService.Expectation> all =
                 new java.util.ArrayList<>();
-        for (String market : covered.isEmpty() && uncovered.isEmpty() ? CORPUS_MARKETS : covered) {
+        for (String market : covered) {
             all.addAll(marketCorpusService.influentialExpectations(market));
         }
         if (all.isEmpty()) {
@@ -5017,9 +5036,10 @@ public class ProjectFlowService {
                 %s
 
                 Output rules:
-                - All output must be in English, even when the source brief is written in another
-                  language. Translate and normalize intent; never copy the raw brief text verbatim into
-                  your output.
+                - Preserve the operator's exact domain terms, acceptance criteria, and intent verbatim
+                  (Russian and English are both first-class; never distort, dilute, or overwrite the raw
+                  operator brief). Keep JSON keys in English, while task/epic descriptions and criteria
+                  may preserve original Russian or English wording verbatim.
                 - Every epic MUST include a "sourceIndex" field (integer) naming which Brief #N it
                   addresses. Never mix epics from two different briefs into one, and never split one
                   epic's slices across two different epic blocks.
@@ -6705,9 +6725,13 @@ public class ProjectFlowService {
         // capacity is left over, every single cycle, structurally, not by chance. Compiler/falsification
         // tasks aren't included here - they're already isolated on their own reserved account, never
         // competing for the general pool at all (see the dispatchCompilerTask branch below).
-        queuedTasks = queuedTasks.stream()
-                .sorted(java.util.Comparator.comparingInt(this::queuedDispatchClass))
-                .toList();
+        // Pass 2 (Kano + Pull Queue Integration):
+        // Load epic Kano classes once per dispatch cycle and order queued tasks by:
+        // 1) dispatch class (client work before housekeeping),
+        // 2) Kano class priority (Must-Be -> Performance -> Unclassified -> Attractive -> Reverse),
+        // preserving stable DB order (priority DESC, createdAt ASC) within each tier.
+        java.util.Map<UUID, String> epicKanoByFeatureId = loadEpicKanoByFeatureId(project.getId());
+        queuedTasks = orderQueuedTasksByKano(queuedTasks, epicKanoByFeatureId);
 
         // Pass 1 Lean/TOC Pull Enforcement (2026-12-22):
         // 1. Project-wide WIP ceiling (2-3) & active worker slots ceiling (1-2; strictly 1 on red main).
@@ -6724,6 +6748,7 @@ public class ProjectFlowService {
         List<TaskEntity> projectTasksSnapshot = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
         int activeWorkerSlots = 0;
         int totalProjectWip = 0;
+        boolean hasOpenMainCiRecovery = false;
         java.util.Set<String> activeFeatureRoles = new java.util.HashSet<>();
         if (projectTasksSnapshot != null) {
             for (TaskEntity pt : projectTasksSnapshot) {
@@ -6731,6 +6756,9 @@ public class ProjectFlowService {
                     continue;
                 }
                 TaskStatus st = pt.getStatus();
+                if (!pt.isTerminal() && com.eneik.production.services.toc.TocSubordinationLever.isMainCiRecoveryTask(pt)) {
+                    hasOpenMainCiRecovery = true;
+                }
                 if (st == TaskStatus.claimed || st == TaskStatus.in_progress) {
                     activeWorkerSlots++;
                     totalProjectWip++;
@@ -6744,11 +6772,22 @@ public class ProjectFlowService {
                 }
             }
         }
+        boolean mainUnstable = mainBroken || hasOpenMainCiRecovery;
 
         for (TaskEntity task : queuedTasks) {
             if (mainBroken && !com.eneik.production.services.toc.TocSubordinationLever.isMainCiRecoveryTask(task)) {
                 log.info("ProjectFlowService [MAIN_CI_JIDOKA]: skipping non-recovery task {} while main CI is red (0 new features)",
                         task.getId());
+                continue;
+            }
+            String taskKano = resolveTaskKanoClass(task, epicKanoByFeatureId);
+            if (isReverseKano(taskKano)) {
+                log.info("ProjectFlowService [KANO_PULL]: skipping Reverse/Waste task {} (kano={})", task.getId(), taskKano);
+                continue;
+            }
+            if (mainUnstable && isAttractiveKano(taskKano)
+                    && !com.eneik.production.services.toc.TocSubordinationLever.isMainCiRecoveryTask(task)) {
+                log.info("ProjectFlowService [KANO_PULL]: deferring Attractive task {} while main is unstable", task.getId());
                 continue;
             }
             if (activeWorkerSlots >= effectiveMaxSlots) {
@@ -7519,26 +7558,83 @@ public class ProjectFlowService {
     }
 
 
-    private String getRoleSpecificAssignment(String wishlistText, String roleTag) {
-        boolean isChess = wishlistText.toLowerCase(Locale.ROOT).contains("шахмат") || 
-                          wishlistText.toLowerCase(Locale.ROOT).contains("chess");
-        
-        if (isChess) {
-            switch (roleTag) {
-                case "BARCAN-TAG-03":
-                    return "Design the 3D chessboard scene, including piece materials and camera and lighting "
-                            + "parameters, in one consistent visual style.";
-                case "BARCAN-TAG-02":
-                    return "Implement the chess rules engine and an AI opponent with 3 difficulty levels "
-                            + "(via search depth or an evaluation function).";
-                case "BARCAN-TAG-11":
-                    return "Connect the 3D view to the game logic: piece click handling, highlighting of "
-                            + "legal moves, and submitting a move to the engine.";
-                case "BARCAN-TAG-06":
-                    return "Write an automated E2E test covering a full game played against the computer.";
+    java.util.Map<UUID, String> loadEpicKanoByFeatureId(UUID projectId) {
+        java.util.Map<UUID, String> map = new java.util.HashMap<>();
+        if (featureRepository == null || projectId == null) {
+            return map;
+        }
+        try {
+            List<FeatureEntity> features = featureRepository.findByProjectId(projectId);
+            if (features != null) {
+                for (FeatureEntity f : features) {
+                    if (f != null && f.getId() != null && f.getKanoClass() != null && !f.getKanoClass().isBlank()) {
+                        map.put(f.getId(), f.getKanoClass());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return map;
+    }
+
+    public List<TaskEntity> orderQueuedTasksByKano(List<TaskEntity> queuedTasks, java.util.Map<UUID, String> epicKanoByFeatureId) {
+        if (queuedTasks == null || queuedTasks.size() <= 1) {
+            return queuedTasks == null ? List.of() : queuedTasks;
+        }
+        return queuedTasks.stream()
+                .sorted(java.util.Comparator.comparingInt(this::queuedDispatchClass)
+                        .thenComparingInt(t -> kanoDispatchRank(resolveTaskKanoClass(t, epicKanoByFeatureId))))
+                .toList();
+    }
+
+    public static String resolveTaskKanoClass(TaskEntity task, java.util.Map<UUID, String> epicKanoByFeatureId) {
+        if (task == null) {
+            return com.eneik.production.services.compiler.KanoClass.UNCLASSIFIED;
+        }
+        if (epicKanoByFeatureId != null && task.getFeatureId() != null) {
+            String fromEpic = epicKanoByFeatureId.get(task.getFeatureId());
+            if (fromEpic != null && !fromEpic.isBlank()) {
+                return fromEpic;
             }
         }
+        if (task.getPayload() != null && task.getPayload().hasNonNull("kano_class")) {
+            String fromPayload = task.getPayload().path("kano_class").asText("");
+            if (!fromPayload.isBlank()) {
+                return fromPayload;
+            }
+        }
+        return com.eneik.production.services.compiler.KanoClass.UNCLASSIFIED;
+    }
 
+    public static int kanoDispatchRank(String kanoClass) {
+        if (kanoClass == null || kanoClass.isBlank()) {
+            return 2;
+        }
+        String norm = kanoClass.trim().toLowerCase(Locale.ROOT);
+        if (norm.contains("must")) {
+            return 0;
+        }
+        if (norm.contains("performance") || norm.contains("one-dimensional")) {
+            return 1;
+        }
+        if (norm.contains("attractive") || norm.contains("delight")) {
+            return 3;
+        }
+        if (norm.contains("reverse") || norm.contains("waste")) {
+            return 4;
+        }
+        return 2;
+    }
+
+    public static boolean isAttractiveKano(String kanoClass) {
+        return kanoDispatchRank(kanoClass) == 3;
+    }
+
+    public static boolean isReverseKano(String kanoClass) {
+        return kanoDispatchRank(kanoClass) == 4;
+    }
+
+    private String getRoleSpecificAssignment(String wishlistText, String roleTag) {
         switch (roleTag) {
             case "BARCAN-TAG-03":
                 return "Design the user interface, screen layouts and design elements for the feature: \""
@@ -7547,7 +7643,7 @@ public class ProjectFlowService {
                 return "Implement the server-side business logic, API endpoints, database migrations and "
                         + "unit tests for the feature: \"" + wishlistText + "\".";
             case "BARCAN-TAG-11":
-                return "Implement the Svelte frontend components, their interactions and the API "
+                return "Implement the frontend components, their interactions and the API "
                         + "integration for the feature: \"" + wishlistText + "\", per docs/DESIGN_SYSTEM.md.";
             case "BARCAN-TAG-06":
                 return "Write automated E2E and integration tests verifying the feature: \""

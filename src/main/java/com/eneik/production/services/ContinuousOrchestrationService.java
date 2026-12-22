@@ -1533,18 +1533,16 @@ public class ContinuousOrchestrationService {
         wishlist.setTocConstraintRef("PERPETUAL_AUTOPOIESIS");
         wishlist.setStatus(WishlistStatus.pending);
         wishlist.setLeanValue(com.eneik.production.models.persistence.LeanValue.essential);
-        wishlist.setSixSigmaMetric("institutional_purity_index");
+        wishlist.setSixSigmaMetric("quality_hardening_index");
         wishlist.setCynefinDomain("clear");
-        wishlist.setContent("NIKLAS_LUHMANN_01_AUTOPOIETIC_CLOSURE (D014 / Mechanism #8): Continuous autonomous evolution: "
-                + "1) Eliminate UI abstraction leaks (D010: purge DeepSeek branding and 1713 document counters; enforce institutional branding); "
-                + "2) Temporal chat continuity (D002: bind chat sessions to localStorage and backend session state); "
-                + "3) Dynamic document generator (D003: implement /api/generate/docx, /api/generate/xlsx, /api/generate/pdf); "
-                + "4) Targeted packaging (D007: replace static 15-document mock download with dynamic targeted bundle generation).");
-        wishlist.setJtbd("When product queue is idle, the factory must continuously evolve and harden product quality without waiting for human intervention.");
-        wishlist.setAcceptanceCriteria("Given an idle factory state, "
-                + "When perpetual autopoiesis triggers, "
-                + "Then institutional UI purity is verified (zero DeepSeek/1713 leaks), chat session continuity is persistent, and dynamic generation endpoints are functional.");
-        wishlist.setDod("Mechanism #8 verified: D010, D002, D003, D007 and D014 compliance 100% green.");
+        wishlist.setContent("Quality hardening check (D010/D002/D008): verify domain-neutral UI purity "
+                + "(no leaked internal model names), deterministic test reproducibility, and contract compliance for project "
+                + project.getName() + ".");
+        wishlist.setJtbd("Verify core product contracts and eliminate placeholder or branding leaks without altering declared scope.");
+        wishlist.setAcceptanceCriteria("Given the active project codebase, "
+                + "When verification runs, "
+                + "Then zero internal LLM model leaks or unverified placeholder stubs remain.");
+        wishlist.setDod("Domain-neutral hardening verified: D010, D002, D008 checks 100% green.");
 
         wishlistRepository.save(wishlist);
         log.info("Luhmann D014: Triggered PERPETUAL_AUTOPOIESIS evolution wishlist {} for project {}",

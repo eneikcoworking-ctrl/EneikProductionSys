@@ -239,22 +239,19 @@ class LocalVerificationRunnerResourceTest {
         Path staticIndex = tempDir.resolve("src/main/resources/static/index.html");
         String updatedStatic = Files.readString(staticIndex, StandardCharsets.UTF_8);
 
-        // 1. D010: Zero DeepSeek mentions
+        // 1. D010: Zero DeepSeek mentions & domain-neutral replacement (no client-specific CRIE hardcode)
         assertFalse(updatedStatic.contains("DeepSeek"), "Must cleanse all DeepSeek model branding");
-        assertTrue(updatedStatic.contains("Учебно-методического управления ФБУН ЦНИИ Эпидемиологии"), "Must use institutional branding");
-
-        // 2. D010: Zero 1713 document counter
-        assertFalse(updatedStatic.contains("1713 документов"), "Must eliminate hardcoded file counters");
-
-        // 3. D002: Session persistence injected
-        assertTrue(updatedStatic.contains("localStorage"), "Must inject session persistence for chat");
-
-        // 4. D003 / D007: Dynamic export endpoints
-        assertTrue(updatedStatic.contains("/api/generate/"), "Must wire dynamic generation endpoints");
+        assertTrue(updatedStatic.contains("AI Assistant"), "Must replace leaked model branding with domain-neutral label");
+        assertFalse(updatedStatic.contains("ФБУН ЦНИИ Эпидемиологии Роспотребнадзора"),
+                "Pass 2: must NEVER inject client-specific CRIE branding into generic products");
+        assertFalse(updatedStatic.contains("crie_chat_history"),
+                "Pass 2: must NEVER inject client-specific CRIE localStorage keys");
+        assertFalse(updatedStatic.contains("/api/generate/bundle?specialty=31.08.36"),
+                "Pass 2: must NEVER inject client-specific CRIE bundle endpoints");
 
         // Abstraction lock passes
         var lockResult = runner.verifyLevelOfAbstractionLock(tempDir);
-        assertTrue(lockResult.passed(), "Abstraction lock must pass with institutional purity");
+        assertTrue(lockResult.passed(), "Abstraction lock must pass once leaky branding is cleansed");
     }
 
     @Test

@@ -215,6 +215,14 @@ public class AutoMergeService {
         }
     }
 
+    /**
+     * Pass 2 (Cynefin chaotic guard): review approval is ALWAYS mandatory before merge,
+     * including in the Cynefin "chaotic" domain (zero pre-merge review bypass).
+     */
+    public static boolean shouldExecuteMerge(PrReviewEntity review, boolean isChaotic) {
+        return review != null && review.isApproved();
+    }
+
     public void executeAutoMergeCycle() {
         if (settingsService.effectiveBoolean("github_enabled")) {
             GitHubApiBudgetService.GuardDecision githubGuard =
@@ -264,13 +272,13 @@ public class AutoMergeService {
                 if (task != null && reconcileReviewAgainstTaskOutcome(review, task)) {
                     continue;
                 }
-                if (isChaotic) {
-                    // Cynefin "chaotic" domain: act first to stabilize, sense/respond afterward — the merge
-                    // proceeds on green CI alone, and executeMerge() below unconditionally records a
-                    // high-priority chaotic_debt wishlist item so the bypass is always followed up on review.
+                if (shouldExecuteMerge(review, isChaotic)) {
                     executeMerge(review);
-                } else if (review.isApproved()) {
-                    executeMerge(review);
+                } else if (isChaotic) {
+                    // Pass 2 (Cynefin chaotic guard): chaotic tasks get urgent model/priority routing,
+                    // NEVER a pre-merge review bypass. Mandatory approval is required before executeMerge.
+                    log.info("Cynefin chaotic guard: PR #{} for task {} awaits mandatory pre-merge review approval (review bypass disabled)",
+                            review.getPrNumber(), task != null ? task.getId() : null);
                 }
             } finally {
                 LogScope.clear();

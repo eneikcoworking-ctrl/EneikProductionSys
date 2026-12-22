@@ -147,9 +147,9 @@ class SimulationStubDetectorTest {
     void testDetectsLeakyModelBrandingAndCounters() {
         String leakyUiContent = """
                 <div class="chat-header">
-                  <h2>Интеллектуальный ассистент на базе DeepSeek-V3</h2>
-                  <span class="badge">1713 документов в базе</span>
-                  <a href="/archive.zip" class="btn">Скачать архив (15 документов)</a>
+                  <h2>AI Assistant powered by DeepSeek-V3</h2>
+                  <span class="badge">TODO_COUNT items</span>
+                  <a href="/archive.zip" class="btn">Download static archive</a>
                 </div>
                 """;
 

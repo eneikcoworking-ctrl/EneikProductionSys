@@ -878,7 +878,9 @@ public class FalsificationCycleService {
             }
         }
         if (targetMarkets.isEmpty()) {
-            targetMarkets = List.of("DE", "US");
+            // Pass 2 (Barcan Marcus actualism / scope hygiene): never inject default DE/US statutory duties
+            // when a project has not explicitly declared targetMarkets.
+            return "                  * No target markets declared on this project (targetMarkets is blank). Do not apply jurisdiction-specific DE/US legal duties; evaluate only requirements grounded in the project's actual brief and codebase.";
         }
 
         StringBuilder contextBuilder = new StringBuilder();

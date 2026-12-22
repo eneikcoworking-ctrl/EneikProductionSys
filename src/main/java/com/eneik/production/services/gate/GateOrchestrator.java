@@ -25,6 +25,14 @@ public class GateOrchestrator {
     private final ObjectMapper objectMapper;
     private final ClientDeliverableReadinessService readinessService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.philosophy.BarcanMarcusPatternEngine barcanPatternEngine =
+            new com.eneik.production.services.philosophy.BarcanMarcusPatternEngine();
+
+    public void setBarcanPatternEngine(com.eneik.production.services.philosophy.BarcanMarcusPatternEngine barcanPatternEngine) {
+        this.barcanPatternEngine = barcanPatternEngine;
+    }
+
     public GateOrchestrator(List<GateCheck> gateChecks, TaskRepository taskRepository, TaskGateLogRepository taskGateLogRepository,
             ObjectMapper objectMapper, ClientDeliverableReadinessService readinessService) {
         this.gateChecks = gateChecks;
@@ -108,12 +116,36 @@ public class GateOrchestrator {
         stages.stream().map(Enum::name).sorted().forEach(stageNames::add);
 
         ArrayNode checks = report.putArray("checks");
+        StringBuilder gateQuery = new StringBuilder();
+        if (task.getTitle() != null) {
+            gateQuery.append(task.getTitle()).append(' ');
+        }
         for (GateResult res : results) {
             ObjectNode checkNode = checks.addObject();
             checkNode.put("name", res.checkName());
             checkNode.put("passed", res.passed());
             ArrayNode failReasons = checkNode.putArray("failureReasons");
-            res.failureReasons().forEach(failReasons::add);
+            res.failureReasons().forEach(reason -> {
+                failReasons.add(reason);
+                gateQuery.append(reason).append(' ');
+            });
+        }
+
+        // Pass 2 (Barcan Marcus 0-token gate guardrails): attach deterministic philosopher proof obligations
+        if (barcanPatternEngine != null && barcanPatternEngine.isIndexLoaded()) {
+            String roleTag = task.getRole() != null ? task.getRole().getTag() : "";
+            var bundle = barcanPatternEngine.lookup(roleTag, gateQuery.toString(), 2);
+            if (!bundle.patterns().isEmpty()) {
+                ArrayNode guardrailsNode = report.putArray("barcanGuardrails");
+                for (var gp : bundle.patterns()) {
+                    ObjectNode gn = guardrailsNode.addObject();
+                    gn.put("patternId", gp.patternId());
+                    gn.put("philosopherRu", gp.philosopherNameRu());
+                    gn.put("barcanTag", gp.barcanTag());
+                    gn.put("defectId", gp.defectId());
+                    gn.put("proofObligation", gp.proofObligation());
+                }
+            }
         }
 
         task.setQualityGatePassed(allPassed);

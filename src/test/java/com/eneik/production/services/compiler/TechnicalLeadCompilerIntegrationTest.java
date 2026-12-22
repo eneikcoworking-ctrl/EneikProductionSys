@@ -205,8 +205,10 @@ public class TechnicalLeadCompilerIntegrationTest {
 
         assertTrue(task.getDescription().contains("\u0421\u0434\u0435\u043b\u0430\u0442\u044c \u043b\u0438\u0447\u043d\u044b\u0439 \u043a\u0430\u0431\u0438\u043d\u0435\u0442"));
         assertTrue(task.getDescription().contains("Original Brief"));
-        assertTrue(task.getDescription().contains("When this slice is delivered"));
-        assertTrue(task.getDescription().contains("do not paste the raw Original Brief verbatim into the PR narrative"));
+        // Pass 2 (Barcan Marcus LineageEnvelope): Russian JTBD is preserved verbatim instead of being replaced by English fallback
+        assertTrue(task.getDescription().contains("\u041a\u043b\u0438\u0435\u043d\u0442 \u0445\u043e\u0447\u0435\u0442 \u043b\u0438\u0447\u043d\u044b\u0439 \u043a\u0430\u0431\u0438\u043d\u0435\u0442"));
+        assertTrue(task.getDescription().contains("Lineage Envelope (Barcan Marcus Actualist Grounding - Immutable)"));
+        assertFalse(task.getDescription().contains("When this slice is delivered"));
     }
 
     @Test
@@ -238,9 +240,11 @@ public class TechnicalLeadCompilerIntegrationTest {
         assertEquals(task.getId(), tasks.get(0).getId());
         assertEquals("BARCAN-TAG-03", task.getRole().getTag());
         assertNull(task.getDependsOn());
-        assertTrue(task.getFileScope().contains("frontend/src/components/ChessBoard.svelte"));
+        // Pass 2: zero hardcoded ChessBoard.svelte/ChessService.java special-casing; neutral identifier used
+        assertFalse(task.getFileScope().contains("ChessBoard.svelte"));
         assertFalse(task.getFileScope().contains("src/main/java/com/eneik/production/services/ChessService.java"));
         assertFalse(task.getFileScope().contains("frontend/src/App.svelte"));
+        assertTrue(task.getFileScope().contains("frontend/src/components/"));
     }
 
     // Smart-decomposition v2 (2026-07-31): general, code-enforced cross-эпик file-collision guard,

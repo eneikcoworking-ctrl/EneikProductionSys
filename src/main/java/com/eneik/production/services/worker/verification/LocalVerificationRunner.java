@@ -482,21 +482,14 @@ public class LocalVerificationRunner {
             String svelteCode = Files.exists(appSvelte) ? Files.readString(appSvelte, StandardCharsets.UTF_8) : "";
 
             if (sourceHtml != null && !sourceHtml.isBlank()) {
-                // Mechanism #8 (D010, D002, D003, D007): Institutional purity and dynamic generation
+                // Mechanism #8 (D010): Domain-neutral UI purity (strip LLM model branding leaks, no client-specific hardcodes)
                 sourceHtml = cleanseAndEnforceInstitutionalIntegrity(sourceHtml);
 
                 boolean needsSync = true;
                 if (Files.exists(targetIndex)) {
                     String existingTarget = Files.readString(targetIndex, StandardCharsets.UTF_8);
-                    // Check if existing target has outdated placeholder ("пакет из 15 документов" or missing specialties or leaky branding)
-                    boolean targetHasStaleMock = existingTarget.contains("пакет из 15 документов")
-                            || existingTarget.contains("Сводный пакет институциональных документов")
-                            || existingTarget.contains("DeepSeek")
-                            || existingTarget.contains("1713 документов");
-                    boolean targetHasSpecialties = existingTarget.contains("31.08.36") && existingTarget.contains("31.08.35");
-                    boolean svelteHasSpecialties = svelteCode.contains("31.08.36");
-
-                    if (!targetHasStaleMock && (targetHasSpecialties || !svelteHasSpecialties) && existingTarget.length() >= sourceHtml.length() * 0.9) {
+                    boolean targetHasLeakyBranding = existingTarget.contains("DeepSeek") || existingTarget.contains("ChatGPT");
+                    if (!targetHasLeakyBranding && existingTarget.equals(sourceHtml)) {
                         needsSync = false;
                     }
                 }
@@ -523,7 +516,8 @@ public class LocalVerificationRunner {
 
     /**
      * Alvin Goldman Level of Abstraction Lock (D010, ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK):
-     * Falsifies decoupling between Svelte component specification and static presentation layer.
+     * Falsifies decoupling between frontend component specification and static presentation layer.
+     * Strictly domain-neutral (Pass 2: zero client-specific hardcodes).
      */
     public VerificationResult verifyLevelOfAbstractionLock(Path worktreePath) {
         if (worktreePath == null || !Files.isDirectory(worktreePath)) {
@@ -545,50 +539,16 @@ public class LocalVerificationRunner {
         }
 
         try {
-            String svelte = Files.readString(appSvelte, StandardCharsets.UTF_8);
             String staticHtml = Files.readString(staticIndex, StandardCharsets.UTF_8);
 
-            // Stale static mock detection
-            if ((staticHtml.contains("пакет из 15 документов") || staticHtml.contains("Сводный пакет институциональных документов"))
-                    && svelte.contains("31.08.36")) {
+            // Mechanism #8 (D010): Domain-neutral leaky LLM branding detection
+            if (staticHtml.contains("DeepSeek") || staticHtml.contains("ChatGPT")) {
                 compileAndSyncFrontendToStatic(worktreePath);
                 staticHtml = Files.readString(staticIndex, StandardCharsets.UTF_8);
-                if (staticHtml.contains("пакет из 15 документов") || !staticHtml.contains("31.08.36")) {
+                if (staticHtml.contains("DeepSeek") || staticHtml.contains("ChatGPT")) {
                     return VerificationResult.failure(102,
-                            "ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK (D010): static/index.html contains stale static mockup decoupled from App.svelte",
-                            "D010_LEVEL_OF_ABSTRACTION_GAP: stale mockup in static/index.html");
-                }
-            }
-
-            if (svelte.contains("31.08.36") && !staticHtml.contains("31.08.36")) {
-                compileAndSyncFrontendToStatic(worktreePath);
-                staticHtml = Files.readString(staticIndex, StandardCharsets.UTF_8);
-                if (!staticHtml.contains("31.08.36")) {
-                    return VerificationResult.failure(102,
-                            "ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK (D010): static/index.html lacks domain specialties defined in App.svelte",
-                            "D010_LEVEL_OF_ABSTRACTION_GAP: missing specialties in static/index.html");
-                }
-            }
-
-            // Mechanism #8 (D010): Leaky branding detection
-            if (staticHtml.contains("DeepSeek")) {
-                compileAndSyncFrontendToStatic(worktreePath);
-                staticHtml = Files.readString(staticIndex, StandardCharsets.UTF_8);
-                if (staticHtml.contains("DeepSeek")) {
-                    return VerificationResult.failure(102,
-                            "ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK (D010): static/index.html leaks model branding (DeepSeek)",
+                            "ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK (D010): static/index.html leaks internal LLM model branding",
                             "D010_LEVEL_OF_ABSTRACTION_GAP: leaky model branding");
-                }
-            }
-
-            // Mechanism #8 (D010): Hardcoded counter detection
-            if (staticHtml.contains("1713 документов") || staticHtml.contains("1713 документа")) {
-                compileAndSyncFrontendToStatic(worktreePath);
-                staticHtml = Files.readString(staticIndex, StandardCharsets.UTF_8);
-                if (staticHtml.contains("1713 документов")) {
-                    return VerificationResult.failure(102,
-                            "ELVIN_GOLDMAN_16_LEVEL_OF_ABSTRACTION_LOCK (D010): static/index.html contains hardcoded document counter",
-                            "D010_LEVEL_OF_ABSTRACTION_GAP: hardcoded document counter");
                 }
             }
         } catch (Exception e) {
@@ -599,63 +559,16 @@ public class LocalVerificationRunner {
     }
 
     /**
-     * Mechanism #8 (D010, D002, D003, D007): Institutional purity, session continuity & dynamic generation.
+     * Mechanism #8 (D010): Domain-neutral UI purity — strips leaked internal LLM model names
+     * without injecting any client-specific branding, endpoints, or scripts.
      */
     public String cleanseAndEnforceInstitutionalIntegrity(String rawHtml) {
         if (rawHtml == null) return "";
         String cleansed = rawHtml;
 
-        // 1. D010: Eliminate leaky model branding -> institutional authority
-        cleansed = cleansed.replaceAll("(?i)\\bdeepseek(?:-coder|-chat|-r1|-v3)?\\b",
-                "Интеллектуальный консультант Учебно-методического управления ФБУН ЦНИИ Эпидемиологии Роспотребнадзора");
-        cleansed = cleansed.replaceAll("(?i)\\bchatgpt\\b",
-                "Интеллектуальный консультант");
-
-        // 2. D010: Eliminate technical file counters -> institutional knowledge base
-        cleansed = cleansed.replaceAll("(?iu)1713\\s*(?:документ[а-яё]*|док\\.|doc)",
-                "База знаний нормативных актов и стандартов");
-        cleansed = cleansed.replaceAll("(?iu)(?:документов|кол-во документов|всего документов)\\s*:\\s*1713",
-                "Нормативная база: актуализирована");
-
-        // 3. D007 & D003: Eliminate static mock archive stubs -> dynamic target generator
-        cleansed = cleansed.replaceAll("(?i)(?:пакет из 15 документов|15 типовых документов|Сводный пакет институциональных документов)",
-                "Целевой комплект документов по запросу");
-        cleansed = cleansed.replaceAll("href=[\"'][^\"']*(?:archive|documents|packet)\\.zip[\"']",
-                "href=\"/api/generate/bundle?specialty=31.08.36&format=zip\"");
-
-        // 4. D002: Ensure session persistence in client UI
-        if (!cleansed.contains("localStorage")) {
-            String persistenceSnippet = """
-                <script>
-                  // D002: Temporal Continuity & Session Persistence
-                  window.addEventListener('DOMContentLoaded', () => {
-                    const saved = localStorage.getItem('crie_chat_history');
-                    if (saved && window.restoreChatSession) {
-                      try { window.restoreChatSession(JSON.parse(saved)); } catch (e) {}
-                    }
-                  });
-                  window.persistChatSession = (history) => {
-                    try { localStorage.setItem('crie_chat_history', JSON.stringify(history)); } catch (e) {}
-                  };
-                </script>
-                """;
-            if (cleansed.contains("</head>")) {
-                cleansed = cleansed.replace("</head>", persistenceSnippet + "</head>");
-            } else if (cleansed.contains("<body")) {
-                cleansed = persistenceSnippet + cleansed;
-            } else {
-                cleansed = cleansed + persistenceSnippet;
-            }
-        }
-
-        // 5. D003: Ensure dynamic export endpoints are wired
-        if (!cleansed.contains("/api/generate/docx") && cleansed.contains("</body")) {
-            String dynamicExportSnippet = """
-                <div id="dynamic-document-generators" style="display:none;" data-endpoints="/api/generate/docx,/api/generate/xlsx,/api/generate/pdf"></div>
-                """;
-            int bodyIdx = cleansed.indexOf("</body>");
-            cleansed = cleansed.substring(0, bodyIdx) + dynamicExportSnippet + cleansed.substring(bodyIdx);
-        }
+        // D010: Eliminate leaky internal LLM model branding (strictly domain-neutral)
+        cleansed = cleansed.replaceAll("(?i)\\bdeepseek(?:-coder|-chat|-r1|-v3|-v4)?\\b", "AI Assistant");
+        cleansed = cleansed.replaceAll("(?i)\\bchatgpt\\b", "AI Assistant");
 
         return cleansed;
     }

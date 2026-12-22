@@ -328,6 +328,14 @@ public class TechnicalLeadCompiler {
     private final com.eneik.production.services.GeminiContextService geminiContextService;
     private final com.eneik.production.kaizen.service.DefectJournalService defectJournalService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.philosophy.BarcanMarcusPatternEngine barcanPatternEngine =
+            new com.eneik.production.services.philosophy.BarcanMarcusPatternEngine();
+
+    public void setBarcanPatternEngine(com.eneik.production.services.philosophy.BarcanMarcusPatternEngine barcanPatternEngine) {
+        this.barcanPatternEngine = barcanPatternEngine;
+    }
+
     private static final String TECH_LEAD_ROLE_TAG = "BARCAN-TAG-09";
     private static final String FLYWAY_MIGRATION_DIR = "src/main/resources/db/migration";
 
@@ -457,7 +465,16 @@ public class TechnicalLeadCompiler {
         wishlist.setCompiledByRole(technicalLeadRoleTag);
         wishlist.setJtbd(jtbd);
         wishlist.setLeanValue(leanValue);
-        wishlist.setTocConstraintRef(tocConstraintRef);
+        String rootConstraintRef = null;
+        if (wishlist.getOriginWishlistId() != null) {
+            rootConstraintRef = wishlistRepository.findById(wishlist.getOriginWishlistId())
+                    .map(WishlistEntity::getTocConstraintRef)
+                    .orElse(null);
+        }
+        // Pass 2 (Barcan Marcus LineageEnvelope): once a concrete tocConstraintRef exists on the root
+        // or slice wishlist, LLM compilation output MUST NOT overwrite it.
+        wishlist.setTocConstraintRef(LineageEnvelope.preserveConstraintRef(
+                rootConstraintRef, wishlist.getTocConstraintRef(), tocConstraintRef));
         wishlist.setSixSigmaMetric(sixSigmaMetric);
         wishlist.setDod(dod);
         wishlist.setAcceptanceCriteria(acceptanceCriteria);
@@ -646,10 +663,15 @@ public class TechnicalLeadCompiler {
         // did, so the Jules session list and task titles across a project were full of indistinguishable
         // "API Slice" entries. Each slice already has its own unique wishlist id (sliceWishlist, created
         // per-slice in buildTaskGraphForOneEpic) - reuse it as the distinguishing suffix.
+        LineageEnvelope lineageEnvelope = buildLineageEnvelope(project, wishlist);
+        com.eneik.production.services.philosophy.BarcanMarcusPatternEngine.BarcanGuardrailBundle barcanGuardrails =
+                resolveBarcanGuardrails(roleTag, wishlist, lineageEnvelope);
+
         String shortTitle = TaskTitleBuilder.build(roleTag, taskTitleSource(wishlist, atomicGoal))
                 + " (" + shortId(wishlist.getId()) + ")";
         task.setTitle(shortTitle);
-        String taskDescription = buildTaskDescription(wishlist, roleTag, atomicGoal, dod, kano, cynefin, flywayCache);
+        String taskDescription = buildTaskDescription(wishlist, roleTag, atomicGoal, dod, kano, cynefin,
+                flywayCache, lineageEnvelope, barcanGuardrails);
         task.setDescription(taskDescription);
 
         // Creation-time duplicate guard (2026-07-26) - defense in depth beyond the semantic-key check
@@ -686,7 +708,22 @@ public class TechnicalLeadCompiler {
         payload.put("lean_value", wishlist.getLeanValue().name());
         payload.put("kano_class", kano);
         payload.put("cynefin_domain", cynefin);
-        payload.put("toc_constraint_ref", wishlist.getTocConstraintRef());
+        payload.put("toc_constraint_ref", lineageEnvelope.tocConstraintRef());
+        payload.put("lineage_root_wishlist_id", lineageEnvelope.rootWishlistId() != null ? lineageEnvelope.rootWishlistId().toString() : "");
+        payload.put("lineage_raw_operator_brief", lineageEnvelope.rawOperatorBrief());
+        payload.put("lineage_toc_constraint_ref", lineageEnvelope.tocConstraintRef());
+        payload.put("lineage_brief_sha256", lineageEnvelope.briefSha256());
+        if (barcanGuardrails != null && !barcanGuardrails.patterns().isEmpty()) {
+            com.fasterxml.jackson.databind.node.ArrayNode guardArr = payload.putArray("barcan_guardrails");
+            for (var gp : barcanGuardrails.patterns()) {
+                ObjectNode gn = guardArr.addObject();
+                gn.put("pattern_id", gp.patternId());
+                gn.put("philosopher_ru", gp.philosopherNameRu());
+                gn.put("barcan_tag", gp.barcanTag());
+                gn.put("defect_id", gp.defectId());
+                gn.put("proof_obligation", gp.proofObligation());
+            }
+        }
         payload.put("six_sigma_metric", wishlist.getSixSigmaMetric());
         payload.put("dod", dod);
         payload.put("ems_management_system", "Eneik Management System");
@@ -1007,73 +1044,51 @@ public class TechnicalLeadCompiler {
                 workspaceDir = null;
             }
         }
-        // 2026-08-14 (bug-hunt sweep): this used to fall back to new File(".") - the FACTORY's own process
-        // CWD, not this project's workspace - whenever workspacePath was unset/missing. A wish mentioning
-        // "chess...engine" then matched the factory's own frontend/src/dashboard/forge/EngineForge.svelte
-        // by coincidental keyword collision, preempting the intended predicted-path fallback below with an
-        // unrelated real file from a completely different project's UI. No workspace means no real files can
-        // safely be searched - skip straight to the predicted-path fallback instead of scanning ambient CWD.
-        java.util.List<String> keywords = new java.util.ArrayList<>();
-        String lowerWish = wishContent != null ? wishContent.toLowerCase(java.util.Locale.ROOT) : "";
-        if (lowerWish.contains("chess") || lowerWish.contains("шахмат")) {
-            keywords.add("chess");
-            keywords.add("game");
-            keywords.add("engine");
-        }
-        if (lowerWish.contains("board") || lowerWish.contains("доск")) {
-            keywords.add("board");
-        }
-        String[] words = lowerWish.split("[^a-zA-Z0-9а-яА-Я]+");
-        java.util.Set<String> stopWords = java.util.Set.of(
-            "with", "from", "that", "this", "recommendation", "based", "task", "completion",
-            "kano", "refactoring", "description", "required", "cleanup", "рекомендация"
-        );
-        for (String w : words) {
-            if (w.length() >= 4 && !stopWords.contains(w)) {
-                keywords.add(w);
-            }
-        }
-
-        java.util.List<java.io.File> foundFiles = new java.util.ArrayList<>();
+        // 2. Zero-token Actualist Repository File Index (Ruth Barcan Marcus, BARCAN-TAG-01_ACTUALIST-OBJECT):
+        // Never scan ambient factory CWD; index only the project's own workspace or bare git mirror.
+        // Supports bilingual RU/EN stems and selects real existing files instead of inventing NewFeatureService.java.
+        java.util.Set<String> bilingualKeywords = ActualistRepoFileIndex.extractBilingualKeywords(wishContent);
+        java.util.List<String> allRepoFiles = new java.util.ArrayList<>();
         if (workspaceDir != null && workspaceDir.exists()) {
-            findFilesWithName(workspaceDir, keywords, foundFiles);
+            allRepoFiles.addAll(ActualistRepoFileIndex.indexWorkspaceFiles(workspaceDir));
+        } else {
+            allRepoFiles.addAll(listBareMirrorFiles(project));
         }
 
-        java.util.List<String> relevantPaths = new java.util.ArrayList<>();
-        for (java.io.File f : foundFiles) {
-            String rel = getRelativePath(workspaceDir, f);
-            if (isRelevantForRole(roleTag, rel)) {
-                relevantPaths.add(rel);
-            }
-        }
-        if (workspaceDir == null && relevantPaths.isEmpty()) {
-            for (String rel : listBareMirrorFiles(project)) {
-                int slash = rel.lastIndexOf('/');
-                String lowerName = (slash >= 0 ? rel.substring(slash + 1) : rel).toLowerCase(java.util.Locale.ROOT);
-                boolean matched = false;
-                for (String kw : keywords) {
-                    if (keywordMatches(lowerName, kw)) {
-                        matched = true;
-                        break;
-                    }
-                }
-                if (matched && isRelevantForRole(roleTag, rel)) {
-                    relevantPaths.add(rel);
-                }
-            }
-        }
+        java.util.List<String> relevantPaths = ActualistRepoFileIndex.selectActualFilesForRole(
+                allRepoFiles, bilingualKeywords, rel -> isRelevantForRole(roleTag, rel));
 
-        // Add found paths to the paths list
+        // Add found real repository paths
         paths.addAll(relevantPaths);
 
-        // 3. If no relevant files found, determine the predicted new path
+        // 3. Only when the repository has NO actual files for this role yet (genuinely empty greenfield),
+        // derive a domain-neutral path (zero Chess/Board hardcodes, deterministic Cyrillic transliteration).
         if (relevantPaths.isEmpty()) {
             String featureName = getFeatureName(wishContent);
 
             // Detect stack based on workspace contents and project configuration
             boolean isNextJsOrReact = isNextJsConfigured(project);
+            boolean isPythonProject = isPythonConfigured(project, allRepoFiles);
 
-            if (isNextJsOrReact) {
+            if (isPythonProject) {
+                String slug = featureName.toLowerCase(java.util.Locale.ROOT);
+                if ("BARCAN-TAG-01".equals(roleTag)) {
+                    paths.add("docs/architecture/" + slug + ".md");
+                } else if ("BARCAN-TAG-02".equals(roleTag) || "BARCAN-TAG-04".equals(roleTag)) {
+                    paths.add("src/" + slug + ".py");
+                } else if ("BARCAN-TAG-06".equals(roleTag)) {
+                    paths.add("tests/test_" + slug + ".py");
+                } else if ("BARCAN-TAG-08".equals(roleTag)) {
+                    paths.add("migrations/" + slug + ".sql");
+                } else if ("BARCAN-TAG-05".equals(roleTag)) {
+                    paths.add("Dockerfile");
+                    paths.add(".github/workflows/ci.yml");
+                } else if ("BARCAN-TAG-12".equals(roleTag)) {
+                    paths.add("docs/contracts/" + slug + ".openapi.yaml");
+                } else {
+                    paths.add("docs/" + slug + ".md");
+                }
+            } else if (isNextJsOrReact) {
                 // Next.js/React structure fallback
                 if ("BARCAN-TAG-01".equals(roleTag)) {
                     paths.add("docs/architecture/" + featureName.toLowerCase(java.util.Locale.ROOT) + ".md");
@@ -1081,13 +1096,13 @@ public class TechnicalLeadCompiler {
                     paths.add("src/app/api/" + featureName.toLowerCase(java.util.Locale.ROOT) + "/route.ts");
                     paths.add("prisma/schema.prisma");
                 } else if ("BARCAN-TAG-03".equals(roleTag)) { // Design
-                    paths.add("src/components/landing/" + featureName + ".tsx");
+                    paths.add("src/components/" + featureName + ".tsx");
                     paths.add("src/app/globals.css");
                 } else if ("BARCAN-TAG-04".equals(roleTag)) {
                     paths.add("src/lib/ai/" + featureName.toLowerCase(java.util.Locale.ROOT) + ".ts");
                 } else if ("BARCAN-TAG-11".equals(roleTag)) { // Frontend
                     paths.add("src/app/" + featureName.toLowerCase(java.util.Locale.ROOT) + "/page.tsx");
-                    paths.add("src/components/landing/" + featureName + ".tsx");
+                    paths.add("src/components/" + featureName + ".tsx");
                 } else if ("BARCAN-TAG-05".equals(roleTag)) {
                     paths.add("Dockerfile");
                     paths.add(".github/workflows/ci.yml");
@@ -1111,7 +1126,7 @@ public class TechnicalLeadCompiler {
                     paths.add("docs/contracts/" + featureName.toLowerCase(java.util.Locale.ROOT) + ".openapi.yaml");
                 }
             } else {
-                // Java Spring Boot structure fallback: strictly bound to product's own namespace and stack
+                // Java structure fallback: strictly bound to product's own namespace and domain-neutral names
                 String productNamespace = resolveEffectiveProductNamespace(project);
                 String productPkgDir = (productNamespace != null && !productNamespace.isBlank())
                         ? productNamespace.trim().replace('.', '/')
@@ -1122,41 +1137,24 @@ public class TechnicalLeadCompiler {
                     paths.add("docs/architecture/" + featureName + ".md");
                 } else if ("BARCAN-TAG-02".equals(roleTag)) { // Backend
                     if (productPkgDir != null) {
-                        if ("Chess".equals(featureName) || "ChessAi".equals(featureName)) {
-                            paths.add("src/main/java/" + productPkgDir + "/services/ChessService.java");
-                            paths.add("src/main/java/" + productPkgDir + "/services/ChessEngine.java");
-                        } else {
-                            paths.add("src/main/java/" + productPkgDir + "/services/" + featureName + "Service.java");
-                        }
+                        paths.add("src/main/java/" + productPkgDir + "/services/" + featureName + "Service.java");
                     }
                 } else if ("BARCAN-TAG-03".equals(roleTag)) { // Design
-                    if ("Chess".equals(featureName) || "ChessAi".equals(featureName)) {
-                        paths.add("frontend/src/components/ChessBoard.svelte");
-                    } else {
-                        paths.add("frontend/src/components/" + featureName + ".svelte");
-                    }
+                    paths.add("frontend/src/components/" + featureName + ".svelte");
                 } else if ("BARCAN-TAG-04".equals(roleTag)) {
                     if (productPkgDir != null) {
                         paths.add("src/main/java/" + productPkgDir + "/services/" + featureName + "AiService.java");
                     }
                     paths.add("src/models/ml/" + featureName + "Model.py");
                 } else if ("BARCAN-TAG-11".equals(roleTag)) { // Frontend
-                    if ("Chess".equals(featureName) || "ChessAi".equals(featureName)) {
-                        paths.add("frontend/src/components/ChessBoard.svelte");
-                    } else {
-                        paths.add("frontend/src/components/" + featureName + ".svelte");
-                    }
+                    paths.add("frontend/src/components/" + featureName + ".svelte");
                 } else if ("BARCAN-TAG-05".equals(roleTag)) {
                     paths.add("Dockerfile.backend");
                     paths.add("docker-compose.yml");
                     paths.add(".github/workflows/ci.yml");
                 } else if ("BARCAN-TAG-06".equals(roleTag)) { // QA
                     if (productPkgDir != null) {
-                        if ("Chess".equals(featureName) || "ChessAi".equals(featureName)) {
-                            paths.add("src/test/java/" + productPkgDir + "/services/ChessServiceTest.java");
-                        } else {
-                            paths.add("src/test/java/" + productPkgDir + "/services/" + featureName + "ServiceTest.java");
-                        }
+                        paths.add("src/test/java/" + productPkgDir + "/services/" + featureName + "ServiceTest.java");
                     }
                 } else if ("BARCAN-TAG-07".equals(roleTag)) {
                     if (productPkgDir != null) {
@@ -1469,25 +1467,26 @@ public class TechnicalLeadCompiler {
         return false;
     }
 
+    private static boolean isPythonConfigured(ProjectEntity project, java.util.List<String> repoFiles) {
+        if (repoFiles != null) {
+            for (String f : repoFiles) {
+                if ("pyproject.toml".equals(f) || "requirements.txt".equals(f) || "setup.py".equals(f)) {
+                    return true;
+                }
+            }
+        }
+        if (project != null && project.getWorkspacePath() != null && !project.getWorkspacePath().isBlank()) {
+            java.io.File ws = new java.io.File(project.getWorkspacePath());
+            if (ws.isDirectory()) {
+                return new java.io.File(ws, "pyproject.toml").exists()
+                        || new java.io.File(ws, "requirements.txt").exists();
+            }
+        }
+        return false;
+    }
+
     private String getFeatureName(String wishContent) {
-        String lower = wishContent != null ? wishContent.toLowerCase(java.util.Locale.ROOT) : "";
-        if (lower.contains("chess") || lower.contains("шахмат")) {
-            if (lower.contains("ai") || lower.contains("сложност") || lower.contains("ии")) {
-                return "ChessAi";
-            }
-            return "Chess";
-        }
-        if (lower.contains("board") || lower.contains("доск")) {
-            return "Board";
-        }
-        // Fallback: try to find any English word of length >= 4
-        String[] words = lower.split("[^a-zA-Z0-9]+");
-        for (String w : words) {
-            if (w.length() >= 4 && !w.equals("with") && !w.equals("from") && !w.equals("that") && !w.equals("this")) {
-                return capitalize(w);
-            }
-        }
-        return "NewFeature";
+        return ActualistRepoFileIndex.deriveNeutralFeatureIdentifier(wishContent);
     }
 
     private String executionNotesForRole(String roleTag) {
@@ -1581,9 +1580,47 @@ public class TechnicalLeadCompiler {
         return errors;
     }
 
+    private LineageEnvelope buildLineageEnvelope(ProjectEntity project, WishlistEntity wishlist) {
+        UUID rootId = wishlist.getOriginWishlistId() != null ? wishlist.getOriginWishlistId() : wishlist.getId();
+        String rawRootBrief = wishlist.getContent();
+        String rootConstraint = null;
+        if (wishlist.getOriginWishlistId() != null) {
+            var rootOpt = wishlistRepository.findById(wishlist.getOriginWishlistId());
+            if (rootOpt.isPresent()) {
+                WishlistEntity root = rootOpt.get();
+                if (root.getContent() != null && !root.getContent().isBlank()) {
+                    rawRootBrief = root.getContent();
+                }
+                rootConstraint = root.getTocConstraintRef();
+            }
+        }
+        String preservedConstraint = LineageEnvelope.preserveConstraintRef(
+                rootConstraint, wishlist.getTocConstraintRef(), wishlist.getTocConstraintRef());
+        return LineageEnvelope.of(
+                rootId,
+                wishlist.getId(),
+                rawRootBrief,
+                preservedConstraint,
+                project != null ? project.getSlug() : ""
+        );
+    }
+
+    private com.eneik.production.services.philosophy.BarcanMarcusPatternEngine.BarcanGuardrailBundle resolveBarcanGuardrails(
+            String roleTag, WishlistEntity wishlist, LineageEnvelope lineageEnvelope) {
+        if (barcanPatternEngine == null) {
+            return null;
+        }
+        String query = (lineageEnvelope != null ? lineageEnvelope.rawOperatorBrief() : "") + " "
+                + defaultText(wishlist.getJtbd(), "") + " "
+                + defaultText(wishlist.getAcceptanceCriteria(), "");
+        return barcanPatternEngine.lookup(roleTag, query, 3);
+    }
+
     private String buildTaskDescription(WishlistEntity wishlist, String roleTag, String atomicGoal,
                                         String dod, String kano, String cynefin,
-                                        FlywayVersionReservation flywayCache) {
+                                        FlywayVersionReservation flywayCache,
+                                        LineageEnvelope lineageEnvelope,
+                                        com.eneik.production.services.philosophy.BarcanMarcusPatternEngine.BarcanGuardrailBundle barcanGuardrails) {
         String jtbd = englishMetadata(wishlist.getJtbd(), fallbackJtbd(wishlist));
         String acceptanceCriteria = acceptanceCriteriaFor(wishlist);
 
@@ -1601,22 +1638,20 @@ public class TechnicalLeadCompiler {
         sb.append("Kano: ").append(kano).append("\n");
         sb.append("Cynefin: ").append(cynefin).append("\n");
         sb.append("JTBD: ").append(jtbd).append("\n\n");
+        if (lineageEnvelope != null) {
+            sb.append(lineageEnvelope.formatForTaskDescription()).append("\n");
+        }
+        if (barcanGuardrails != null) {
+            String guardText = barcanGuardrails.formatForPrompt();
+            if (!guardText.isBlank()) {
+                sb.append(guardText).append("\n");
+            }
+        }
         if (wishlist.getSource() == com.eneik.production.models.persistence.WishlistSource.role_mismatch_followup) {
             sb.append("Operational Trigger: ")
                     .append(englishMetadata(wishlist.getContent(), "Circuit-breaker recovery for a previous Jules session."))
                     .append("\n\n");
         }
-        // 2026-08-07 (Gricean quantity-optimal grounding, ACP-101 - operator directive: "нельзя обрезать и
-        // нельзя давать бриф целиком... это шум"): the real original wishlist text must still reach Jules -
-        // task compilation doesn't route through Gemini, so this is the only place the actual client ask
-        // reaches Jules at all - but a fixed-length truncation of the whole document cuts off at the same
-        // point in the document for every slice regardless of which part that slice actually needs
-        // (confirmed live, test-forty-third: financial-module and design-system slices never received their
-        // own relevant section of a 30,963-char multi-domain brief), and dumping the whole document into
-        // every slice is pure noise for a slice that only needs one part of it. Retrieve only the excerpt of
-        // the ROOT brief whose relevance to THIS slice's own role/JTBD/acceptance-criteria clears the
-        // similarity floor (Grice's Maxim of Quantity, formalized by Sperber & Wilson's Relevance Theory as
-        // cognitive effect over processing effort) - see buildGroundedOriginalBrief.
         String originalBrief = buildGroundedOriginalBrief(wishlist, roleTag, jtbd, acceptanceCriteria);
         if (originalBrief != null && !originalBrief.isBlank()) {
             sb.append("Original Brief (relevant excerpt(s), may be in any language - read and understand it\n")
@@ -1624,16 +1659,6 @@ public class TechnicalLeadCompiler {
                     .append(compactLines(originalBrief, RAW_BRIEF_FALLBACK_MAX_CHARS))
                     .append("\n\n");
         }
-        // Operator directive 2026-07-24 (live incident, test-thirty-seventh PR#6 vs PR#8): this used to be
-        // gated to roleTag.equals("BARCAN-TAG-08") only, on the assumption that Data Schema is the sole
-        // owner of db/migration/. Confirmed live that assumption is false - a BARCAN-TAG-02 (API Slice) task
-        // decided on its own to add its own migration file for tables its slice needed, picked its own
-        // version number, and collided with a concurrently-reserved Data Schema version (both V4, different
-        // filenames, only visible by diffing the two PRs' file lists - the exact gap the V1 incident already
-        // taught us to check for). Any role can end up needing a migration file; reserving one version per
-        // task in the batch (in-memory cache, flushed once) is nearly free even for the many tasks that never
-        // use it - Flyway does not require contiguous version numbers, an unused reservation is simply never
-        // written as a file.
         java.util.Optional<String> reservedVersion = reserveNextFlywayVersion(wishlist.getProjectId(), flywayCache);
         if (reservedVersion.isPresent()) {
             sb.append(buildMandatoryFlywayInstruction(reservedVersion.get())).append("\n\n");
@@ -1642,9 +1667,10 @@ public class TechnicalLeadCompiler {
         sb.append("- ").append(dod).append("\n");
         sb.append("- One branch and one PR are opened for this role only.\n");
         sb.append("- The PR summary includes the exact verification command and result.\n\n");
-        sb.append("Acceptance Criteria:\n").append(compactLines(acceptanceCriteria, 900)).append("\n\n");
+        // Pass 2: preserve full acceptance criteria without 900-char truncation
+        sb.append("Acceptance Criteria:\n").append(compactLines(acceptanceCriteria, 4_000)).append("\n\n");
         sb.append("Boundaries:\n");
-        sb.append("- Write your own clear English PR title and summary describing what you actually built - do not paste the raw Original Brief verbatim into the PR narrative.\n");
+        sb.append("- Write a clear PR title and summary describing what you actually built and how it satisfies the Lineage Envelope / Original Brief.\n");
         sb.append("- Do not implement adjacent slices or other roles.\n");
         sb.append("- Never create, write, modify, or commit anything under a path starting with `.eneik/` "
                 + "(e.g. `.eneik/records/...`, `.eneik/review-verdict.json`, `.eneik/task-plan.json`) unless "
@@ -1983,10 +2009,11 @@ public class TechnicalLeadCompiler {
         if (value == null || value.isBlank()) {
             return fallback;
         }
-        String compact = compactLines(value, 1_000);
+        String compact = compactLines(value, 2_000);
         String lower = compact.toLowerCase(java.util.Locale.ROOT);
-        if (containsNonEnglishSignal(compact)
-                || "automate and transform".equals(lower)
+        // Pass 2 (Barcan Marcus Actualist Grounding): never reject Russian/Cyrillic operator intent.
+        // Only replace known empty legacy placeholders.
+        if ("automate and transform".equals(lower)
                 || "given task merged, then verify feature".equals(lower)) {
             return fallback;
         }
@@ -2007,11 +2034,9 @@ public class TechnicalLeadCompiler {
     private String acceptanceCriteriaFor(WishlistEntity wishlist) {
         String stated = wishlist.getAcceptanceCriteria();
         if (stated == null || stated.isBlank()) {
-            // Unreachable through compileWishlist: validateDefinitionOfReady step 7 refuses a blank criterion
-            // before any task is built. Kept as the answer for any future caller that has not been through it.
             return fallbackAcceptanceCriteria(wishlist);
         }
-        return compactLines(stated, 1_000) + "\n" + fallbackAcceptanceCriteria(wishlist);
+        return compactLines(stated, 3_500) + "\n" + fallbackAcceptanceCriteria(wishlist);
     }
 
     /**
@@ -2108,29 +2133,13 @@ public class TechnicalLeadCompiler {
             }
         }
 
-        boolean isChess = content != null && (content.toLowerCase(java.util.Locale.ROOT).contains("шахмат") ||
-                          content.toLowerCase(java.util.Locale.ROOT).contains("chess"));
-
-        if (isChess) {
-            switch (roleTag) {
-                case "BARCAN-TAG-03":
-                    return "Design the 3D chessboard scene, including piece materials, camera parameters, and lighting in one coherent visual style.";
-                case "BARCAN-TAG-02":
-                    return "Implement chess rules and a computer-opponent algorithm with three difficulty levels using search depth or an evaluation function.";
-                case "BARCAN-TAG-11":
-                    return "Connect the 3D visualization to game logic: piece selection, legal-move highlighting, and move submission to the engine.";
-                case "BARCAN-TAG-06":
-                    return "Create an automated E2E test for the end-to-end game flow against the computer opponent.";
-            }
-        }
-
         switch (roleTag) {
             case "BARCAN-TAG-03":
                 return "Design the user interface, screen states, and visual interaction elements for: \"" + taskSubject + "\" using docs/DESIGN_SYSTEM.md.";
             case "BARCAN-TAG-02":
                 return "Implement backend business logic, API endpoints, database migrations, and unit tests for: \"" + taskSubject + "\".";
             case "BARCAN-TAG-11":
-                return "Implement Svelte frontend components, browser interactions, and API integration for: \"" + taskSubject + "\" using docs/DESIGN_SYSTEM.md.";
+                return "Implement frontend components, browser interactions, and API integration for: \"" + taskSubject + "\" using docs/DESIGN_SYSTEM.md.";
             case "BARCAN-TAG-06":
                 return "Write automated E2E and integration tests to verify: \"" + taskSubject + "\".";
             case "BARCAN-TAG-05":
@@ -2144,22 +2153,7 @@ public class TechnicalLeadCompiler {
         if (rawSubject == null || rawSubject.isBlank()) {
             return "the requested product capability from wishlist item " + wishlist.getId();
         }
-        String compact = rawSubject.replaceAll("\\s+", " ").trim();
-        if (containsNonEnglishSignal(compact)) {
-            return "the client-requested capability from wishlist item " + wishlist.getId()
-                    + "; use the English JTBD and Acceptance Criteria as the source of truth";
-        }
-        return compact;
-    }
-
-    private boolean containsNonEnglishSignal(String value) {
-        if (value == null) {
-            return false;
-        }
-        return value.matches(".*[\\p{IsCyrillic}].*")
-                || value.contains("Ð")
-                || value.contains("Ñ")
-                || value.contains("Р")
-                || value.contains("С");
+        // Pass 2 (Barcan Marcus Actualist Grounding): preserve Russian/Cyrillic and any other language verbatim.
+        return rawSubject.replaceAll("\\s+", " ").trim();
     }
 }

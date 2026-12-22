@@ -1163,7 +1163,8 @@ class ContinuousOrchestrationServiceTest {
         assertEquals(WishlistSource.self_falsification, saved.getSource());
         assertEquals("PERPETUAL_AUTOPOIESIS", saved.getTocConstraintRef());
         assertEquals("BARCAN-TAG-11", saved.getSourceRoleTag());
-        assertTrue(saved.getContent().contains("Mechanism #8"));
+        assertTrue(saved.getContent().contains("Quality hardening check"));
+        assertFalse(saved.getContent().contains("1713"), "Pass 2: zero client-specific CRIE hardcodes");
 
         // Second run does NOT duplicate wishlist if already in flight
         when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))

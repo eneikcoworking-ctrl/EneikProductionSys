@@ -643,8 +643,20 @@ public class GeminiContextService {
         }
     }
 
+    private Path resolvePhilosopherPatternsPath(String relativeSubpath) {
+        Path liveMount = Path.of("/app/eneik-system/docs/philosopher-patterns").resolve(relativeSubpath);
+        if (Files.exists(liveMount)) {
+            return liveMount;
+        }
+        Path hostPath = Path.of("/opt/EneikProductionSys/docs/philosopher-patterns").resolve(relativeSubpath);
+        if (Files.exists(hostPath)) {
+            return hostPath;
+        }
+        return Path.of("docs/philosopher-patterns").resolve(relativeSubpath);
+    }
+
     private String rawPhilosopherPatternFallback(RoleEntity role) {
-        java.nio.file.Path dir = Path.of("docs/philosopher-patterns/philosophers");
+        java.nio.file.Path dir = resolvePhilosopherPatternsPath("philosophers");
         if (!Files.isDirectory(dir)) {
             return "";
         }
@@ -670,7 +682,7 @@ public class GeminiContextService {
 
     private String rawCommonPatternFallback() {
         try {
-            Path path = Path.of("docs/philosopher-patterns/00_COMMON_ANALYTIC_PROGRAMMING_PATTERNS.md");
+            Path path = resolvePhilosopherPatternsPath("00_COMMON_ANALYTIC_PROGRAMMING_PATTERNS.md");
             if (!Files.isRegularFile(path)) {
                 return "";
             }

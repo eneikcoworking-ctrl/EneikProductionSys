@@ -50,19 +50,19 @@ public class SimulationStubDetector {
             "(?i)\\b(lorem ipsum dolor sit amet|explore dashboard|view documentation|interactive session request)\\b"
     );
 
-    // 6. Leaky model branding & technical jargon in client UI (Mechanism #8, D010 Goldman Level of Abstraction Lock)
+    // 6. Leaky model branding & technical jargon in client UI (D010 Goldman Level of Abstraction Lock)
     private static final Pattern LEAKY_MODEL_BRANDING_REGEX = Pattern.compile(
-            "(?i)\\b(deepseek(?:-coder|-chat|-r1|-v3)?|chatgpt)\\b"
+            "(?i)\\b(deepseek(?:-coder|-chat|-r1|-v3|-v4)?|chatgpt)\\b"
     );
 
-    // 7. Hardcoded technical document counter stubs (Mechanism #8, D010)
+    // 7. Generic hardcoded placeholder counters in UI (D010, strictly domain-neutral — zero client-specific hardcodes)
     private static final Pattern HARDCODED_DOCUMENT_COUNTER_REGEX = Pattern.compile(
-            "(?iu)(?:1713\\s*(?:документ[а-яё]*|док\\.|doc)|(?:документов|кол-во документов|всего документов)\\s*:\\s*1713)"
+            "(?iu)(?:TODO_COUNT|PLACEHOLDER_COUNT|9999\\s*(?:items|records|documents|документ[а-яё]*))"
     );
 
-    // 8. Static pre-baked mock archive & 15-document stubs (Mechanism #8, D007 Teleological Action & D003 Contract Drift)
+    // 8. Static pre-baked mock archive download stubs (D007 / D003, domain-neutral)
     private static final Pattern STATIC_MOCK_ARCHIVE_REGEX = Pattern.compile(
-            "(?iu)(?:пакет из 15 документов|15 типовых документов|скачать архив \\(15 документов\\)|сводный пакет институциональных документов|href=[\"'][^\"']*(?:archive|documents|packet)\\.zip[\"'](?!.*(?:format=|target=|scope=|specialty=|query=)))"
+            "(?iu)href=[\"'][^\"']*(?:archive|documents|packet)\\.zip[\"'](?!.*(?:format=|target=|scope=|query=|id=))"
     );
 
     public record SimulacrumFinding(
