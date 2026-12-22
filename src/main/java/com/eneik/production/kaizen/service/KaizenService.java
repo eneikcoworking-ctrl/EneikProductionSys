@@ -1,10 +1,14 @@
 package com.eneik.production.kaizen.service;
 
 import com.eneik.production.kaizen.model.DefectJournalEntity;
+import com.eneik.production.kaizen.model.KaizenPolicyAdjustmentEntity;
 import com.eneik.production.kaizen.model.KaizenProposal;
 import com.eneik.production.kaizen.model.KaizenProposalEntity;
+import com.eneik.production.kaizen.repository.KaizenPolicyAdjustmentRepository;
 import com.eneik.production.kaizen.repository.KaizenProposalRepository;
 import com.eneik.production.models.persistence.EvidenceNodeEntity;
+import com.eneik.production.models.persistence.TaskEntity;
+import com.eneik.production.models.persistence.TaskStatus;
 import com.eneik.production.repositories.EvidenceNodeRepository;
 import com.eneik.production.repositories.TaskRepository;
 import com.eneik.production.services.audit.SixSigmaAuditService;
@@ -49,7 +53,45 @@ public class KaizenService {
     private final LeverPromotionService leverPromotionService;
     private final com.eneik.production.repositories.WishlistRepository wishlistRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private KaizenPolicyAdjustmentRepository policyAdjustmentRepository;
+
     public static final String F1_KAIZEN_CTQ_TARGETING = "F1_KAIZEN_CTQ_TARGETING";
+    public static final int DEFAULT_CONFIRMATION_TASKS = 3;
+    public static final long MAX_WIP_BUFFER_CAP = 3L;
+
+    public void setPolicyAdjustmentRepository(KaizenPolicyAdjustmentRepository policyAdjustmentRepository) {
+        this.policyAdjustmentRepository = policyAdjustmentRepository;
+    }
+
+    public List<KaizenPolicyAdjustmentEntity> getPolicyAdjustments(UUID projectId) {
+        if (policyAdjustmentRepository == null) {
+            return List.of();
+        }
+        return projectId != null
+                ? policyAdjustmentRepository.findByProjectIdAndStatusOrderByAppliedAtDesc(
+                        projectId, KaizenPolicyAdjustmentEntity.STATUS_ACTIVE)
+                : policyAdjustmentRepository.findAll();
+    }
+
+    public Optional<String> activePolicyValue(UUID projectId, String ruleKey) {
+        if (policyAdjustmentRepository == null || ruleKey == null || ruleKey.isBlank()) {
+            return Optional.empty();
+        }
+        List<String> effectiveStatuses = List.of(
+                KaizenPolicyAdjustmentEntity.STATUS_ACTIVE,
+                KaizenPolicyAdjustmentEntity.STATUS_STANDARDIZED);
+        Optional<KaizenPolicyAdjustmentEntity> scoped = projectId != null
+                ? policyAdjustmentRepository.findFirstByProjectIdAndRuleKeyAndStatusInOrderByAppliedAtDesc(
+                        projectId, ruleKey, effectiveStatuses)
+                : Optional.empty();
+        if (scoped != null && scoped.isPresent()) {
+            return Optional.ofNullable(scoped.get().getAppliedValue());
+        }
+        Optional<KaizenPolicyAdjustmentEntity> global = policyAdjustmentRepository
+                .findFirstByRuleKeyAndStatusInOrderByAppliedAtDesc(ruleKey, effectiveStatuses);
+        return global != null ? global.map(KaizenPolicyAdjustmentEntity::getAppliedValue) : Optional.empty();
+    }
 
     public KaizenService(TocSentinelService tocSentinelService,
                           SixSigmaAuditService sixSigmaAuditService,
@@ -701,29 +743,96 @@ public class KaizenService {
                 long currentCap = tocSentinelService.getMaxBufferCapacity();
                 UUID targetProjectId = proposal.getProjectId() != null
                         ? proposal.getProjectId() : sixSigmaAuditService.getActiveProjectId();
-                long newCap = currentCap + 2; // safe floor if this project has no measured task-cycle variance yet
+                long candidateCap = currentCap + 1;
                 if (targetProjectId != null) {
                     var recommendation = constraintIdentificationService.recommendedBufferCapacity(targetProjectId, 3.0);
-                    // Never shrink capacity while responding to a buffer-full alert - the variance-based
-                    // number replaces the ARBITRARINESS of "+2", not the guarantee that this step makes
-                    // forward progress.
-                    newCap = Math.max(currentCap + 1, recommendation.bufferCapacity());
+                    candidateCap = Math.max(currentCap + 1, recommendation.bufferCapacity());
                     log.info("[KAIZEN-ACTION] project={} measured task-cycle-time stdDev={}s over {} samples, throughput={}/s -> recommended buffer={}",
                             targetProjectId, String.format("%.1f", recommendation.stdDevCycleTimeSeconds()),
                             recommendation.sampleSize(), String.format("%.4f", recommendation.throughputPerSecond()),
                             recommendation.bufferCapacity());
                 }
+                // Pass 1 + Pass 4 invariant: never inflate buffer past end-to-end WIP cap (3)
+                long newCap = Math.min(MAX_WIP_BUFFER_CAP, Math.max(1L, candidateCap));
                 tocSentinelService.setMaxBufferCapacity(newCap);
-                log.info("[KAIZEN-ACTION] Micro-tuned DBR Max Buffer Capacity from {} to {} (variance-based, not a hardcoded increment).", currentCap, newCap);
+                defectJournalService.recordDefect(
+                        targetProjectId, null, null, "D011",
+                        "MEDIUM", "BUFFER_TUNING", proposal.getTargetComponent(),
+                        "KAIZEN_PDCA_DO_BUFFER_TUNING",
+                        "Tuned DBR Max Buffer Capacity from " + currentCap + " to " + newCap,
+                        (double) newCap);
+                recordPolicyAdjustment(proposal, targetProjectId, "D011", "toc.max_buffer_capacity",
+                        String.valueOf(currentCap), String.valueOf(newCap));
+                log.info("[KAIZEN-ACTION] Micro-tuned DBR Max Buffer Capacity from {} to {} (capped at WIP<=3).", currentCap, newCap);
             }
             case WASTE_REDUCTION -> {
-                log.info("[KAIZEN-ACTION] Refreshing task queue priorities to eliminate waiting waste.");
+                UUID targetProjectId = proposal.getProjectId() != null
+                        ? proposal.getProjectId() : sixSigmaAuditService.getActiveProjectId();
+                Instant oneHourAgo = Instant.now().minus(1, ChronoUnit.HOURS);
+                List<TaskEntity> queued = targetProjectId != null
+                        ? taskRepository.findByProjectIdAndStatus(targetProjectId, TaskStatus.queued)
+                        : taskRepository.findByStatus(TaskStatus.queued);
+                int boosted = 0;
+                List<TaskEntity> updated = new ArrayList<>();
+                if (queued != null) {
+                    for (TaskEntity t : queued) {
+                        if (t == null || t.isBaselineArchived()) {
+                            continue;
+                        }
+                        if (t.getCreatedAt() != null && t.getCreatedAt().isBefore(oneHourAgo)) {
+                            t.setPriority(Math.min(100, t.getPriority() + 10));
+                            updated.add(t);
+                            boosted++;
+                        }
+                    }
+                    if (!updated.isEmpty()) {
+                        taskRepository.saveAll(updated);
+                    }
+                }
+                String prevVal = activePolicyValue(targetProjectId, "queue.aging_priority_boost").orElse("0");
+                String appliedVal = "boost_10_applied_to_" + boosted + "_stale_tasks";
+                defectJournalService.recordDefect(
+                        targetProjectId, null, null, "D014",
+                        "MEDIUM", "WASTE_REDUCTION", "TaskQueue",
+                        "KAIZEN_PDCA_DO_WASTE_REDUCTION",
+                        "Reprioritized " + boosted + " stale queued task(s) older than 1h (+10 priority)",
+                        (double) boosted);
+                recordPolicyAdjustment(proposal, targetProjectId, "D014", "queue.aging_priority_boost",
+                        prevVal, appliedVal);
+                log.info("[KAIZEN-ACTION] Real PDCA DO (D014): boosted priority on {} stale queued task(s).", boosted);
             }
             case DEFECT_ELIMINATION -> {
-                log.info("[KAIZEN-ACTION] Applied transient defect cleanup policy.");
+                UUID targetProjectId = proposal.getProjectId() != null
+                        ? proposal.getProjectId() : sixSigmaAuditService.getActiveProjectId();
+                String componentKey = sanitizeRuleSegment(proposal.getTargetComponent());
+                String ruleKey = "gate.strict_enforcement." + componentKey;
+                String prevVal = activePolicyValue(targetProjectId, ruleKey).orElse("STANDARD");
+                String appliedVal = "STRICT_BLOCK_AND_POPPER_REQUIRED";
+                defectJournalService.recordDefect(
+                        targetProjectId, null, null, "D008",
+                        "HIGH", "DEFECT_ELIMINATION", proposal.getTargetComponent(),
+                        "KAIZEN_PDCA_DO_GATE_HARDENING",
+                        "Hardened gate rule '" + ruleKey + "' from " + prevVal + " to " + appliedVal,
+                        proposal.getBaselineMetric());
+                recordPolicyAdjustment(proposal, targetProjectId, "D008", ruleKey, prevVal, appliedVal);
+                log.info("[KAIZEN-ACTION] Real PDCA DO (D008): hardened rule '{}' ({} -> {}).", ruleKey, prevVal, appliedVal);
             }
             case SPEED_OPTIMIZATION -> {
-                log.info("[KAIZEN-ACTION] Micro-tuned dynamic timeout sensitivity.");
+                UUID targetProjectId = proposal.getProjectId() != null
+                        ? proposal.getProjectId() : sixSigmaAuditService.getActiveProjectId();
+                String ruleKey = "worker.token_budget_ceiling";
+                String prevVal = activePolicyValue(targetProjectId, ruleKey).orElse("350000");
+                long prevBudget = parseLongSafe(prevVal, 350_000L);
+                long tightenedBudget = Math.max(150_000L, Math.round(prevBudget * 0.85));
+                defectJournalService.recordDefect(
+                        targetProjectId, null, null, "D014",
+                        "MEDIUM", "SPEED_OPTIMIZATION", proposal.getTargetComponent(),
+                        "KAIZEN_PDCA_DO_TOKEN_BUDGET_TIGHTEN",
+                        "Tightened worker token budget ceiling from " + prevBudget + " to " + tightenedBudget,
+                        (double) tightenedBudget);
+                recordPolicyAdjustment(proposal, targetProjectId, "D014", ruleKey,
+                        String.valueOf(prevBudget), String.valueOf(tightenedBudget));
+                log.info("[KAIZEN-ACTION] Real PDCA DO (D014): tightened '{}' {} -> {}.", ruleKey, prevBudget, tightenedBudget);
             }
             // 2026-08-11 (design shop Stage 2.5): the reviewConcerns u-chart stream is the ONE
             // SYSTEMIC_DEFECT source with a real, bounded, autonomous next step already built - see
@@ -794,8 +903,72 @@ public class KaizenService {
         return true;
     }
 
+    private void recordPolicyAdjustment(KaizenProposal proposal, UUID targetProjectId,
+                                        String defectCode, String ruleKey,
+                                        String previousValue, String appliedValue) {
+        if (policyAdjustmentRepository == null) {
+            return;
+        }
+        KaizenPolicyAdjustmentEntity adj = new KaizenPolicyAdjustmentEntity();
+        adj.setProposalId(proposal.getId());
+        adj.setProjectId(targetProjectId);
+        adj.setDefectCode(defectCode);
+        adj.setRuleKey(ruleKey);
+        adj.setPreviousValue(previousValue);
+        adj.setAppliedValue(appliedValue);
+        adj.setBaselineMetric(proposal.getBaselineMetric());
+        adj.setRequiredConfirmationTasks(DEFAULT_CONFIRMATION_TASKS);
+        adj.setTasksObservedAfterApply(0);
+        adj.setStatus(KaizenPolicyAdjustmentEntity.STATUS_ACTIVE);
+        adj.setAppliedAt(Instant.now());
+        policyAdjustmentRepository.save(adj);
+    }
+
+    private static String sanitizeRuleSegment(String component) {
+        if (component == null || component.isBlank()) {
+            return "quality_gate";
+        }
+        return component.trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_.-]+", "_");
+    }
+
+    private static long parseLongSafe(String raw, long fallback) {
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private int countPostApplyTerminalTasks(UUID projectId, Instant appliedAt) {
+        if (appliedAt == null) {
+            return 0;
+        }
+        List<TaskEntity> candidates = projectId != null
+                ? taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId)
+                : taskRepository.findByStatusIn(List.of(TaskStatus.done, TaskStatus.failed, TaskStatus.spike_completed));
+        if (candidates == null || candidates.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (TaskEntity t : candidates) {
+            if (t == null || t.isBaselineArchived()) {
+                continue;
+            }
+            if (!t.isTerminal()) {
+                continue;
+            }
+            Instant ts = t.getUpdatedAt() != null ? t.getUpdatedAt() : t.getCreatedAt();
+            if (ts != null && !ts.isBefore(appliedAt)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /**
-     * Check & Act Phase: Evaluates metric impact after execution and standardizes or reverts.
+     * Check & Act Phase (Pass 4 Real PDCA): evaluates metric impact ONLY after real follow-up tasks
+     * have executed when a persisted {@link KaizenPolicyAdjustmentEntity} is tracked; otherwise
+     * standardizes on verified improvement or reverts the policy adjustment back to {@code previousValue}.
      */
     public KaizenProposal evaluateAndStandardize(String proposalId) {
         KaizenProposal proposal = findProposal(proposalId).orElse(null);
@@ -803,19 +976,58 @@ public class KaizenService {
             return proposal;
         }
 
+        KaizenPolicyAdjustmentEntity adjustment = policyAdjustmentRepository != null
+                ? policyAdjustmentRepository.findFirstByProposalIdOrderByAppliedAtDesc(proposalId).orElse(null)
+                : null;
+
+        if (adjustment != null && KaizenPolicyAdjustmentEntity.STATUS_ACTIVE.equals(adjustment.getStatus())) {
+            int observed = countPostApplyTerminalTasks(
+                    proposal.getProjectId() != null ? proposal.getProjectId() : adjustment.getProjectId(),
+                    proposal.getAppliedAt() != null ? proposal.getAppliedAt() : adjustment.getAppliedAt());
+            adjustment.setTasksObservedAfterApply(observed);
+            if (observed < adjustment.getRequiredConfirmationTasks()) {
+                policyAdjustmentRepository.save(adjustment);
+                log.info("[KAIZEN-PDCA][CHECK-PENDING] Proposal '{}' awaits follow-up confirmation ({}/{} post-apply tasks observed); keeping APPLIED.",
+                        proposal.getId(), observed, adjustment.getRequiredConfirmationTasks());
+                return proposal;
+            }
+        }
+
+        UUID targetProjectId = proposal.getProjectId() != null
+                ? proposal.getProjectId() : sixSigmaAuditService.getActiveProjectId();
         double postMetric = 0.0;
         boolean improved = false;
 
         switch (proposal.getCategory()) {
             case BUFFER_TUNING -> {
                 postMetric = (double) tocSentinelService.getDbrStatus().bufferSize();
-                improved = postMetric <= (proposal.getBaselineMetric() != null ? proposal.getBaselineMetric() : 100.0);
+                double baseline = proposal.getBaselineMetric() != null ? proposal.getBaselineMetric() : 100.0;
+                improved = postMetric <= baseline;
             }
             case DEFECT_ELIMINATION -> {
-                postMetric = sixSigmaAuditService.calculateFullSixSigmaAudit().dpmo();
-                improved = postMetric <= (proposal.getBaselineMetric() != null ? proposal.getBaselineMetric() : 1000.0);
+                var audit = targetProjectId != null
+                        ? sixSigmaAuditService.calculateProjectSixSigmaAudit(targetProjectId)
+                        : sixSigmaAuditService.calculateFullSixSigmaAudit();
+                postMetric = audit != null ? audit.dpmo() : 0.0;
+                double baseline = proposal.getBaselineMetric() != null ? proposal.getBaselineMetric() : 1000.0;
+                improved = postMetric <= baseline;
             }
-            default -> improved = true;
+            case WASTE_REDUCTION -> {
+                Instant oneHourAgo = Instant.now().minus(1, ChronoUnit.HOURS);
+                long staleNow = targetProjectId == null
+                        ? taskRepository.countByCreatedAtBefore(oneHourAgo)
+                        : taskRepository.countByProjectIdAndCreatedAtBefore(targetProjectId, oneHourAgo);
+                postMetric = (double) staleNow;
+                double baseline = proposal.getBaselineMetric() != null ? proposal.getBaselineMetric() : 0.0;
+                improved = postMetric <= baseline;
+            }
+            case SPEED_OPTIMIZATION -> {
+                var kpis = sixSigmaAuditService.computePhysicalKpis(targetProjectId);
+                postMetric = kpis != null ? kpis.tokensPerMergedTask() : 0.0;
+                double baseline = proposal.getBaselineMetric() != null ? proposal.getBaselineMetric() : 350_000.0;
+                improved = postMetric <= baseline;
+            }
+            default -> improved = false;
         }
 
         proposal.setPostMetric(postMetric);
@@ -823,30 +1035,60 @@ public class KaizenService {
         if (improved) {
             proposal.setStatus(KaizenProposal.ProposalStatus.STANDARDIZED);
             String persistedProposalId = saveProposal(proposal);
+            if (adjustment != null) {
+                adjustment.setPostMetric(postMetric);
+                adjustment.setStatus(KaizenPolicyAdjustmentEntity.STATUS_STANDARDIZED);
+                adjustment.setResolvedAt(Instant.now());
+                policyAdjustmentRepository.save(adjustment);
+            }
             deleteMatching(proposal.getCategory(), proposal.getTargetComponent(), proposal.getId(), proposal.getProjectId());
             writeEvidenceNode(persistedProposalId, proposal, EvidenceNodeEntity.Polarity.POSITIVE_CONFIRMATION);
             log.info("[KAIZEN-PDCA][ACT] Standardized micro-improvement '{}'! Post-metric: {} (Baseline: {}).",
                     proposal.getTitle(), postMetric, proposal.getBaselineMetric() != null ? proposal.getBaselineMetric() : 0.0);
         } else {
             proposal.setStatus(KaizenProposal.ProposalStatus.REVERTED);
+            if (adjustment != null) {
+                revertPolicyAdjustment(adjustment, postMetric);
+            }
             writeEvidenceNode(saveProposal(proposal), proposal, EvidenceNodeEntity.Polarity.NEGATIVE_FINDING);
-            log.warn("[KAIZEN-PDCA][ACT] Reverted micro-improvement '{}' due to insufficient gain.", proposal.getTitle());
+            log.warn("[KAIZEN-PDCA][ACT] Reverted micro-improvement '{}' due to regression/insufficient gain (post={} vs baseline={}).",
+                    proposal.getTitle(), postMetric, proposal.getBaselineMetric());
         }
 
         return proposal;
     }
 
+    private void revertPolicyAdjustment(KaizenPolicyAdjustmentEntity adjustment, double postMetric) {
+        if ("toc.max_buffer_capacity".equals(adjustment.getRuleKey()) && adjustment.getPreviousValue() != null) {
+            long prevCap = parseLongSafe(adjustment.getPreviousValue(), 2L);
+            tocSentinelService.setMaxBufferCapacity(Math.max(1L, Math.min(MAX_WIP_BUFFER_CAP, prevCap)));
+        }
+        adjustment.setPostMetric(postMetric);
+        adjustment.setStatus(KaizenPolicyAdjustmentEntity.STATUS_REVERTED);
+        adjustment.setResolvedAt(Instant.now());
+        policyAdjustmentRepository.save(adjustment);
+    }
+
     /**
      * Periodic Kaizen background cycle running ONCE EVERY 2 HOURS (7,200,000 ms).
+     * Pass 4: first checks previously APPLIED proposals against newly completed tasks,
+     * then scans and applies new micro-steps (leaving them APPLIED until follow-up tasks confirm them).
      */
     @Scheduled(fixedRate = 7200000, initialDelay = 60000) // Every 2 hours
     public void periodicKaizenCycle() {
         try {
+            // 1. Check & Act on previously APPLIED proposals once follow-up tasks have completed
+            List<KaizenProposalEntity> appliedProposals = kaizenProposalRepository.findByStatusIn(List.of("APPLIED"));
+            if (appliedProposals != null) {
+                for (KaizenProposalEntity applied : appliedProposals) {
+                    evaluateAndStandardize(applied.getId());
+                }
+            }
+            // 2. Plan & Do new opportunities (do NOT instantaneously standardize on 0 follow-up tasks)
             List<KaizenProposal> scanned = scanForOpportunities();
             for (KaizenProposal p : scanned) {
                 if (p.getExpectedGainPercent() >= 5.0) {
                     applyMicroStep(p.getId());
-                    evaluateAndStandardize(p.getId());
                 }
             }
             applyAutonomouslyActionableSystemicDefects();

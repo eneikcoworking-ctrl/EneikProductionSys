@@ -33,6 +33,9 @@ public class OperationalPolicyService {
     private final OperationalFlowCoreService flowCoreService;
     private final com.eneik.production.services.verdict.VerdictGate verdictGate;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.quality.ProcessControlService processControlService;
+
     public OperationalPolicyService(OperationalFlowCoreService flowCoreService) {
         this(flowCoreService, null);
     }
@@ -43,6 +46,10 @@ public class OperationalPolicyService {
                                     com.eneik.production.services.verdict.VerdictGate verdictGate) {
         this.flowCoreService = flowCoreService;
         this.verdictGate = verdictGate;
+    }
+
+    public void setProcessControlService(com.eneik.production.services.quality.ProcessControlService processControlService) {
+        this.processControlService = processControlService;
     }
 
     /**
@@ -273,12 +280,29 @@ public class OperationalPolicyService {
             }
         }
 
+        // Pass 4 (SPC Automatic Line Stop): when physical KPIs (FPY, Tokens/Merged, Post-Merge Refutation)
+        // breach SPC control limits, stop new orchestration and new queued dispatch until stabilized.
+        String spcStopReason = null;
+        if (allowed && processControlService != null && core.project() != null && core.project().id() != null
+                && (action == OperationalAction.ORCHESTRATE || action == OperationalAction.DISPATCH_QUEUED_TASKS)) {
+            var spcDecision = processControlService.evaluatePhysicalKpiControl(core.project().id(), false);
+            if (spcDecision != null && spcDecision.lineStopRequired()) {
+                allowed = false;
+                spcStopReason = spcDecision.summaryReason();
+            }
+        }
+
         String reason = allowed
                 ? "Operational action " + action + " is allowed in state " + snapshot.currentState() + "."
-                : (prohibition != null && prohibition.prohibited() ? prohibition.explanation() : denialReason(action, core));
+                : (spcStopReason != null
+                        ? spcStopReason
+                        : (prohibition != null && prohibition.prohibited() ? prohibition.explanation() : denialReason(action, core)));
         List<String> blockers = new java.util.ArrayList<>(snapshot.bottlenecks().stream().map(FlowSpineDto.Bottleneck::type).toList());
         if (prohibition != null && prohibition.prohibited()) {
             blockers.add(prohibition.ruleName());
+        }
+        if (spcStopReason != null) {
+            blockers.add("SPC_LINE_STOP");
         }
         return new OperationalDecision(
                 core.project().id(),

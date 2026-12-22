@@ -1,34 +1,38 @@
 package com.eneik.production.services.verdict;
 
+import com.eneik.production.services.quality.ProcessControlService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 /**
- * Process quality - and, for now, a layer that owes an abstention rather than a number.
+ * Process quality layer reconciled against the 3 physical KPIs (FPY, Tokens/Merged Task,
+ * Post-Merge Refutation Rate) and declared SPC control bounds (Pass 4).
  *
- * This is the clearest instance of the rule that a layer which cannot justify a verdict must abstain.
- *
- * Its classification was repaired on 2026-08-15: `isDefectWork` used to substring-match free text against
- * two different word lists in two places, so a FEATURE named "Self-Service Account Recovery" was defect
- * work by its name and any acceptance criterion describing error handling contained "failure" - giving
- * DPMO 954,545 on a project that merged 22 of 22 with 8 of 8 features complete. That is fixed; the count
- * now reads the declared `WishlistSource`.
- *
- * But a trustworthy count is not yet a verdict. Nothing in this system declares WHAT DPMO warrants
- * withholding advancement: no threshold has been established from evidence, and inventing one here would
- * repeat precisely the error just removed - a number standing in for a judgement nobody made. The honest
- * answer is that this layer has not established anything, so it says so.
- *
- * Abstention blocks, deliberately. That is the mechanism working as intended: an unfounded measure becomes
- * visible debt that must be discharged by declaring a real rule, instead of quietly permitting everything
- * while looking rigorous. It is the same reason the corpus keeps `hypothesis` entries inert.
+ * <ul>
+ *   <li>No post-redesign KPI observations yet => {@link Verdict#ABSTAIN} (honest Belnap NEITHER).</li>
+ *   <li>Any physical KPI breaches SPC limits => {@link Verdict#WITHHOLD} ({@code SPC_LINE_STOP}).</li>
+ *   <li>Measured physical KPIs within SPC limits => {@link Verdict#PERMIT}.</li>
+ * </ul>
  */
 @Component
 public class SixSigmaVerdictLayer implements VerdictLayer {
 
     static final String PROPOSITION_QUALITY = "process defect density is within a declared bound";
+
+    private final ProcessControlService processControlService;
+
+    public SixSigmaVerdictLayer() {
+        this(null);
+    }
+
+    @Autowired
+    public SixSigmaVerdictLayer(@Autowired(required = false) ProcessControlService processControlService) {
+        this.processControlService = processControlService;
+    }
 
     @Override
     public String layerName() {
@@ -42,11 +46,27 @@ public class SixSigmaVerdictLayer implements VerdictLayer {
 
     @Override
     public List<Judgement> judge(UUID projectId) {
-        return List.of(Judgement.abstain(layerName(), PROPOSITION_QUALITY,
-                "no bound has been declared for this measure. The defect classification was repaired on "
-                        + "2026-08-15 (it now reads WishlistSource rather than matching substrings), but a "
-                        + "trustworthy count is not a verdict: nothing states what density warrants "
-                        + "withholding advancement. Inventing a threshold here would repeat the error just "
-                        + "removed - a number standing in for a judgement nobody made."));
+        if (processControlService == null || projectId == null) {
+            return List.of(Judgement.abstain(layerName(), PROPOSITION_QUALITY,
+                    "SPC physical KPI evaluator is not wired or projectId is null."));
+        }
+        var decision = processControlService.evaluatePhysicalKpiControl(projectId, false);
+        var kpis = decision.physicalKpis();
+        boolean anyMeasured = kpis != null && (kpis.fpyMeasured() || kpis.tokensMeasured() || kpis.refutationMeasured());
+        if (!anyMeasured) {
+            return List.of(Judgement.abstain(layerName(), PROPOSITION_QUALITY,
+                    "no post-redesign physical KPI observations recorded yet (archivedBaseline="
+                            + (kpis != null ? kpis.archivedBaselineTasksExcluded() : 0) + ")"));
+        }
+        String evidence = String.format(Locale.US,
+                "FPY=%.1f%% (%d/%d), tokens/merged=%.0f, postMergeRefutation=%.1f%% (%d/%d)",
+                kpis.fpyPercent(), kpis.firstPassSuccessCount(), kpis.terminalSampleSize(),
+                kpis.tokensPerMergedTask(),
+                kpis.postMergeRefutationPercent(), kpis.refutedMergedCount(), kpis.mergedTasksCount());
+        if (decision.lineStopRequired()) {
+            return List.of(Judgement.withhold(layerName(), PROPOSITION_QUALITY,
+                    "SPC_LINE_STOP", decision.summaryReason(), evidence));
+        }
+        return List.of(Judgement.permit(layerName(), PROPOSITION_QUALITY, evidence));
     }
 }

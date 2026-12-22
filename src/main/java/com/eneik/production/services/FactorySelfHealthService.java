@@ -265,21 +265,58 @@ public class FactorySelfHealthService {
      * never something inferred.
      */
     private static final Duration LIVE_DATA_MEASUREMENT_TTL = Duration.ofMinutes(10);
+    private static final long COLD_START_WAIT_MS = 300L;
 
     private volatile long cachedLiveDataBytes = -1L;
     private volatile Instant cachedLiveDataAt = Instant.EPOCH;
+    private final java.util.concurrent.atomic.AtomicBoolean liveDataRefreshInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
-    /** Sum of what the tables actually hold, which is what the file size should be compared against. */
+    /**
+     * Sum of what the tables actually hold, which is what the file size should be compared against.
+     * Pass 4: never blocks HTTP callers (e.g. GET /api/projects/{id}/verdict) for 30-70s on H2
+     * DISK_SPACE_USED scans. Returns the cached measurement immediately and refreshes asynchronously
+     * once TTL expires; on a cold cache waits at most 300ms (fast in-memory H2 completes inline, large
+     * disk H2 completes in background without timing out /verdict).
+     */
     private long liveDataBytes() {
         Instant now = Instant.now();
         long cached = cachedLiveDataBytes;
         if (cached >= 0 && Duration.between(cachedLiveDataAt, now).compareTo(LIVE_DATA_MEASUREMENT_TTL) < 0) {
             return cached;
         }
-        long measured = measureLiveDataBytes();
-        cachedLiveDataBytes = measured;
-        cachedLiveDataAt = now;
-        return measured;
+        if (cached >= 0) {
+            triggerAsyncLiveDataRefresh();
+            return cached;
+        }
+        java.util.concurrent.CompletableFuture<Long> future = triggerAsyncLiveDataRefresh();
+        if (future != null) {
+            try {
+                return future.get(COLD_START_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+                return cachedLiveDataBytes >= 0 ? cachedLiveDataBytes : 0L;
+            }
+        }
+        return cachedLiveDataBytes >= 0 ? cachedLiveDataBytes : 0L;
+    }
+
+    private java.util.concurrent.CompletableFuture<Long> triggerAsyncLiveDataRefresh() {
+        if (!liveDataRefreshInFlight.compareAndSet(false, true)) {
+            return null;
+        }
+        return java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+            try {
+                long measured = measureLiveDataBytes();
+                cachedLiveDataBytes = measured;
+                cachedLiveDataAt = Instant.now();
+                return measured;
+            } catch (Exception e) {
+                log.debug("FactorySelfHealth: async live-data measurement failed: {}", e.getMessage());
+                return cachedLiveDataBytes >= 0 ? cachedLiveDataBytes : 0L;
+            } finally {
+                liveDataRefreshInFlight.set(false);
+            }
+        });
     }
 
     private long measureLiveDataBytes() {

@@ -55,6 +55,38 @@ public class ProcessControlService {
     public static final String STREAM_PR_CONFLICTS = "prConflicts";
     public static final String STREAM_TASK_REVIVAL = "taskRevival";
     public static final String STREAM_REVIEW_CONCERNS = "reviewConcerns";
+    public static final String STREAM_PHYSICAL_FPY = "physicalFpy";
+    public static final String STREAM_PHYSICAL_TOKENS = "physicalTokensPerMerged";
+    public static final String STREAM_PHYSICAL_POST_MERGE_REFUTATION = "physicalPostMergeRefutation";
+
+    // Pass 4: Physical KPI SPC control bounds (trigger automatic SPC line stop when breached)
+    public static final double DEFAULT_SPC_MIN_FPY = 0.50;
+    public static final double DEFAULT_SPC_MAX_TOKENS_PER_MERGED_TASK = 350_000.0;
+    public static final double DEFAULT_SPC_MAX_POST_MERGE_REFUTATION_RATE = 0.25;
+    public static final long DEFAULT_SPC_MIN_FPY_SAMPLE = 5L;
+    public static final long DEFAULT_SPC_MIN_TOKENS_SAMPLE = 3L;
+    public static final long DEFAULT_SPC_MIN_REFUTATION_SAMPLE = 4L;
+
+    @Value("${spc.min-fpy:0.50}")
+    private double spcMinFpy = DEFAULT_SPC_MIN_FPY;
+
+    @Value("${spc.max-tokens-per-merged-task:350000.0}")
+    private double spcMaxTokensPerMergedTask = DEFAULT_SPC_MAX_TOKENS_PER_MERGED_TASK;
+
+    @Value("${spc.max-post-merge-refutation-rate:0.25}")
+    private double spcMaxPostMergeRefutationRate = DEFAULT_SPC_MAX_POST_MERGE_REFUTATION_RATE;
+
+    @Value("${spc.min-fpy-sample:5}")
+    private long spcMinFpySample = DEFAULT_SPC_MIN_FPY_SAMPLE;
+
+    @Value("${spc.min-tokens-sample:3}")
+    private long spcMinTokensSample = DEFAULT_SPC_MIN_TOKENS_SAMPLE;
+
+    @Value("${spc.min-refutation-sample:4}")
+    private long spcMinRefutationSample = DEFAULT_SPC_MIN_REFUTATION_SAMPLE;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.kaizen.service.DefectJournalService defectJournalService;
 
     private static final String RESUME_COUNT_KEY = "ems_bounded_plan_resume_count";
 
@@ -274,7 +306,141 @@ public class ProcessControlService {
                 featureId -> taskRevivalCounts(featureId, packet)));
         all.addAll(recomputeStream(projectId, completedEpics, STREAM_REVIEW_CONCERNS,
                 featureId -> reviewConcernCounts(featureId, packet)));
+        // Pass 4: Evaluate the 3 physical KPIs (FPY, Tokens per Merged Task, Post-Merge Refutation Rate)
+        // and emit structured D001..D015 defects + Kaizen escalation on any SPC control breach.
+        evaluatePhysicalKpiControl(projectId, true);
         return all;
+    }
+
+    public record SpcBreach(
+            String kpi,
+            String defectCode,
+            double observedValue,
+            double controlLimit,
+            String comparator,
+            String explanation
+    ) {}
+
+    public record SpcLineControlDecision(
+            UUID projectId,
+            boolean lineStopRequired,
+            SixSigmaAuditService.PhysicalKpis physicalKpis,
+            List<SpcBreach> breaches,
+            Map<String, Object> controlLimits,
+            Instant evaluatedAt
+    ) {
+        public String summaryReason() {
+            if (!lineStopRequired || breaches == null || breaches.isEmpty()) {
+                return "SPC physical KPIs within control limits.";
+            }
+            return "SPC_LINE_STOP: " + breaches.stream()
+                    .map(SpcBreach::explanation)
+                    .collect(java.util.stream.Collectors.joining("; "));
+        }
+    }
+
+    /**
+     * Read-only evaluation of the 3 physical KPIs against SPC control limits (safe for policy/API checks).
+     */
+    public SpcLineControlDecision evaluatePhysicalKpiControl(UUID projectId) {
+        return evaluatePhysicalKpiControl(projectId, false);
+    }
+
+    /**
+     * Evaluates the 3 physical KPIs (FPY, Tokens per Merged Task, Post-Merge Refutation Rate) against
+     * SPC control limits. When {@code recordBreaches} is true, logs D001..D015 defects into
+     * {@code DefectJournalService} and notifies {@code KaizenService}.
+     */
+    public SpcLineControlDecision evaluatePhysicalKpiControl(UUID projectId, boolean recordBreaches) {
+        SixSigmaAuditService.PhysicalKpis kpis = sixSigmaAuditService != null
+                ? sixSigmaAuditService.computePhysicalKpis(projectId)
+                : new SixSigmaAuditService.PhysicalKpis(projectId, 0.0, 0.0, 0L, 0L, false,
+                        0.0, 0L, 0L, 0L, false, 0.0, 0.0, 0L, false, 0L);
+        return evaluatePhysicalKpiControlFromKpis(projectId, kpis, recordBreaches);
+    }
+
+    public SpcLineControlDecision evaluatePhysicalKpiControlFromKpis(
+            UUID projectId,
+            SixSigmaAuditService.PhysicalKpis kpis,
+            boolean recordBreaches) {
+        List<SpcBreach> breaches = new ArrayList<>();
+        if (kpis != null) {
+            if (kpis.fpyMeasured() && kpis.terminalSampleSize() >= spcMinFpySample && kpis.fpy() < spcMinFpy) {
+                breaches.add(new SpcBreach(
+                        STREAM_PHYSICAL_FPY,
+                        "D010",
+                        kpis.fpy(),
+                        spcMinFpy,
+                        "<",
+                        String.format(java.util.Locale.US,
+                                "FPY %.1f%% (%d/%d) fell below SPC lower control limit %.1f%%",
+                                kpis.fpyPercent(), kpis.firstPassSuccessCount(), kpis.terminalSampleSize(), spcMinFpy * 100.0)
+                ));
+            }
+            if (kpis.tokensMeasured() && kpis.mergedTasksCount() >= spcMinTokensSample
+                    && kpis.tokensPerMergedTask() > spcMaxTokensPerMergedTask) {
+                breaches.add(new SpcBreach(
+                        STREAM_PHYSICAL_TOKENS,
+                        "D014",
+                        kpis.tokensPerMergedTask(),
+                        spcMaxTokensPerMergedTask,
+                        ">",
+                        String.format(java.util.Locale.US,
+                                "Tokens per merged task %.0f (%d merged) exceeded SPC upper control limit %.0f",
+                                kpis.tokensPerMergedTask(), kpis.mergedTasksCount(), spcMaxTokensPerMergedTask)
+                ));
+            }
+            if (kpis.refutationMeasured() && kpis.mergedTasksCount() >= spcMinRefutationSample
+                    && kpis.postMergeRefutationRate() > spcMaxPostMergeRefutationRate) {
+                breaches.add(new SpcBreach(
+                        STREAM_PHYSICAL_POST_MERGE_REFUTATION,
+                        "D008",
+                        kpis.postMergeRefutationRate(),
+                        spcMaxPostMergeRefutationRate,
+                        ">",
+                        String.format(java.util.Locale.US,
+                                "Post-merge refutation rate %.1f%% (%d/%d) exceeded SPC upper control limit %.1f%%",
+                                kpis.postMergeRefutationPercent(), kpis.refutedMergedCount(), kpis.mergedTasksCount(),
+                                spcMaxPostMergeRefutationRate * 100.0)
+                ));
+            }
+        }
+
+        boolean stopLine = !breaches.isEmpty();
+        if (stopLine && recordBreaches) {
+            log.warn("[SPC-LINE-STOP] project={} breaches={}", projectId, breaches.size());
+            for (SpcBreach breach : breaches) {
+                if (defectJournalService != null) {
+                    defectJournalService.recordDefect(
+                            projectId, null, null, breach.defectCode(),
+                            "CRITICAL", "DEFECT_ELIMINATION", breach.kpi(),
+                            "SPC_LINE_STOP_" + breach.kpi().toUpperCase(java.util.Locale.ROOT),
+                            breach.explanation(), breach.observedValue()
+                    );
+                }
+            }
+        }
+
+        Map<String, Object> limits = new java.util.LinkedHashMap<>();
+        limits.put("minFpy", spcMinFpy);
+        limits.put("minFpySample", spcMinFpySample);
+        limits.put("maxTokensPerMergedTask", spcMaxTokensPerMergedTask);
+        limits.put("minTokensSample", spcMinTokensSample);
+        limits.put("maxPostMergeRefutationRate", spcMaxPostMergeRefutationRate);
+        limits.put("minRefutationSample", spcMinRefutationSample);
+
+        return new SpcLineControlDecision(
+                projectId,
+                stopLine,
+                kpis,
+                List.copyOf(breaches),
+                limits,
+                Instant.now()
+        );
+    }
+
+    public boolean isLineStopActive(UUID projectId) {
+        return evaluatePhysicalKpiControl(projectId, false).lineStopRequired();
     }
 
     // Engineering invariant #13 (docs/ENGINEERING_INVARIANTS_CHARTER.md, Frege substitutivity salva

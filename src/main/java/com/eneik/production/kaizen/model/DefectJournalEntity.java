@@ -28,6 +28,12 @@ public class DefectJournalEntity {
     @Column(name = "root_cause_pattern_id")
     private Integer rootCausePatternId;
 
+    /**
+     * Pass 4: Structured defect code from the BARCAN-TAG analytical philosophy taxonomy ({@code D001..D015}).
+     */
+    @Column(name = "defect_code", length = 16)
+    private String defectCode;
+
     @Column(name = "severity", nullable = false, length = 32)
     private String severity;
 
@@ -82,6 +88,9 @@ public class DefectJournalEntity {
 
     public Integer getRootCausePatternId() { return rootCausePatternId; }
     public void setRootCausePatternId(Integer rootCausePatternId) { this.rootCausePatternId = rootCausePatternId; }
+
+    public String getDefectCode() { return defectCode; }
+    public void setDefectCode(String defectCode) { this.defectCode = defectCode; }
 
     public String getSeverity() { return severity; }
     public void setSeverity(String severity) { this.severity = severity; }

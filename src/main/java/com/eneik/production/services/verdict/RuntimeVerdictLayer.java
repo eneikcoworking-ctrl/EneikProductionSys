@@ -42,6 +42,11 @@ public class RuntimeVerdictLayer implements VerdictLayer {
      * measurement - kept solely so an unreadable history degrades to caution rather than to silence.
      */
     static final Duration EVIDENCE_HORIZON = Duration.ofHours(6);
+    private static final Duration COMMIT_TIME_CACHE_TTL = Duration.ofSeconds(60);
+    private static final long GITHUB_LOOKUP_TIMEOUT_MS = 2000L;
+
+    private record CachedCommitTime(Instant commitTime, Instant fetchedAt) {}
+    private final java.util.Map<UUID, CachedCommitTime> latestCommitCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final ClientRuntimeObservationRepository observationRepository;
     private final ProjectRepository projectRepository;
@@ -122,7 +127,7 @@ public class RuntimeVerdictLayer implements VerdictLayer {
         ProjectEntity project = projectRepository.findById(projectId).orElse(null);
         if (project != null) {
             try {
-                Instant lastCommit = gitHubPullRequestService.latestCommitTime(project, "main").orElse(null);
+                Instant lastCommit = fetchLatestCommitTimeBounded(projectId, project);
                 if (lastCommit != null) {
                     return lastCommit.isAfter(observedAt)
                             ? "main has been committed to at " + lastCommit + ", after this observation was "
@@ -137,5 +142,23 @@ public class RuntimeVerdictLayer implements VerdictLayer {
                 ? "the product's history could not be read and the observation is older than the declared "
                         + EVIDENCE_HORIZON.toHours() + "h fallback horizon"
                 : null;
+    }
+
+    private Instant fetchLatestCommitTimeBounded(UUID projectId, ProjectEntity project) {
+        CachedCommitTime cached = latestCommitCache.get(projectId);
+        Instant now = Instant.now();
+        if (cached != null && Duration.between(cached.fetchedAt(), now).compareTo(COMMIT_TIME_CACHE_TTL) < 0) {
+            return cached.commitTime();
+        }
+        try {
+            java.util.Optional<Instant> result = java.util.concurrent.CompletableFuture
+                    .supplyAsync(() -> gitHubPullRequestService.latestCommitTime(project, "main"))
+                    .get(GITHUB_LOOKUP_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            Instant commitTime = result != null ? result.orElse(null) : null;
+            latestCommitCache.put(projectId, new CachedCommitTime(commitTime, now));
+            return commitTime;
+        } catch (Exception e) {
+            return cached != null ? cached.commitTime() : null;
+        }
     }
 }

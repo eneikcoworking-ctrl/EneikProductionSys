@@ -53,7 +53,11 @@ public class InfrastructureVerdictLayer implements VerdictLayer {
      */
     private static final String PROBE_PATH = "/openapi.json";
 
-    private static final Duration PROBE_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration PROBE_TIMEOUT = Duration.ofMillis(1500);
+    private static final Duration PROBE_CACHE_TTL = Duration.ofSeconds(15);
+
+    private record CachedProbe(Judgement judgement, java.time.Instant observedAt) {}
+    private final java.util.Map<String, CachedProbe> probeCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final FactorySelfHealthService selfHealthService;
     private final String launcherUrl;
@@ -95,14 +99,22 @@ public class InfrastructureVerdictLayer implements VerdictLayer {
 
     private Judgement judgeReachable(String proposition, String baseUrl, String consequence) {
         String probe = baseUrl + PROBE_PATH;
+        String cacheKey = proposition + "|" + probe;
+        CachedProbe cached = probeCache.get(cacheKey);
+        java.time.Instant now = java.time.Instant.now();
+        if (cached != null && Duration.between(cached.observedAt(), now).compareTo(PROBE_CACHE_TTL) < 0) {
+            return cached.judgement();
+        }
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create(probe))
                     .timeout(PROBE_TIMEOUT)
                     .GET()
                     .build();
             HttpResponse<Void> response = httpClient.send(request, HttpResponse.BodyHandlers.discarding());
-            return Judgement.permit(layerName(), proposition,
+            Judgement result = Judgement.permit(layerName(), proposition,
                     probe + " answered HTTP " + response.statusCode());
+            probeCache.put(cacheKey, new CachedProbe(result, now));
+            return result;
         } catch (InterruptedException e) {
             // We were shut down mid-check, which says nothing about the dependency. ABSTAIN, and restore
             // the flag rather than swallowing it - clearing another caller's interrupt to tidy up this
@@ -114,11 +126,13 @@ public class InfrastructureVerdictLayer implements VerdictLayer {
             // WITHHOLD, not ABSTAIN: this is established rather than unknown. The dependency demonstrably
             // is not answering, and that fact is what makes any downstream verdict a claim about the
             // factory instead of about the product.
-            return Judgement.withhold(layerName(), proposition,
+            Judgement result = Judgement.withhold(layerName(), proposition,
                     "INFRASTRUCTURE_PROBE_FAILED",
                     "not answering (" + e.getMessage() + "), so " + consequence + " and any verdict formed "
                             + "now would describe the factory rather than the product",
                     probe);
+            probeCache.put(cacheKey, new CachedProbe(result, now));
+            return result;
         }
     }
 

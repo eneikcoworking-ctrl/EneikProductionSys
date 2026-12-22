@@ -1,9 +1,13 @@
 package com.eneik.production.controllers.audit;
 
+import com.eneik.production.services.audit.BaselineArchivalService;
 import com.eneik.production.services.audit.SixSigmaAuditService;
+import com.eneik.production.services.quality.ProcessControlService;
 import com.eneik.production.toc.service.TocSentinelService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -25,6 +29,12 @@ public class SystemAuditController {
 
     private final SixSigmaAuditService sixSigmaAuditService;
     private final TocSentinelService tocSentinelService;
+
+    @Autowired(required = false)
+    private ProcessControlService processControlService;
+
+    @Autowired(required = false)
+    private BaselineArchivalService baselineArchivalService;
 
     public SystemAuditController(SixSigmaAuditService sixSigmaAuditService,
                                  TocSentinelService tocSentinelService) {
@@ -79,5 +89,56 @@ public class SystemAuditController {
         ));
 
         return ResponseEntity.ok(result);
+    }
+
+    /** Pass 4: 3 physical KPIs + SPC line-stop status. */
+    @GetMapping("/spc-status")
+    public ResponseEntity<Map<String, Object>> getSpcStatus(
+            @RequestParam(name = "projectId", required = false) String projectId) {
+        UUID pId = (projectId != null && !projectId.isBlank() && !"null".equalsIgnoreCase(projectId.trim()))
+                ? UUID.fromString(projectId.trim())
+                : sixSigmaAuditService.getActiveProjectId();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("projectId", pId);
+        if (processControlService != null) {
+            var decision = processControlService.evaluatePhysicalKpiControl(pId, false);
+            out.put("lineStopRequired", decision.lineStopRequired());
+            out.put("summaryReason", decision.summaryReason());
+            out.put("physicalKpis", decision.physicalKpis());
+            out.put("breaches", decision.breaches());
+            out.put("controlLimits", decision.controlLimits());
+            out.put("evaluatedAt", decision.evaluatedAt());
+        } else {
+            out.put("lineStopRequired", false);
+            out.put("physicalKpis", sixSigmaAuditService.computePhysicalKpis(pId));
+            out.put("breaches", java.util.List.of());
+            out.put("evaluatedAt", Instant.now());
+        }
+        return ResponseEntity.ok(out);
+    }
+
+    /** Pass 4: Historical pre-redesign baseline summary. */
+    @GetMapping("/baseline")
+    public ResponseEntity<Map<String, Object>> getBaselineSummary(
+            @RequestParam(name = "projectId", required = false) String projectId) {
+        UUID pId = (projectId != null && !projectId.isBlank() && !"null".equalsIgnoreCase(projectId.trim()))
+                ? UUID.fromString(projectId.trim())
+                : null;
+        if (baselineArchivalService == null) {
+            return ResponseEntity.ok(Map.of("status", "unavailable"));
+        }
+        return ResponseEntity.ok(baselineArchivalService.getBaselineSummary(pId));
+    }
+
+    /** Pass 4: Trigger archival of legacy pre-redesign failed/Recovery tasks into immutable baseline snapshot. */
+    @PostMapping("/baseline/archive-pre-redesign")
+    public ResponseEntity<BaselineArchivalService.ArchivalResult> archivePreRedesignBaseline(
+            @RequestParam(name = "projectId", required = false) String projectId,
+            @RequestParam(name = "notes", required = false) String notes) {
+        UUID pId = (projectId != null && !projectId.isBlank() && !"null".equalsIgnoreCase(projectId.trim()))
+                ? UUID.fromString(projectId.trim())
+                : null;
+        return ResponseEntity.ok(baselineArchivalService.archiveLegacyTail(
+                pId, "pre-redesign", BaselineArchivalService.DEFAULT_REDESIGN_CUTOVER, notes));
     }
 }

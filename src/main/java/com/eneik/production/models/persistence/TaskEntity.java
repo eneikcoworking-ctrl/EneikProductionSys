@@ -111,6 +111,17 @@ public class TaskEntity {
     @Column(name = "target_context")
     private TargetContext targetContext = TargetContext.UNDETERMINED;
 
+    /**
+     * Pass 4: Historical baseline cohort tag (e.g. {@code "pre-redesign"}).
+     * Null means active post-redesign task counted in live Six Sigma / SPC / OperationalTruth metrics.
+     * Non-null preserves the full row for historical audit while excluding legacy spam tails from live KPIs.
+     */
+    @Column(name = "baseline_cohort", length = 64)
+    private String baselineCohort;
+
+    @Column(name = "archived_at")
+    private Instant archivedAt;
+
     @Column(nullable = false, updatable = false)
     private Instant createdAt = Instant.now();
 
@@ -548,6 +559,21 @@ public class TaskEntity {
     public void setOriginFeatureId(UUID originFeatureId) { this.originFeatureId = originFeatureId; }
     public TargetContext getTargetContext() { return targetContext == null ? TargetContext.UNDETERMINED : targetContext; }
     public void setTargetContext(TargetContext targetContext) { this.targetContext = targetContext; }
+    public String getBaselineCohort() { return baselineCohort; }
+    public void setBaselineCohort(String baselineCohort) { this.baselineCohort = baselineCohort; }
+    public Instant getArchivedAt() { return archivedAt; }
+    public void setArchivedAt(Instant archivedAt) { this.archivedAt = archivedAt; }
+
+    public boolean isBaselineArchived() {
+        return baselineCohort != null && !baselineCohort.isBlank();
+    }
+
+    public boolean isRecoveryTaskName() {
+        String t = title == null ? "" : title.trim().toLowerCase(java.util.Locale.ROOT);
+        String d = description == null ? "" : description.trim().toLowerCase(java.util.Locale.ROOT);
+        return t.startsWith("recovery:") || d.startsWith("recovery:");
+    }
+
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }

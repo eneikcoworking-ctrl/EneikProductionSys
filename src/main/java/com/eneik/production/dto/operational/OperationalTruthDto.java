@@ -19,8 +19,51 @@ public record OperationalTruthDto(
         List<InvariantStatus> invariants,
         List<PromotionRule> promotionPolicy,
         List<FrontendTranslation> frontendTranslations,
-        String recommendedNextAction
+        String recommendedNextAction,
+        PhysicalKpisSummary physicalKpis
 ) {
+    /** Backward-compatible 15-arg constructor for callers/tests constructed before Pass 4 physical KPIs. */
+    public OperationalTruthDto(
+            Instant generatedAt,
+            String mode,
+            ProjectRef project,
+            Delivery delivery,
+            Trust trust,
+            ActiveFlow activeFlow,
+            BlockedValue blockedValue,
+            EvidenceSummary evidence,
+            DefectSummary defects,
+            LearningSummary learning,
+            List<SourceOfTruthEntry> sourceOfTruth,
+            List<InvariantStatus> invariants,
+            List<PromotionRule> promotionPolicy,
+            List<FrontendTranslation> frontendTranslations,
+            String recommendedNextAction) {
+        this(generatedAt, mode, project, delivery, trust, activeFlow, blockedValue, evidence, defects,
+                learning, sourceOfTruth, invariants, promotionPolicy, frontendTranslations,
+                recommendedNextAction, null);
+    }
+
+    public record PhysicalKpisSummary(
+            double fpy,
+            double fpyPercent,
+            boolean fpyMeasured,
+            long firstPassSuccessCount,
+            long terminalSampleSize,
+            double tokensPerMergedTask,
+            boolean tokensMeasured,
+            long totalBillableTokens,
+            long mergedTasksCount,
+            double postMergeRefutationRate,
+            double postMergeRefutationPercent,
+            boolean refutationMeasured,
+            long refutedMergedCount,
+            boolean spcLineStopActive,
+            List<String> spcBreaches,
+            long archivedBaselineTasksExcluded
+    ) {
+    }
+
     public record ProjectRef(UUID id, String name, String status, String repositoryName) {
     }
 

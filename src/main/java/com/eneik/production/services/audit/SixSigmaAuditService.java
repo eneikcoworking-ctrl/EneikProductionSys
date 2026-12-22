@@ -184,14 +184,16 @@ public class SixSigmaAuditService {
         DefectOpportunityCount ciCounts = computeCodeIntegrityFindingCounts(projectId, featureId);
         long totalOpportunities = qgCounts.opportunities() + prCounts.opportunities() + ciCounts.opportunities();
         long totalDefects = qgCounts.defects() + prCounts.defects() + ciCounts.defects();
-        if (totalOpportunities == 0) {
-            totalOpportunities = 10; // same "fresh subgroup" baseline ProcessControlService's u-chart uses
-        }
-        double dpmo = calculateDpmo(totalDefects, totalOpportunities);
-        double sigmaLevel = calculateSigmaLevel(dpmo);
-        double yieldRatePercent = Math.max(0.0, ((double) (totalOpportunities - totalDefects) / totalOpportunities) * 100.0);
+        boolean measured = totalOpportunities > 0;
+        double dpmo = measured ? calculateDpmo(totalDefects, totalOpportunities) : 0.0;
+        double sigmaLevel = measured ? calculateHonestSigmaLevel(totalDefects, totalOpportunities) : 0.0;
+        double yieldRatePercent = measured
+                ? Math.max(0.0, Math.min(100.0, ((double) Math.max(0L, totalOpportunities - totalDefects) / totalOpportunities) * 100.0))
+                : 0.0;
+        String qualityTier = measured ? getQualityTier(sigmaLevel) : "UNMEASURED";
 
         Map<String, Object> breakdown = new LinkedHashMap<>();
+        breakdown.put("measured", measured);
         breakdown.put("prConflicts", Map.of("opportunities", prCounts.opportunities(), "defects", prCounts.defects(),
                 "dpmo", calculateDpmo(prCounts.defects(), prCounts.opportunities())));
         breakdown.put("qualityGateChecks", Map.of("opportunities", qgCounts.opportunities(), "defects", qgCounts.defects(),
@@ -207,7 +209,7 @@ public class SixSigmaAuditService {
         return new SixSigmaAuditReport(
                 projectId, projectName, totalOpportunities, totalDefects,
                 Math.round(dpmo * 100.0) / 100.0, Math.round(yieldRatePercent * 100.0) / 100.0,
-                Math.round(sigmaLevel * 100.0) / 100.0, getQualityTier(sigmaLevel),
+                Math.round(sigmaLevel * 100.0) / 100.0, qualityTier,
                 breakdown, Map.of(), Instant.now());
     }
 
@@ -255,14 +257,16 @@ public class SixSigmaAuditService {
         DefectOpportunityCount capCounts = computeCapabilityObservationCounts(projectId);
         totalOpportunities = qgOpp + prOpp + ciCounts.opportunities() + capCounts.opportunities();
         totalDefects = qgDef + prDef + ciCounts.defects() + capCounts.defects();
-        if (totalOpportunities == 0) {
-            totalOpportunities = 10;
-        }
-        double dpmo = calculateDpmo(totalDefects, totalOpportunities);
-        double sigmaLevel = calculateSigmaLevel(dpmo);
-        double yieldRatePercent = Math.max(0.0, ((double) (totalOpportunities - totalDefects) / totalOpportunities) * 100.0);
+        boolean measured = totalOpportunities > 0;
+        double dpmo = measured ? calculateDpmo(totalDefects, totalOpportunities) : 0.0;
+        double sigmaLevel = measured ? calculateHonestSigmaLevel(totalDefects, totalOpportunities) : 0.0;
+        double yieldRatePercent = measured
+                ? Math.max(0.0, Math.min(100.0, ((double) Math.max(0L, totalOpportunities - totalDefects) / totalOpportunities) * 100.0))
+                : 0.0;
+        String qualityTier = measured ? getQualityTier(sigmaLevel) : "UNMEASURED";
 
         Map<String, Object> breakdown = new LinkedHashMap<>();
+        breakdown.put("measured", measured);
         breakdown.put("prConflicts", Map.of("opportunities", prOpp, "defects", prDef, "dpmo", calculateDpmo(prDef, prOpp)));
         breakdown.put("qualityGateChecks", Map.of("opportunities", qgOpp, "defects", qgDef, "dpmo", calculateDpmo(qgDef, qgOpp)));
         breakdown.put("codeIntegrityFindings", Map.of("opportunities", ciCounts.opportunities(), "defects", ciCounts.defects(),
@@ -278,7 +282,7 @@ public class SixSigmaAuditService {
         return new SixSigmaAuditReport(
                 projectId, projectName, totalOpportunities, totalDefects,
                 Math.round(dpmo * 100.0) / 100.0, Math.round(yieldRatePercent * 100.0) / 100.0,
-                Math.round(sigmaLevel * 100.0) / 100.0, getQualityTier(sigmaLevel),
+                Math.round(sigmaLevel * 100.0) / 100.0, qualityTier,
                 breakdown, Map.of("shippedEpicCount", features.size()), Instant.now());
     }
 
@@ -295,31 +299,33 @@ public class SixSigmaAuditService {
         long qgDefects = qgCounts.defects();
         long qgOpportunities = qgCounts.opportunities();
 
-        // 3. Category C: Onboarding Audit Findings (ELVIN_GOLDMAN_01_RELIABILITY_CHAIN / D010)
+        // 3. Category C: Onboarding Audit Findings — honest denominator (Pass 4: removed synthetic defects * 5L inflation & fake 20L/5L floors)
         long onboardingDefects = targetProjectId != null
                 ? onboardingAuditFindingRepository.countByProjectId(targetProjectId)
                 : onboardingAuditFindingRepository.count();
-        long onboardingOpportunities = Math.max(onboardingDefects * 5L, targetProjectId == null ? 20L : 5L);
+        long onboardingOpportunities = onboardingDefects;
 
-        // 4. Category D: TOC Sentinel Runtime Execution Anomalies
+        // 4. Category D: TOC Sentinel Runtime Execution Anomalies — Pass 4: never inflate quality DPMO
+        // denominator with 500k+ idle scheduler ticks (category error D002). Only actual anomalies count as
+        // opportunities/defects here; idle node completions are reported separately in tocOperationalMetrics.
         var tocAnomalies = tocSentinelService.getRecentAnomalies();
-        long tocOpportunities = Math.max(tocSentinelService.getCompletedCountAllNodes() * 2L, targetProjectId == null ? 50L : 10L);
         long tocDefects = tocAnomalies.size();
+        long tocOpportunities = tocDefects;
 
-        // Totals
+        // Totals (no synthetic floor=100; 0 opportunities => UNMEASURED, never fake 6.0 Sigma)
         long totalOpportunities = prOpportunities + qgOpportunities + onboardingOpportunities + (targetProjectId == null ? tocOpportunities : 0L);
         long totalDefects = conflictDefects + qgDefects + onboardingDefects + (targetProjectId == null ? tocDefects : 0L);
 
-        if (totalOpportunities == 0) {
-            totalOpportunities = 100; // Baseline default if fresh DB or fresh project
-        }
-
-        double dpmo = ((double) totalDefects / totalOpportunities) * 1_000_000.0;
-        double yieldRatePercent = Math.max(0.0, ((double) (totalOpportunities - totalDefects) / totalOpportunities) * 100.0);
-        double sigmaLevel = calculateSigmaLevel(dpmo);
-        String qualityTier = getQualityTier(sigmaLevel);
+        boolean measured = totalOpportunities > 0;
+        double dpmo = measured ? ((double) totalDefects / totalOpportunities) * 1_000_000.0 : 0.0;
+        double yieldRatePercent = measured
+                ? Math.max(0.0, Math.min(100.0, ((double) Math.max(0L, totalOpportunities - totalDefects) / totalOpportunities) * 100.0))
+                : 0.0;
+        double sigmaLevel = measured ? calculateHonestSigmaLevel(totalDefects, totalOpportunities) : 0.0;
+        String qualityTier = measured ? getQualityTier(sigmaLevel) : "UNMEASURED";
 
         Map<String, Object> breakdown = new LinkedHashMap<>();
+        breakdown.put("measured", measured);
         breakdown.put("prConflicts", Map.of("opportunities", prOpportunities, "defects", conflictDefects, "dpmo", calculateDpmo(conflictDefects, prOpportunities)));
         breakdown.put("qualityGateChecks", Map.of("opportunities", qgOpportunities, "defects", qgDefects, "dpmo", calculateDpmo(qgDefects, qgOpportunities)));
         breakdown.put("onboardingFindings", Map.of("opportunities", onboardingOpportunities, "defects", onboardingDefects, "dpmo", calculateDpmo(onboardingDefects, onboardingOpportunities)));
@@ -334,6 +340,10 @@ public class SixSigmaAuditService {
         tocMetrics.put("constraintUtilizationPercent", Math.round(status.constraintUtilization() * 1000.0) / 10.0);
         tocMetrics.put("ropeThrottlingActive", status.ropeThrottlingActive());
         tocMetrics.put("anomaliesCount", tocAnomalies.size());
+        tocMetrics.put("completedNodeTicks", tocSentinelService.getCompletedCountAllNodes());
+        if (targetProjectId != null) {
+            tocMetrics.put("physicalKpis", computePhysicalKpis(targetProjectId));
+        }
 
         String projectName = "FACTORY_WIDE_ALL_PROJECTS";
         if (targetProjectId != null) {
@@ -418,6 +428,9 @@ public class SixSigmaAuditService {
         long opportunities = 0;
         long defects = 0;
         for (TaskEntity task : tasks) {
+            if (task == null || task.isBaselineArchived()) {
+                continue;
+            }
             JsonNode report = task.getQualityGateReport();
             if (report != null && report.has("checks") && report.get("checks").isArray()) {
                 JsonNode checks = report.get("checks");
@@ -453,6 +466,9 @@ public class SixSigmaAuditService {
 
         Map<String, long[]> counts = new LinkedHashMap<>(); // checkName -> [defects, opportunities, undetermined]
         for (TaskEntity task : tasks) {
+            if (task == null || task.isBaselineArchived()) {
+                continue;
+            }
             JsonNode report = task.getQualityGateReport();
             if (report == null || !report.has("checks") || !report.get("checks").isArray()) {
                 continue;
@@ -496,6 +512,9 @@ public class SixSigmaAuditService {
         long undetermined = 0;
 
         for (TaskEntity task : tasks) {
+            if (task == null || task.isBaselineArchived()) {
+                continue;
+            }
             JsonNode report = task.getQualityGateReport();
             if (report != null && report.has("checks") && report.get("checks").isArray()) {
                 totalAttempts++;
@@ -537,9 +556,11 @@ public class SixSigmaAuditService {
             return new DefectOpportunityCount(conflictDefects, mergedPrs + conflictDefects);
         }
 
-        List<TaskEntity> scopedTasks = featureId != null
+        List<TaskEntity> scopedTasks = (featureId != null
                 ? taskRepository.findByFeatureId(featureId)
-                : taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
+                : taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId)).stream()
+                .filter(t -> t != null && !t.isBaselineArchived())
+                .toList();
 
         if (scopedTasks.isEmpty()) {
             return new DefectOpportunityCount(0, 0);
@@ -668,6 +689,7 @@ public class SixSigmaAuditService {
      */
     public List<RoleQualityDrift> detectRoleDefectWeightDrift(UUID projectId) {
         List<TaskEntity> terminalTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId).stream()
+                .filter(t -> t != null && !t.isBaselineArchived())
                 .filter(t -> t.getStatus() == com.eneik.production.models.persistence.TaskStatus.done
                         || t.getStatus() == com.eneik.production.models.persistence.TaskStatus.failed)
                 .filter(t -> t.getRole() != null && t.getPayload() != null)
@@ -741,11 +763,214 @@ public class SixSigmaAuditService {
         return z > upperControlLimit;
     }
 
+    /**
+     * Pass 4: The 3 physical KPIs that govern SPC line-stop control and OperationalTruth.
+     * Excludes archived {@code pre-redesign} baseline cohorts so post-redesign performance is measured cleanly.
+     */
+    public record PhysicalKpis(
+            UUID projectId,
+            double fpy,
+            double fpyPercent,
+            long firstPassSuccessCount,
+            long terminalSampleSize,
+            boolean fpyMeasured,
+            double tokensPerMergedTask,
+            long totalBillableTokens,
+            long totalCachedTokens,
+            long mergedTasksCount,
+            boolean tokensMeasured,
+            double postMergeRefutationRate,
+            double postMergeRefutationPercent,
+            long refutedMergedCount,
+            boolean refutationMeasured,
+            long archivedBaselineTasksExcluded
+    ) {}
+
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    public PhysicalKpis computePhysicalKpis(UUID projectId) {
+        if (projectId == null) {
+            projectId = getActiveProjectId();
+        }
+        if (projectId == null) {
+            return new PhysicalKpis(null, 0.0, 0.0, 0L, 0L, false,
+                    0.0, 0L, 0L, 0L, false,
+                    0.0, 0.0, 0L, false, 0L);
+        }
+        List<TaskEntity> allProjectTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
+        if (allProjectTasks == null) {
+            allProjectTasks = List.of();
+        }
+        long archivedExcluded = allProjectTasks.stream().filter(t -> t != null && t.isBaselineArchived()).count();
+        List<TaskEntity> liveTasks = allProjectTasks.stream()
+                .filter(t -> t != null && !t.isBaselineArchived())
+                .toList();
+        return computePhysicalKpisFromEntities(projectId, liveTasks, archivedExcluded);
+    }
+
+    public PhysicalKpis computePhysicalKpisFromEntities(UUID projectId,
+                                                        List<TaskEntity> liveTasks,
+                                                        long archivedExcluded) {
+        if (liveTasks == null || liveTasks.isEmpty()) {
+            return new PhysicalKpis(projectId, 0.0, 0.0, 0L, 0L, false,
+                    0.0, 0L, 0L, 0L, false,
+                    0.0, 0.0, 0L, false, archivedExcluded);
+        }
+        List<UUID> liveTaskIds = liveTasks.stream().map(TaskEntity::getId).filter(Objects::nonNull).toList();
+        List<com.eneik.production.models.persistence.JulesSessionEntity> sessions = liveTaskIds.isEmpty()
+                ? List.of()
+                : julesSessionRepository.findByTaskIdIn(liveTaskIds);
+        if (sessions == null) {
+            sessions = List.of();
+        }
+        List<UUID> sessionIds = sessions.stream()
+                .map(com.eneik.production.models.persistence.JulesSessionEntity::getId)
+                .filter(Objects::nonNull)
+                .toList();
+        List<PrReviewEntity> mergedReviews = sessionIds.isEmpty()
+                ? List.of()
+                : prReviewRepository.findByJulesSessionIdInAndMergedTrue(sessionIds);
+        if (mergedReviews == null) {
+            mergedReviews = List.of();
+        }
+        return computePhysicalKpisFromData(projectId, liveTasks, sessions, mergedReviews, archivedExcluded);
+    }
+
+    public static PhysicalKpis computePhysicalKpisFromData(
+            UUID projectId,
+            List<TaskEntity> liveTasks,
+            List<com.eneik.production.models.persistence.JulesSessionEntity> sessions,
+            List<PrReviewEntity> reviews,
+            long archivedExcluded) {
+        if (liveTasks == null || liveTasks.isEmpty()) {
+            return new PhysicalKpis(projectId, 0.0, 0.0, 0L, 0L, false,
+                    0.0, 0L, 0L, 0L, false,
+                    0.0, 0.0, 0L, false, archivedExcluded);
+        }
+        List<com.eneik.production.models.persistence.JulesSessionEntity> safeSessions = sessions == null ? List.of() : sessions;
+        List<PrReviewEntity> safeReviews = reviews == null ? List.of() : reviews;
+
+        Map<UUID, UUID> taskBySessionId = new HashMap<>();
+        Map<UUID, Long> failedSessionsByTask = new HashMap<>();
+        long totalBillableTokens = 0L;
+        long totalCachedTokens = 0L;
+        for (var s : safeSessions) {
+            if (s == null) continue;
+            if (s.getId() != null && s.getTaskId() != null) {
+                taskBySessionId.put(s.getId(), s.getTaskId());
+            }
+            if (s.getTaskId() != null && "failed".equalsIgnoreCase(s.getStatus())) {
+                failedSessionsByTask.merge(s.getTaskId(), 1L, Long::sum);
+            }
+            int prompt = s.getPromptTokens() != null ? Math.max(0, s.getPromptTokens()) : 0;
+            int completion = s.getCompletionTokens() != null ? Math.max(0, s.getCompletionTokens()) : 0;
+            int cached = s.getCachedTokens() != null ? Math.max(0, s.getCachedTokens()) : 0;
+            totalBillableTokens += (long) prompt + completion;
+            totalCachedTokens += cached;
+        }
+
+        Set<UUID> mergedTaskIds = new LinkedHashSet<>();
+        for (PrReviewEntity r : safeReviews) {
+            if (r != null && Boolean.TRUE.equals(r.getMerged()) && r.getJulesSessionId() != null) {
+                UUID tid = taskBySessionId.get(r.getJulesSessionId());
+                if (tid != null) {
+                    mergedTaskIds.add(tid);
+                }
+            }
+        }
+
+        long terminalCount = 0L;
+        long firstPassSuccess = 0L;
+        long doneCount = 0L;
+        long refutedMerged = 0L;
+        for (TaskEntity task : liveTasks) {
+            if (task == null) continue;
+            var st = task.getStatus();
+            boolean isDone = st == com.eneik.production.models.persistence.TaskStatus.done
+                    || st == com.eneik.production.models.persistence.TaskStatus.spike_completed;
+            boolean isFailed = st == com.eneik.production.models.persistence.TaskStatus.failed;
+            if (isDone || isFailed) {
+                terminalCount++;
+            }
+            if (isDone) {
+                doneCount++;
+                boolean firstAttempt = task.getRetryCount() == 0
+                        && failedSessionsByTask.getOrDefault(task.getId(), 0L) == 0L
+                        && !task.deliveryRefuted();
+                if (firstAttempt) {
+                    firstPassSuccess++;
+                }
+            }
+            boolean isMergedOrDelivered = (task.getId() != null && mergedTaskIds.contains(task.getId())) || isDone;
+            if (isMergedOrDelivered && task.deliveryRefuted()) {
+                refutedMerged++;
+            }
+        }
+
+        long effectiveMergedCount = !mergedTaskIds.isEmpty() ? mergedTaskIds.size() : doneCount;
+
+        boolean fpyMeasured = terminalCount > 0;
+        double fpy = fpyMeasured ? (double) firstPassSuccess / terminalCount : 0.0;
+        double fpyPercent = Math.round(fpy * 10000.0) / 100.0;
+
+        boolean tokensMeasured = effectiveMergedCount > 0 && totalBillableTokens > 0;
+        double tokensPerMerged = tokensMeasured
+                ? Math.round(((double) totalBillableTokens / effectiveMergedCount) * 100.0) / 100.0
+                : 0.0;
+
+        boolean refutationMeasured = effectiveMergedCount > 0;
+        double refutationRate = refutationMeasured
+                ? Math.min(1.0, (double) refutedMerged / effectiveMergedCount)
+                : 0.0;
+        double refutationPercent = Math.round(refutationRate * 10000.0) / 100.0;
+
+        return new PhysicalKpis(
+                projectId,
+                Math.round(fpy * 10000.0) / 10000.0,
+                fpyPercent,
+                firstPassSuccess,
+                terminalCount,
+                fpyMeasured,
+                tokensPerMerged,
+                totalBillableTokens,
+                totalCachedTokens,
+                effectiveMergedCount,
+                tokensMeasured,
+                Math.round(refutationRate * 10000.0) / 10000.0,
+                refutationPercent,
+                refutedMerged,
+                refutationMeasured,
+                archivedExcluded
+        );
+    }
+
     // Public static (2026-08-02): reused as-is by ProjectTreeService for per-feature DPMO - same
     // formula, not duplicated.
     public static double calculateDpmo(long defects, long opportunities) {
         if (opportunities <= 0) return 0.0;
         return Math.round((((double) defects / opportunities) * 1_000_000.0) * 100.0) / 100.0;
+    }
+
+    /**
+     * Pass 4 honest Sigma calculation:
+     * <ul>
+     *   <li>0 opportunities => {@code 0.0} (UNMEASURED, never fake 6.0 Sigma).</li>
+     *   <li>0 observed defects on a finite sample {@code N < 294,118} => Jeffreys half-defect upper bound
+     *       {@code (0.5 / N) * 1_000_000}, preventing 10 clean checks from claiming World-Class 6.0 Sigma.</li>
+     *   <li>Positive defects => standard DPMO-to-Z conversion with 1.5 sigma shift.</li>
+     * </ul>
+     */
+    public static double calculateHonestSigmaLevel(long defects, long opportunities) {
+        if (opportunities <= 0) {
+            return 0.0;
+        }
+        if (defects <= 0) {
+            if (opportunities >= 294_118L) {
+                return 6.0;
+            }
+            double upperBoundDpmo = (0.5 / opportunities) * 1_000_000.0;
+            return calculateSigmaLevel(upperBoundDpmo);
+        }
+        return calculateSigmaLevel(calculateDpmo(defects, opportunities));
     }
 
     /**

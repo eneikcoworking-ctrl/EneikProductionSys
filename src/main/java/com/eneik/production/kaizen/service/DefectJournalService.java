@@ -44,27 +44,78 @@ public class DefectJournalService {
     public DefectJournalEntity recordDefect(UUID projectId, UUID featureId, Integer rootCausePatternId,
                                              String severity, String category, String sourceComponent,
                                              String defectType, String description, Double metricValue) {
+        return recordDefect(projectId, featureId, rootCausePatternId, inferDefectCode(category, defectType, rootCausePatternId),
+                severity, category, sourceComponent, defectType, description, metricValue);
+    }
+
+    /**
+     * Pass 4: Records a defect classified with an explicit BARCAN-TAG defect code ({@code D001..D015}).
+     */
+    public DefectJournalEntity recordDefect(UUID projectId, UUID featureId, Integer rootCausePatternId,
+                                             String defectCode, String severity, String category,
+                                             String sourceComponent, String defectType,
+                                             String description, Double metricValue) {
         DefectJournalEntity defect = new DefectJournalEntity(
                 projectId, featureId, rootCausePatternId, severity, category, sourceComponent, defectType,
                 description, metricValue
         );
+        defect.setDefectCode(defectCode != null && !defectCode.isBlank()
+                ? defectCode.trim().toUpperCase(java.util.Locale.ROOT)
+                : inferDefectCode(category, defectType, rootCausePatternId));
         DefectJournalEntity saved = defectJournalRepository.save(defect);
-        log.debug("[DEFECT-RECORDED] Under-the-hood defect stored: [{}] {} - {}", category, sourceComponent, description);
-        // Additive write to the shared evidence graph (EvidenceCoherenceService/Thagard) - gated on a real
-        // rootCausePatternId (one of the 12 ENGINEERING_INVARIANTS_CHARTER.md patterns), not every routine
-        // telemetry blip (stale-queue counts, DPMO noise): only a defect already diagnostically classified
-        // against a known pattern is evidence-grade for cross-source reconciliation, not just operational
-        // noise from KaizenService's own 2h telemetry sweep.
+        log.debug("[DEFECT-RECORDED] Under-the-hood defect stored: [{}|{}] {} - {}",
+                defect.getDefectCode(), category, sourceComponent, description);
         if (rootCausePatternId != null) {
             EvidenceNodeEntity node = new EvidenceNodeEntity();
             node.setProjectId(projectId);
             node.setFeatureId(featureId);
             node.setPolarity(EvidenceNodeEntity.Polarity.NEGATIVE_FINDING);
-            node.setSummaryText("Charter pattern #" + rootCausePatternId + " (" + category + "/" + sourceComponent + "): " + description);
+            node.setSummaryText("Charter pattern #" + rootCausePatternId + " [" + defect.getDefectCode() + "] ("
+                    + category + "/" + sourceComponent + "): " + description);
             node.setDefectJournalId(saved.getId());
             evidenceNodeRepository.save(node);
         }
         return saved;
+    }
+
+    /**
+     * Deterministic mapping of category/defectType/charter pattern to BARCAN-TAG defect codes {@code D001..D015}.
+     */
+    public static String inferDefectCode(String category, String defectType, Integer rootCausePatternId) {
+        String cat = category == null ? "" : category.toUpperCase(java.util.Locale.ROOT);
+        String type = defectType == null ? "" : defectType.toUpperCase(java.util.Locale.ROOT);
+        if (type.contains("POST_MERGE_REFUTATION") || type.contains("FALSIFICATION") || type.contains("ZERO_TESTS")) {
+            return "D008"; // Popper falsification failure
+        }
+        if (type.contains("TOKEN") || type.contains("BUDGET") || type.contains("QUOTA") || type.contains("STALE_QUEUE")
+                || cat.contains("WASTE") || cat.contains("SPEED")) {
+            return "D014"; // Resource/waste/budget overrun
+        }
+        if (type.contains("DBR_BUFFER") || cat.contains("BUFFER")) {
+            return "D011"; // Constraint/supervenience mismatch
+        }
+        if (type.contains("BELNAP") || type.contains("UNDECIDABLE") || type.contains("NEITHER")) {
+            return "D012"; // Belnap truth-status gap
+        }
+        if (type.contains("SCOPE") || type.contains("NAMESPACE") || type.contains("PROHIBITION")) {
+            return "D006"; // Raz deontic prohibition violation
+        }
+        if (type.contains("FPY") || type.contains("DPMO") || cat.contains("DEFECT_ELIMINATION")) {
+            return "D010"; // Goldman reliability chain degradation
+        }
+        if (rootCausePatternId != null) {
+            return switch (rootCausePatternId) {
+                case 1, 2, 3, 4 -> "D005";
+                case 5, 13 -> "D004";
+                case 6 -> "D002";
+                case 7, 8, 9 -> "D010";
+                case 10, 11 -> "D006";
+                case 12, 16 -> "D008";
+                case 14, 15 -> "D007";
+                default -> "D001";
+            };
+        }
+        return "D001";
     }
 
     /**

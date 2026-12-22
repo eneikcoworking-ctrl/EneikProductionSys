@@ -30,6 +30,10 @@ public class DoctrineVerdictLayer implements VerdictLayer {
     private final TaskRepository taskRepository;
     private final WishlistRepository wishlistRepository;
 
+    private static final java.time.Duration ROLES_CACHE_TTL = java.time.Duration.ofSeconds(10);
+    private record CachedRoles(List<EmsDashboardMetricsDto.RoleDoctrineVerdict> roles, java.time.Instant computedAt) {}
+    private final java.util.Map<UUID, CachedRoles> rolesCache = new java.util.concurrent.ConcurrentHashMap<>();
+
     public DoctrineVerdictLayer(EmsMetricsService emsMetricsService,
                                 TaskRepository taskRepository,
                                 WishlistRepository wishlistRepository) {
@@ -101,15 +105,25 @@ public class DoctrineVerdictLayer implements VerdictLayer {
     }
 
     private List<EmsDashboardMetricsDto.RoleDoctrineVerdict> rolesOf(UUID projectId) {
+        CachedRoles cached = rolesCache.get(projectId);
+        java.time.Instant now = java.time.Instant.now();
+        if (cached != null && java.time.Duration.between(cached.computedAt(), now).compareTo(ROLES_CACHE_TTL) < 0) {
+            return cached.roles();
+        }
         try {
+            var liveTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId).stream()
+                    .filter(t -> t != null && !t.isBaselineArchived())
+                    .toList();
             EmsDashboardMetricsDto metrics = emsMetricsService.build(
-                    taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId),
+                    liveTasks,
                     wishlistRepository.findByProjectId(projectId));
-            if (metrics == null || metrics.roleDoctrineReadiness() == null
-                    || metrics.roleDoctrineReadiness().roles() == null) {
-                return List.of();
-            }
-            return metrics.roleDoctrineReadiness().roles();
+            List<EmsDashboardMetricsDto.RoleDoctrineVerdict> roles =
+                    (metrics == null || metrics.roleDoctrineReadiness() == null
+                            || metrics.roleDoctrineReadiness().roles() == null)
+                            ? List.of()
+                            : metrics.roleDoctrineReadiness().roles();
+            rolesCache.put(projectId, new CachedRoles(roles, now));
+            return roles;
         } catch (RuntimeException e) {
             // Deliberately NOT swallowed. VerdictReconciliation catches a throwing layer and records an
             // abstention against it, which keeps the failure inside the reckoning. Returning an empty list

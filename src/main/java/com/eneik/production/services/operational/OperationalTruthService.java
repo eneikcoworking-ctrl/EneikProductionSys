@@ -63,6 +63,9 @@ public class OperationalTruthService {
     private final SystemStatusService systemStatusService;
     private final com.eneik.production.services.ProjectFlowService projectFlowService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.quality.ProcessControlService processControlService;
+
     public OperationalTruthService(ProjectRepository projectRepository,
                                    TaskRepository taskRepository,
                                    WishlistRepository wishlistRepository,
@@ -83,11 +86,17 @@ public class OperationalTruthService {
         this.projectFlowService = projectFlowService;
     }
 
+    public void setProcessControlService(com.eneik.production.services.quality.ProcessControlService processControlService) {
+        this.processControlService = processControlService;
+    }
+
     @Transactional(readOnly = true)
     public OperationalTruthDto build(UUID projectId) {
         ProjectEntity project = projectRepository.findById(projectId)
                 .orElseThrow(() -> new IllegalArgumentException("Project not found: " + projectId));
-        List<TaskEntity> tasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
+        List<TaskEntity> allProjectTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
+        long archivedBaselineTasksExcluded = allProjectTasks.stream().filter(TaskEntity::isBaselineArchived).count();
+        List<TaskEntity> tasks = allProjectTasks.stream().filter(t -> !t.isBaselineArchived()).toList();
         List<WishlistEntity> wishlist = wishlistRepository.findByProjectId(projectId);
         List<JulesSessionEntity> sessions = sessionsForTasks(tasks);
         List<PrReviewEntity> reviews = reviewsForSessions(sessions);
@@ -134,22 +143,70 @@ public class OperationalTruthService {
                 .map(JulesSessionEntity::getId)
                 .collect(Collectors.toSet());
 
+        // Pass 4: Compute the 3 physical KPIs (FPY, Tokens per Merged Task, Post-Merge Refutation Rate)
+        // and evaluate SPC line-stop bounds directly over post-redesign live entities.
+        com.eneik.production.services.audit.SixSigmaAuditService.PhysicalKpis rawKpis =
+                com.eneik.production.services.audit.SixSigmaAuditService.computePhysicalKpisFromData(
+                        projectId, tasks, sessions, reviews, archivedBaselineTasksExcluded);
+        com.eneik.production.services.quality.ProcessControlService.SpcLineControlDecision spcDecision =
+                (processControlService != null)
+                        ? processControlService.evaluatePhysicalKpiControlFromKpis(projectId, rawKpis, false)
+                        : evaluateDefaultSpcControl(projectId, rawKpis);
+        List<String> spcBreachMessages = spcDecision.breaches().stream()
+                .map(com.eneik.production.services.quality.ProcessControlService.SpcBreach::explanation)
+                .toList();
+        OperationalTruthDto.PhysicalKpisSummary physicalKpisSummary = new OperationalTruthDto.PhysicalKpisSummary(
+                rawKpis.fpy(),
+                rawKpis.fpyPercent(),
+                rawKpis.fpyMeasured(),
+                rawKpis.firstPassSuccessCount(),
+                rawKpis.terminalSampleSize(),
+                rawKpis.tokensPerMergedTask(),
+                rawKpis.tokensMeasured(),
+                rawKpis.totalBillableTokens(),
+                rawKpis.mergedTasksCount(),
+                rawKpis.postMergeRefutationRate(),
+                rawKpis.postMergeRefutationPercent(),
+                rawKpis.refutationMeasured(),
+                rawKpis.refutedMergedCount(),
+                spcDecision.lineStopRequired(),
+                spcBreachMessages,
+                archivedBaselineTasksExcluded
+        );
+
         OperationalTruthDto.Delivery delivery = delivery(readiness);
         OperationalTruthDto.ActiveFlow activeFlow = activeFlow(tasks, wishlist, sessions, carrierDeaths, namespaceRefusals);
         OperationalTruthDto.EvidenceSummary evidence = evidence(tasks, reviews, liveSessionIds);
         OperationalTruthDto.DefectSummary defects = defects(recentDefects);
-        List<OperationalTruthDto.Blocker> blockers = blockers(
-                tasks, wishlist, reviews, systemStatus, duplicateContent, sessionsByTask, reviewsBySession, liveSessionIds, carrierDeaths, namespaceRefusals);
-        List<OperationalTruthDto.InvariantStatus> invariants = invariants(
+        List<OperationalTruthDto.Blocker> blockers = new ArrayList<>(blockers(
+                tasks, wishlist, reviews, systemStatus, duplicateContent, sessionsByTask, reviewsBySession, liveSessionIds, carrierDeaths, namespaceRefusals));
+        if (spcDecision.lineStopRequired()) {
+            blockers.add(new OperationalTruthDto.Blocker(
+                    "spc_line_stop", "high", "spc", "SPC control limit breached (line stopped)",
+                    spcDecision.summaryReason()));
+        }
+        List<OperationalTruthDto.InvariantStatus> invariants = new ArrayList<>(invariants(
                 readiness, tasks, wishlist, reviews, systemStatus, duplicateContent, sessionsByTask,
-                reviewsBySession, recentDefects, evidence);
+                reviewsBySession, recentDefects, evidence));
+        invariants.add(invariant(
+                "spc_physical_kpi_in_control",
+                spcDecision.lineStopRequired() ? "warn" : (rawKpis.fpyMeasured() ? "pass" : "observed"),
+                "physical_kpis(FPY, tokens/merged, post_merge_refutation) within SPC bounds -> line_open",
+                spcDecision.lineStopRequired()
+                        ? spcDecision.summaryReason()
+                        : String.format(Locale.US,
+                                "FPY=%.1f%% (measured=%s), tokens/merged=%.0f (measured=%s), postMergeRefutation=%.1f%% (measured=%s), archivedBaseline=%d",
+                                rawKpis.fpyPercent(), rawKpis.fpyMeasured(),
+                                rawKpis.tokensPerMergedTask(), rawKpis.tokensMeasured(),
+                                rawKpis.postMergeRefutationPercent(), rawKpis.refutationMeasured(),
+                                archivedBaselineTasksExcluded)));
         OperationalTruthDto.Trust trust = trust(evidence, blockers, systemStatus, duplicateContent, recentDefects);
         OperationalTruthDto.BlockedValue blockedValue = blockedValue(blockers);
         OperationalTruthDto.LearningSummary learning = learning(recentDefects, invariants);
 
         return new OperationalTruthDto(
                 Instant.now(),
-                "observe_only",
+                spcDecision.lineStopRequired() ? "spc_line_stop" : "observe_only",
                 new OperationalTruthDto.ProjectRef(
                         project.getId(),
                         project.getName(),
@@ -166,8 +223,40 @@ public class OperationalTruthService {
                 invariants,
                 promotionPolicy(),
                 frontendTranslations(),
-                recommendedNextAction(delivery, blockedValue, learning)
+                recommendedNextAction(delivery, blockedValue, learning),
+                physicalKpisSummary
         );
+    }
+
+    private static com.eneik.production.services.quality.ProcessControlService.SpcLineControlDecision evaluateDefaultSpcControl(
+            UUID projectId, com.eneik.production.services.audit.SixSigmaAuditService.PhysicalKpis kpis) {
+        List<com.eneik.production.services.quality.ProcessControlService.SpcBreach> breaches = new ArrayList<>();
+        if (kpis.fpyMeasured() && kpis.terminalSampleSize() >= com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MIN_FPY_SAMPLE
+                && kpis.fpy() < com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MIN_FPY) {
+            breaches.add(new com.eneik.production.services.quality.ProcessControlService.SpcBreach(
+                    com.eneik.production.services.quality.ProcessControlService.STREAM_PHYSICAL_FPY, "D010",
+                    kpis.fpy(), com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MIN_FPY, "<",
+                    String.format(Locale.US, "FPY %.1f%% below SPC limit %.1f%%", kpis.fpyPercent(),
+                            com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MIN_FPY * 100.0)));
+        }
+        if (kpis.tokensMeasured() && kpis.mergedTasksCount() >= com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MIN_TOKENS_SAMPLE
+                && kpis.tokensPerMergedTask() > com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MAX_TOKENS_PER_MERGED_TASK) {
+            breaches.add(new com.eneik.production.services.quality.ProcessControlService.SpcBreach(
+                    com.eneik.production.services.quality.ProcessControlService.STREAM_PHYSICAL_TOKENS, "D014",
+                    kpis.tokensPerMergedTask(), com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MAX_TOKENS_PER_MERGED_TASK, ">",
+                    String.format(Locale.US, "Tokens/merged %.0f exceeded SPC limit %.0f", kpis.tokensPerMergedTask(),
+                            com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MAX_TOKENS_PER_MERGED_TASK)));
+        }
+        if (kpis.refutationMeasured() && kpis.mergedTasksCount() >= com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MIN_REFUTATION_SAMPLE
+                && kpis.postMergeRefutationRate() > com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MAX_POST_MERGE_REFUTATION_RATE) {
+            breaches.add(new com.eneik.production.services.quality.ProcessControlService.SpcBreach(
+                    com.eneik.production.services.quality.ProcessControlService.STREAM_PHYSICAL_POST_MERGE_REFUTATION, "D008",
+                    kpis.postMergeRefutationRate(), com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MAX_POST_MERGE_REFUTATION_RATE, ">",
+                    String.format(Locale.US, "Post-merge refutation %.1f%% exceeded SPC limit %.1f%%", kpis.postMergeRefutationPercent(),
+                            com.eneik.production.services.quality.ProcessControlService.DEFAULT_SPC_MAX_POST_MERGE_REFUTATION_RATE * 100.0)));
+        }
+        return new com.eneik.production.services.quality.ProcessControlService.SpcLineControlDecision(
+                projectId, !breaches.isEmpty(), kpis, List.copyOf(breaches), Map.of(), Instant.now());
     }
 
     public static String deliveryStatus(ClientDeliverableReadinessService.Readiness readiness) {

@@ -55,6 +55,12 @@ public class KaizenController {
         return ResponseEntity.ok(kaizenService.getProposalsForProject(projectId));
     }
 
+    @GetMapping("/adjustments")
+    public ResponseEntity<List<com.eneik.production.kaizen.model.KaizenPolicyAdjustmentEntity>> getPolicyAdjustments(
+            @RequestParam(name = "projectId", required = false) java.util.UUID projectId) {
+        return ResponseEntity.ok(kaizenService.getPolicyAdjustments(projectId));
+    }
+
     @PostMapping("/scan")
     public ResponseEntity<Map<String, Object>> scanOpportunities(@RequestParam(name = "projectId", required = false) java.util.UUID projectId) {
         List<KaizenProposal> scanned = kaizenService.scanForOpportunities(projectId);

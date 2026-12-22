@@ -182,14 +182,16 @@ public class SixSigmaAuditServiceTest {
 
     @Test
     void testFullAuditExecutionWithZeroDefects() {
+        // Pass 4: 0 real opportunities => UNMEASURED (0.0 Sigma), never fake WORLD_CLASS_SIX_SIGMA 6.0
         var report = auditService.calculateFullSixSigmaAudit();
 
         assertThat(report).isNotNull();
-        assertThat(report.totalDefects()).isEqualTo(0);
+        assertThat(report.totalOpportunities()).isEqualTo(0L);
+        assertThat(report.totalDefects()).isEqualTo(0L);
         assertThat(report.dpmo()).isEqualTo(0.0);
-        assertThat(report.yieldRatePercent()).isEqualTo(100.0);
-        assertThat(report.sigmaLevel()).isEqualTo(6.0);
-        assertThat(report.qualityTier()).isEqualTo("WORLD_CLASS_SIX_SIGMA");
+        assertThat(report.yieldRatePercent()).isEqualTo(0.0);
+        assertThat(report.sigmaLevel()).isEqualTo(0.0);
+        assertThat(report.qualityTier()).isEqualTo("UNMEASURED");
     }
 
     // --- 3-layer Factory/Delivery/Product model (2026-08-04) ------------------------------------------
@@ -244,15 +246,14 @@ public class SixSigmaAuditServiceTest {
     void productLayerWithNoFeaturesIsNotApplicableNotZeroDefects() {
         UUID projectId = UUID.randomUUID();
         when(featureRepository.findByProjectIdAndDismissedAtIsNull(projectId)).thenReturn(Collections.emptyList());
-        // Explicit, not just relying on the @BeforeEach default: a project with no falsification run
-        // history yet must resolve to the same honest "not yet applicable" 6.0 baseline as every other
-        // fresh category, never a fabricated defect-free reading.
         when(codeIntegrityFindingRepository.findByProjectId(projectId)).thenReturn(Collections.emptyList());
 
         var report = auditService.calculateProductLayerSixSigmaAudit(projectId);
 
         assertThat(report.tocOperationalMetrics()).containsEntry("shippedEpicCount", 0);
-        assertThat(report.sigmaLevel()).isEqualTo(6.0);
+        assertThat(report.totalOpportunities()).isEqualTo(0L);
+        assertThat(report.sigmaLevel()).isEqualTo(0.0);
+        assertThat(report.qualityTier()).isEqualTo("UNMEASURED");
     }
 
     // --- Code-integrity findings (stub/layer_violation detection, 2026-08-05) -------------------------
