@@ -320,4 +320,67 @@ class LocalAgyCliClientTest {
             backupServer.stop(0);
         }
     }
+
+    @Test
+    @DisplayName("Pass 5.1: callHostBridge and generateSolution preserve tokensUsed/promptTokens/completionTokens into DeepSeekResponse")
+    void pass51_bridgeTokensPropagatedToDeepSeekResponse() throws Exception {
+        String mockAgyJson = """
+                {
+                  "summary": "Implemented module",
+                  "rationale": "Exact scope",
+                  "scope_status": "SUFFICIENT",
+                  "missing_files": [],
+                  "files": []
+                }
+                """;
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        String bridgeBody = mapper.writeValueAsString(java.util.Map.of(
+                "exitCode", 0,
+                "stdout", mockAgyJson,
+                "stderr", "",
+                "tokensUsed", 28450,
+                "promptTokens", 24000,
+                "completionTokens", 4450,
+                "cachedTokens", 12000
+        ));
+
+        com.sun.net.httpserver.HttpServer bridgeServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        bridgeServer.createContext("/execute-agy", exchange -> {
+            byte[] bytes = bridgeBody.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        bridgeServer.start();
+
+        try {
+            String url = "http://127.0.0.1:" + bridgeServer.getAddress().getPort() + "/execute-agy";
+            client.configureBridgeForTesting(
+                    java.util.List.of(url),
+                    java.time.Duration.ofSeconds(2),
+                    java.time.Duration.ofSeconds(5)
+            );
+            LocalAgyCliClient.ProcessResult res = client.callHostBridge(
+                    "remotecli3", "Gemini 4 Neon (Medium)", "prompt", 180, 1, "task-tok");
+            assertEquals(28450, res.tokensUsed());
+            assertEquals(24000, res.promptTokens());
+            assertEquals(4450, res.completionTokens());
+            assertEquals(12000, res.cachedTokens());
+
+            // Also verify end-to-end via generateSolution with a custom runner carrying bridge tokens
+            client.setProcessRunner((cmd, timeout) -> res);
+            TaskEntity task = new TaskEntity();
+            task.setId(UUID.randomUUID());
+            task.setTitle("Token accounting task");
+            task.setCynefinDomain("clear");
+            task.setFileScope("[]");
+            DeepSeekResponse parsed = client.generateSolution(task, "", null, null);
+            assertEquals(24000, parsed.promptTokens());
+            assertEquals(4450, parsed.completionTokens());
+            assertEquals(12000, parsed.cachedTokens());
+        } finally {
+            bridgeServer.stop(0);
+        }
+    }
 }

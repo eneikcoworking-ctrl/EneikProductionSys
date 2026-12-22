@@ -12,8 +12,10 @@ function parseBoolean(value, defaultValue) {
 }
 
 function normalizePrimary(value) {
-  const normalized = String(value || 'deepseek').trim().toLowerCase();
-  return normalized === 'gemini' ? 'gemini' : 'deepseek';
+  const normalized = String(value || 'agy').trim().toLowerCase();
+  if (normalized === 'gemini') return 'gemini';
+  if (normalized === 'deepseek') return 'deepseek';
+  return 'agy';
 }
 
 function stripTrailingSlashes(url) {
@@ -26,16 +28,22 @@ function loadConfig(env = process.env) {
     : [env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-1.5-flash']
   ).map((m) => m.trim()).filter(Boolean);
 
+  const primary = normalizePrimary(env.JUDGMENT_PRIMARY || 'agy');
+  const explicitBridge = (env.SOVEREIGN_HOST_BRIDGE_BASE_URL || env.JUDGMENT_BRIDGE_URL || '').trim();
+  const bridgeBaseUrl = stripTrailingSlashes(explicitBridge || (primary === 'agy' ? 'http://host.docker.internal:8095' : ''));
+
   return {
     port: Number(env.JUDGMENT_PROXY_PORT || 8093),
     shadowDir: env.JUDGMENT_SHADOW_DIR || '/shadow',
     waitMs: Number(env.JUDGMENT_PROXY_WAIT_MS || 240000),
     pollMs: Number(env.JUDGMENT_PROXY_POLL_MS || 2000),
-    requestTimeoutMs: Number(env.JUDGMENT_REQUEST_TIMEOUT_MS || 45000),
+    requestTimeoutMs: Number(env.JUDGMENT_REQUEST_TIMEOUT_MS || 120000),
     cacheTtlMs: Number(env.JUDGMENT_CACHE_TTL_MS || 24 * 60 * 60 * 1000),
     maxTokensSchema: Number(env.JUDGMENT_MAX_TOKENS_SCHEMA || 2048),
     maxTokensText: Number(env.JUDGMENT_MAX_TOKENS_TEXT || 4096),
-    primary: normalizePrimary(env.JUDGMENT_PRIMARY || 'deepseek'),
+    primary,
+    bridgeBaseUrl,
+    agyModel: (env.JUDGMENT_AGY_MODEL || 'Gemini Neon (High)').trim(),
     // Pass 3 (Stage 2): Heuristic fallback is permanently OFF by default (Belnap NEITHER on outage, never fake SATISFIED)
     allowHeuristicFallback: parseBoolean(env.JUDGMENT_ALLOW_HEURISTIC_FALLBACK, false),
     deepseekApiKey: (env.DEEPSEEK_API_KEY || '').trim(),
@@ -195,13 +203,21 @@ function parseSchemaVerdict(responseText, providerName) {
   return null;
 }
 
+function resolveProviderOrder(config) {
+  if (config.primary === 'agy') return ['agy', 'gemini', 'deepseek'];
+  if (config.primary === 'gemini') return ['gemini', 'deepseek'];
+  return ['deepseek', 'gemini'];
+}
+
 function buildHealthStatus(config) {
+  const agyBridgeAvailable = Boolean(config.bridgeBaseUrl) && config.primary === 'agy';
   const deepseekAvailable = Boolean(config.deepseekApiKey);
   const geminiAvailable = Boolean(config.geminiApiKey);
-  const llmOrder = config.primary === 'gemini' ? ['gemini', 'deepseek'] : ['deepseek', 'gemini'];
+  const llmOrder = resolveProviderOrder(config);
 
   const fallbackChain = [];
   for (const provider of llmOrder) {
+    if (provider === 'agy' && agyBridgeAvailable) fallbackChain.push('agy');
     if (provider === 'deepseek' && deepseekAvailable) fallbackChain.push('deepseek');
     if (provider === 'gemini' && geminiAvailable) fallbackChain.push('gemini');
   }
@@ -217,11 +233,119 @@ function buildHealthStatus(config) {
     ok: true,
     primary: config.primary,
     activeProvider,
+    agyBridgeAvailable,
+    agyModel: agyBridgeAvailable ? config.agyModel : undefined,
     deepseekAvailable,
     geminiAvailable,
     fallbackChain,
     shadowDir: config.shadowDir,
   };
+}
+
+async function reportDeepSeekUsageToBudgetGuard(config, usage) {
+  if (!config.bridgeBaseUrl) return;
+  const promptTokens = Number(usage?.prompt_tokens || 0);
+  const completionTokens = Number(usage?.completion_tokens || 0);
+  const cachedTokens = Number(usage?.prompt_cache_hit_tokens || 0);
+  const totalTokens = Number(usage?.total_tokens || (promptTokens + completionTokens));
+  if (totalTokens <= 0 && promptTokens <= 0 && completionTokens <= 0) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    await fetch(`${config.bridgeBaseUrl}/budget/deepseek/record`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: config.deepseekModel || 'deepseek-chat',
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        prompt_cache_hit_tokens: cachedTokens,
+        total_tokens: totalTokens,
+        source: 'judgment_proxy_reserve',
+      }),
+      signal: controller.signal,
+    });
+  } catch (e) {
+    console.warn(`[judgment-proxy] Failed to record DeepSeek usage to budget guard: ${e.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function reportDeepSeekExhaustedToBudgetGuard(config, reason) {
+  if (!config.bridgeBaseUrl) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    await fetch(`${config.bridgeBaseUrl}/budget/deepseek/exhausted`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+      signal: controller.signal,
+    });
+  } catch (_) {
+    // best-effort telemetry
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callAgyBridgePrimary(payload, mode, config) {
+  if (!config.bridgeBaseUrl) return null;
+
+  const isSchema = mode === 'schema';
+  let userPrompt = String(payload.prompt || '');
+  if (isSchema && payload.schema) {
+    userPrompt += `\n\nReturn ONLY a valid json object conforming strictly to this schema: ${JSON.stringify(payload.schema)}. The json MUST contain "verdict" (either "FINDING" or "ABSTAIN"), "reason", "title", and "action".`;
+  }
+
+  const url = `${config.bridgeBaseUrl}/judge-agy`;
+  const timeoutMs = Math.max(30000, Number(config.requestTimeoutMs || 120000));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    console.log(`[judgment-proxy] Evaluating via Gemini subscription AGY bridge (${config.agyModel})...`);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: userPrompt,
+        mode,
+        model: config.agyModel || 'Gemini Neon (High)',
+        timeoutSeconds: Math.max(20, Math.floor((timeoutMs - 5000) / 1000)),
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`AGY bridge HTTP ${res.status}: ${errText.slice(0, 300)}`);
+    }
+
+    const data = await res.json();
+    const content = String(data?.text || '').trim();
+    if (!content) {
+      throw new Error('AGY bridge returned empty text');
+    }
+
+    const providerLabel = data?.provider ? String(data.provider) : 'agy';
+    if (!isSchema) {
+      return { outcome: 'TEXT', text: content, source: providerLabel };
+    }
+
+    const verdict = parseSchemaVerdict(content, providerLabel);
+    if (!verdict) {
+      throw new Error(`AGY bridge returned invalid schema verdict: ${content.slice(0, 200)}`);
+    }
+    return verdict;
+  } catch (e) {
+    console.warn(`[judgment-proxy] AGY bridge primary failed: ${e.message}`);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function callDeepSeekPrimary(payload, mode, config) {
@@ -269,10 +393,14 @@ async function callDeepSeekPrimary(payload, mode, config) {
 
     if (!res.ok) {
       const errText = await res.text();
+      if (res.status === 402) {
+        await reportDeepSeekExhaustedToBudgetGuard(config, `judgment_proxy_http_402: ${errText.slice(0, 120)}`);
+      }
       throw new Error(`DeepSeek HTTP ${res.status}: ${errText.slice(0, 300)}`);
     }
 
     const data = await res.json();
+    await reportDeepSeekUsageToBudgetGuard(config, data?.usage);
     const content = String(data?.choices?.[0]?.message?.content || '').trim();
     if (!content) {
       throw new Error('DeepSeek returned empty content');
@@ -512,6 +640,9 @@ function createJudgmentProxy(overrides = {}) {
   }
 
   async function callProvider(provider, payload, mode) {
+    if (provider === 'agy') {
+      return callAgyBridgePrimary(payload, mode, config);
+    }
     if (provider === 'deepseek') {
       return callDeepSeekPrimary(payload, mode, config);
     }
@@ -542,8 +673,8 @@ function createJudgmentProxy(overrides = {}) {
       return json(res, 200, manual);
     }
 
-    // 2. Explicit LLM provider chain: primary -> secondary available LLM
-    const llmOrder = config.primary === 'gemini' ? ['gemini', 'deepseek'] : ['deepseek', 'gemini'];
+    // 2. Explicit LLM provider chain: primary -> reserve LLM
+    const llmOrder = resolveProviderOrder(config);
     for (const provider of llmOrder) {
       const verdict = await callProvider(provider, payload, mode);
       if (verdict) {
@@ -627,6 +758,7 @@ module.exports = {
   sanitizeJsonControlChars,
   parseJsonResilient,
   parseSchemaVerdict,
+  callAgyBridgePrimary,
   callDeepSeekPrimary,
   callGeminiPrimary,
   evaluateAutonomousFallback,

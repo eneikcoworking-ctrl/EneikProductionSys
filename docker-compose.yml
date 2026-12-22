@@ -70,14 +70,18 @@ services:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
-  # 2026-11-24: Primary Autonomous Judgment Service (DeepSeek Primary + Gemini/Heuristic Fallback).
+  # Pass 5.1: Unified LLM Policy — Gemini subscription (AGY via Sovereign Host Bridge :8095) PRIMARY,
+  # DeepSeek strictly RESERVE with mandatory eneik_budget_guard token accounting.
   judgment-proxy:
     build:
       context: ./judgment-proxy
     environment:
       JUDGMENT_SHADOW_DIR: /shadow
       JUDGMENT_PROXY_WAIT_MS: ${JUDGMENT_PROXY_WAIT_MS:-240000}
-      JUDGMENT_PRIMARY: ${JUDGMENT_PRIMARY:-deepseek}
+      JUDGMENT_REQUEST_TIMEOUT_MS: ${JUDGMENT_REQUEST_TIMEOUT_MS:-120000}
+      JUDGMENT_PRIMARY: ${JUDGMENT_PRIMARY:-agy}
+      SOVEREIGN_HOST_BRIDGE_BASE_URL: ${SOVEREIGN_HOST_BRIDGE_BASE_URL:-http://host.docker.internal:8095}
+      JUDGMENT_AGY_MODEL: ${JUDGMENT_AGY_MODEL:-Gemini Neon (High)}
       JUDGMENT_ALLOW_HEURISTIC_FALLBACK: ${JUDGMENT_ALLOW_HEURISTIC_FALLBACK:-false}
       JUDGMENT_CACHE_TTL_MS: ${JUDGMENT_CACHE_TTL_MS:-86400000}
       JUDGMENT_MAX_TOKENS_SCHEMA: ${JUDGMENT_MAX_TOKENS_SCHEMA:-2048}
@@ -88,6 +92,8 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       GEMINI_FALLBACK_MODELS: ${GEMINI_FALLBACK_MODELS:-gemini-2.5-flash-lite,gemini-1.5-flash}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data/judgment-shadow:/shadow
     ports:

@@ -500,3 +500,97 @@ test('Pass 3: default config disables heuristic fallback, raises maxOutputTokens
     fs.rmSync(shadowDir, { recursive: true, force: true });
   }
 });
+
+test('Pass 5.1: default primary is AGY Gemini subscription via bridge, with DeepSeek reserve reporting usage to budget guard', async () => {
+  const defaultCfg = loadConfig({});
+  assert.equal(defaultCfg.primary, 'agy');
+  assert.equal(defaultCfg.bridgeBaseUrl, 'http://host.docker.internal:8095');
+
+  const recordedBudgetCalls = [];
+  let failBridgeOnce = false;
+  const mockBridge = await startMockHttpServer((req, res, body) => {
+    if (req.url === '/judge-agy') {
+      if (failBridgeOnce) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Quota Governor paused' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        text: 'VERDICT: CORROBORATED\nREASON: Diff strictly matches brief.',
+        provider: 'agy:Gemini Neon (High)',
+        tokensUsed: 18500,
+      }));
+      return;
+    }
+    if (req.url === '/budget/deepseek/record') {
+      recordedBudgetCalls.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ recorded_tokens: body.total_tokens || 0 }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const mockDeepSeek = await startMockHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      choices: [{ message: { content: 'VERDICT: REFUTED\nREASON: Reserve caught drift.' } }],
+      usage: { prompt_tokens: 1200, completion_tokens: 150, total_tokens: 1350 },
+    }));
+  });
+
+  const shadowDir = createTempShadowDir();
+  const proxy = createJudgmentProxy({
+    shadowDir,
+    primary: 'agy',
+    bridgeBaseUrl: mockBridge.baseUrl,
+    agyModel: 'Gemini Neon (High)',
+    deepseekApiKey: 'sk-reserve-test',
+    deepseekBaseUrl: mockDeepSeek.baseUrl,
+    geminiApiKey: '',
+    allowHeuristicFallback: false,
+  });
+  const url = await startServer(proxy.server);
+
+  try {
+    const health = await fetch(`${url}/health`).then((r) => r.json());
+    assert.equal(health.primary, 'agy');
+    assert.equal(health.activeProvider, 'agy');
+    assert.equal(health.agyBridgeAvailable, true);
+    assert.deepEqual(health.fallbackChain, ['agy', 'deepseek']);
+
+    // 1. Primary AGY bridge serves verdict directly (0 DeepSeek calls)
+    const rPrimary = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Judge primary AGY', schema: {}, commitSha: 'sha-agy-1' }),
+    }).then((r) => r.json());
+    assert.equal(rPrimary.outcome, 'TEXT');
+    assert.ok(rPrimary.text.includes('CORROBORATED'));
+    assert.equal(rPrimary.source, 'agy:Gemini Neon (High)');
+    assert.equal(mockDeepSeek.requests.length, 0);
+
+    // 2. When AGY bridge is unavailable (503), DeepSeek reserve handles it AND reports usage to /budget/deepseek/record
+    failBridgeOnce = true;
+    const rReserve = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'Judge reserve fallback', schema: {}, commitSha: 'sha-ds-2' }),
+    }).then((r) => r.json());
+    assert.equal(rReserve.outcome, 'TEXT');
+    assert.ok(rReserve.text.includes('REFUTED'));
+    assert.equal(rReserve.source, 'deepseek');
+    assert.equal(mockDeepSeek.requests.length, 1);
+    assert.equal(recordedBudgetCalls.length, 1);
+    assert.equal(recordedBudgetCalls[0].source, 'judgment_proxy_reserve');
+    assert.equal(recordedBudgetCalls[0].total_tokens, 1350);
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(mockBridge.server);
+    await closeServer(mockDeepSeek.server);
+    fs.rmSync(shadowDir, { recursive: true, force: true });
+  }
+});

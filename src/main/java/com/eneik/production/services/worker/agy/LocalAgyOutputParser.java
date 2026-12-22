@@ -26,10 +26,17 @@ public class LocalAgyOutputParser {
      * Enforces Anti-Truncation Gate and validates file operations.
      */
     public DeepSeekResponse parse(String rawOutput, String model) {
+        return parse(rawOutput, model, 0, 0, -1);
+    }
+
+    /**
+     * Parses raw output from agy CLI while preserving real bridge-measured token accounting.
+     */
+    public DeepSeekResponse parse(String rawOutput, String model, int cachedTokens, int promptTokens, int completionTokens) {
         if (rawOutput == null || rawOutput.isBlank()) {
             throw new IllegalArgumentException("agy CLI output is empty or null");
         }
-        return patchParser.parse(rawOutput, 0, 0, -1, model);
+        return patchParser.parse(rawOutput, cachedTokens, promptTokens, completionTokens, model);
     }
 
     /**

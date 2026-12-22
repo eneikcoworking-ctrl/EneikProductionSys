@@ -124,7 +124,12 @@ public class LocalAgyCliClient {
         ProcessResult run(List<String> command, int timeoutSeconds) throws IOException, InterruptedException;
     }
 
-    public record ProcessResult(int exitCode, String stdout, String stderr) {}
+    public record ProcessResult(int exitCode, String stdout, String stderr,
+                                int promptTokens, int completionTokens, int cachedTokens, int tokensUsed) {
+        public ProcessResult(int exitCode, String stdout, String stderr) {
+            this(exitCode, stdout, stderr, 0, 0, 0, 0);
+        }
+    }
 
     public LocalAgyCliClient() {
         this(new LocalAgyCommandBuilder(), new LocalAgyOutputParser(), null);
@@ -252,10 +257,17 @@ public class LocalAgyCliClient {
             throw new IOException("Local agy CLI returned empty stdout");
         }
 
-        return outputParser.parse(stdout, model);
+        int promptTokens = Math.max(0, result.promptTokens());
+        int completionTokens = Math.max(0, result.completionTokens());
+        int cachedTokens = Math.max(0, result.cachedTokens());
+        int tokensUsed = Math.max(0, result.tokensUsed());
+        if (promptTokens == 0 && completionTokens == 0 && tokensUsed > 0) {
+            promptTokens = tokensUsed;
+        }
+        return outputParser.parse(stdout, model, cachedTokens, promptTokens, completionTokens);
     }
 
-    static int resolveTaskAttempt(TaskEntity task) {
+    public static int resolveTaskAttempt(TaskEntity task) {
         if (task == null || task.getPayload() == null) {
             return 1;
         }
@@ -319,7 +331,11 @@ public class LocalAgyCliClient {
                     int exitCode = root.has("exitCode") ? root.get("exitCode").asInt() : 0;
                     String stdout = root.has("stdout") ? root.get("stdout").asText() : "";
                     String stderr = root.has("stderr") ? root.get("stderr").asText() : "";
-                    return new ProcessResult(exitCode, stdout, stderr);
+                    int tokensUsed = root.has("tokensUsed") ? Math.max(0, root.get("tokensUsed").asInt(0)) : 0;
+                    int promptTokens = root.has("promptTokens") ? Math.max(0, root.get("promptTokens").asInt(0)) : 0;
+                    int completionTokens = root.has("completionTokens") ? Math.max(0, root.get("completionTokens").asInt(0)) : 0;
+                    int cachedTokens = root.has("cachedTokens") ? Math.max(0, root.get("cachedTokens").asInt(0)) : 0;
+                    return new ProcessResult(exitCode, stdout, stderr, promptTokens, completionTokens, cachedTokens, tokensUsed);
                 }
 
                 // 503 (operator pause / Quota Governor) and 429 (task token cap / quota exhausted) are

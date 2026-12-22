@@ -744,6 +744,8 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
 
         if path in ("/execute-agy", "/api/worker/execute"):
             self.handle_execute_agy(payload)
+        elif path in ("/judge-agy", "/api/judge/execute"):
+            self.handle_judge_agy(payload)
         elif path in ("/render-viewports", "/api/vision/render"):
             self.handle_render_viewports(payload)
         elif path in ("/verify-worktree", "/api/worker/verify"):
@@ -787,6 +789,118 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         reason = str(payload.get("reason") or "http_402")
         budget_guard.mark_deepseek_exhausted(reason)
         self._send_json(200, {"marked": True})
+
+    def handle_judge_agy(self, payload):
+        """Dedicated AGY Gemini subscription endpoint for judgment-proxy (PRIMARY arbiter).
+
+        Enforces unified LLM policy: Gemini subscription (Neon High -> Carbon Medium) PRIMARY,
+        Claude/Hydrogen prohibited, respects operator pause, Quota Governor (<30% 5h), and records
+        exact AGY token usage in eneik_budget_guard.
+        """
+        raw_prompt = str(payload.get("prompt") or "")
+        if not raw_prompt.strip():
+            self._send_json(400, {"ok": False, "error": "Empty prompt"})
+            return
+
+        mode = str(payload.get("mode") or "text").strip().lower()
+        raw_model = str(payload.get("model") or "Gemini Neon (High)").strip()
+        user = str(payload.get("user") or "remotecli3").strip().lower()
+        if user in FORBIDDEN_USERS or user not in ALLOWED_WORKER_USERS:
+            user = "remotecli3"
+
+        try:
+            primary_model = normalize_model_name(raw_model)
+        except ValueError as ve:
+            self._send_json(403, {"ok": False, "error": str(ve)})
+            return
+
+        judge_cascade = [primary_model]
+        for fallback_rung in ("Gemini Carbon (Medium)", "Gemini Neon (High)"):
+            if fallback_rung not in judge_cascade:
+                judge_cascade.append(fallback_rung)
+        judge_cascade = judge_cascade[:2]
+
+        timeout_sec = max(20, min(240, int(payload.get("timeoutSeconds") or 110)))
+        start_time = time.time()
+
+        paused, pause_reason = budget_guard.is_factory_paused()
+        if paused:
+            self._send_json(503, {
+                "ok": False,
+                "error": f"Factory paused by operator: {pause_reason}",
+                "provider": "paused",
+            })
+            return
+
+        quota_ok, quota_reason, _ = check_quota_governor()
+        if not quota_ok:
+            sys.stderr.write(f"[SovereignBridge] Quota Governor blocked /judge-agy: {quota_reason}\n")
+            self._send_json(503, {
+                "ok": False,
+                "error": f"Quota Governor paused judgment: {quota_reason}",
+                "provider": "quota_governor_paused",
+            })
+            return
+
+        agy_ok, agy_reason = budget_guard.can_use_agy(source="judgment_proxy", is_worker_fallback=False)
+        if not agy_ok:
+            self._send_json(429, {
+                "ok": False,
+                "error": f"AGY budget guard denied judgment: {agy_reason}",
+                "provider": "agy_exhausted",
+            })
+            return
+
+        no_tools_judge_header = (
+            "CRITICAL ARBITER CONTRACT (ZERO TOOL CALLS):\n"
+            "1. DO NOT CALL ANY TOOLS! Never invoke run_command, read_file, write_file, edit_file, or search tools.\n"
+            "2. Evaluate strictly from the text provided below and respond immediately in a single turn.\n\n"
+        )
+        judge_prompt = no_tools_judge_header + raw_prompt
+        if mode == "schema":
+            judge_prompt += "\n\nREMINDER: DO NOT CALL ANY TOOLS. Output ONLY the single valid JSON object matching the requested schema."
+
+        last_err = ""
+        for agy_model in judge_cascade:
+            try:
+                res = run_agy_stream_json(user, agy_model, judge_prompt, timeout_sec)
+                usage_dict = res.get("usage")
+                recorded_tokens = budget_guard.record_agy_usage(
+                    model=agy_model,
+                    usage=usage_dict,
+                    source="judgment_proxy",
+                    count_call=True,
+                )
+                if res.get("ok"):
+                    duration_ms = int((time.time() - start_time) * 1000)
+                    content = (res.get("stdout") or "").strip()
+                    sys.stderr.write(
+                        f"[SovereignBridge] /judge-agy succeeded ({agy_model}, mode={mode}) "
+                        f"in {duration_ms}ms ({len(content)} chars, {recorded_tokens} tok)\n"
+                    )
+                    self._send_json(200, {
+                        "ok": True,
+                        "text": content,
+                        "provider": f"agy:{agy_model}",
+                        "tokensUsed": int(recorded_tokens),
+                        "durationMs": duration_ms,
+                    })
+                    return
+                last_err = (
+                    f"{agy_model} timed out after {timeout_sec}s"
+                    if res.get("timed_out")
+                    else f"{agy_model} exit={res.get('exit_code')}: {(res.get('stderr') or '')[:200]}"
+                )
+                sys.stderr.write(f"[SovereignBridge] /judge-agy step {agy_model} failed: {last_err}\n")
+            except Exception as e:
+                last_err = f"{agy_model} exception: {e}"
+                sys.stderr.write(f"[SovereignBridge] /judge-agy step {agy_model} error: {e}\n")
+
+        self._send_json(502, {
+            "ok": False,
+            "error": last_err or "judge_agy_failed",
+            "provider": "agy_failed",
+        })
 
     def handle_execute_agy(self, payload):
         user = payload.get("user") or payload.get("workerUser") or "remotecli3"
@@ -908,6 +1022,31 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                     if res.get("ok"):
                         duration_ms = int((time.time() - start_time) * 1000)
                         content = res["stdout"]
+                        prompt_toks = 0
+                        completion_toks = 0
+                        cached_toks = 0
+                        if isinstance(usage_dict, dict):
+                            prompt_toks = int(
+                                usage_dict.get("input_tokens")
+                                or usage_dict.get("prompt_tokens")
+                                or usage_dict.get("inputTokens")
+                                or 0
+                            )
+                            completion_toks = int(
+                                usage_dict.get("output_tokens")
+                                or usage_dict.get("completion_tokens")
+                                or usage_dict.get("outputTokens")
+                                or 0
+                            )
+                            cached_toks = int(
+                                usage_dict.get("cache_read_tokens")
+                                or usage_dict.get("cache_read_input_tokens")
+                                or usage_dict.get("cached_tokens")
+                                or usage_dict.get("prompt_cache_hit_tokens")
+                                or 0
+                            )
+                        if prompt_toks == 0 and completion_toks == 0 and recorded_tokens > 0:
+                            prompt_toks = int(recorded_tokens)
                         sys.stderr.write(
                             f"[SovereignBridge] AGY stream-json succeeded for {user} ({agy_model}) "
                             f"in {duration_ms}ms ({len(content)} chars, {recorded_tokens} tok, conv={res.get('conversation_id','')[:8]})\n"
@@ -918,7 +1057,10 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                             "stderr": "",
                             "durationMs": duration_ms,
                             "provider": f"agy:{agy_model}",
-                            "tokensUsed": recorded_tokens,
+                            "tokensUsed": int(recorded_tokens),
+                            "promptTokens": prompt_toks,
+                            "completionTokens": completion_toks,
+                            "cachedTokens": cached_toks,
                             "conversationId": res.get("conversation_id", ""),
                         })
                         return

@@ -693,6 +693,49 @@ public class ClaimService {
         }
     }
 
+    /**
+     * Releases any open claim for {@code taskId} without changing the task's status or recording a failure penalty.
+     * Used during operator pauses and in-place retry/escalation transitions.
+     */
+    @Transactional
+    public void releaseOpenClaimOnly(UUID taskId) {
+        if (taskId == null) {
+            return;
+        }
+        claimRepository.findFirstByTaskIdAndReleasedAtIsNullOrderByClaimedAtDesc(taskId).ifPresent(claim -> {
+            claim.setReleasedAt(Instant.now());
+            claim.setResultStatus(ClaimResultStatus.expired);
+            claimRepository.save(claim);
+            refreshAccountStatusAfterClaimRelease(claim.getAccount());
+        });
+        taskBackoffUntil.remove(taskId);
+    }
+
+    /**
+     * Returns a non-terminal task back to {@code queued} without marking it {@code failed} or imposing
+     * exponential dispatch backoff. Used when an operator pauses/freezes a project so untouched or
+     * interrupted work does not corrupt First-Pass Yield (FPY) or trigger a false SPC_LINE_STOP.
+     */
+    @Transactional
+    public void returnTaskToQueueWithoutPenalty(UUID taskId, String reason) {
+        if (taskId == null) {
+            return;
+        }
+        TaskEntity currentTask = taskRepository.findById(taskId).orElse(null);
+        if (currentTask != null && isTerminal(currentTask.getStatus())) {
+            releaseTerminalClaim(taskId);
+            return;
+        }
+        releaseOpenClaimOnly(taskId);
+        int revived = taskRepository.writeStatusUnlessTerminal(taskId, TaskStatus.queued);
+        if (revived > 0) {
+            taskRepository.findById(taskId).ifPresent(task -> {
+                task.setJulesDispatchStatus(reason);
+                taskRepository.save(task);
+            });
+        }
+    }
+
     @Transactional
     public void releaseClaimToQueue(UUID taskId, String reason) {
         TaskEntity currentTask = taskRepository.findById(taskId).orElse(null);

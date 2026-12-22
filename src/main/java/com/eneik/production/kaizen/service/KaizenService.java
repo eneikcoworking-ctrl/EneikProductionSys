@@ -808,6 +808,11 @@ public class KaizenService {
                 String ruleKey = "gate.strict_enforcement." + componentKey;
                 String prevVal = activePolicyValue(targetProjectId, ruleKey).orElse("STANDARD");
                 String appliedVal = "STRICT_BLOCK_AND_POPPER_REQUIRED";
+                if (appliedVal.equalsIgnoreCase(prevVal)) {
+                    log.info("[KAIZEN-ACTION] Real PDCA DO (D008): rule '{}' is already '{}'; skipping idempotent no-op.",
+                            ruleKey, appliedVal);
+                    return false;
+                }
                 defectJournalService.recordDefect(
                         targetProjectId, null, null, "D008",
                         "HIGH", "DEFECT_ELIMINATION", proposal.getTargetComponent(),

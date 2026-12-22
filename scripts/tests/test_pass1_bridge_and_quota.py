@@ -223,3 +223,61 @@ def test_relay_is_decommissioned_zero_llm_calls():
     with mock.patch.object(relay, "execute_relay_round") as mock_round, mock.patch.object(relay, "log"):
         relay.main()
         mock_round.assert_not_called()
+
+
+def test_pass51_judge_agy_endpoint_uses_gemini_subscription_and_blocks_claude():
+    import threading
+    import urllib.error
+    import urllib.request
+
+    server = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.SovereignBridgeHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        fake_res = {
+            "ok": True,
+            "timed_out": False,
+            "exit_code": 0,
+            "stdout": "VERDICT: CORROBORATED\nREASON: Exact match",
+            "stderr": "",
+            "usage": {"input_tokens": 9000, "output_tokens": 250, "cache_read_tokens": 4000},
+            "conversation_id": "conv-judge-1",
+        }
+        with mock.patch.object(bridge.budget_guard, "is_factory_paused", return_value=(False, "")), \
+             mock.patch.object(bridge, "check_quota_governor", return_value=(True, "ok", {})), \
+             mock.patch.object(bridge.budget_guard, "can_use_agy", return_value=(True, "ok")), \
+             mock.patch.object(bridge.budget_guard, "record_agy_usage", return_value=9250) as m_rec, \
+             mock.patch.object(bridge, "run_agy_stream_json", return_value=fake_res) as m_run:
+
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/judge-agy",
+                data=json.dumps({"prompt": "Judge diff", "mode": "text", "model": "Gemini Neon (High)"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            assert data["ok"] is True
+            assert "CORROBORATED" in data["text"]
+            assert data["provider"] == "agy:Gemini Neon (High)"
+            assert data["tokensUsed"] == 9250
+            m_run.assert_called_once()
+            m_rec.assert_called_once()
+
+            # Claude model must be strictly forbidden (HTTP 403)
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/judge-agy",
+                data=json.dumps({"prompt": "Judge diff", "model": "claude-sonnet-4"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_req)
+                assert False, "Expected HTTP 403 for Claude model"
+            except urllib.error.HTTPError as e:
+                assert e.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()

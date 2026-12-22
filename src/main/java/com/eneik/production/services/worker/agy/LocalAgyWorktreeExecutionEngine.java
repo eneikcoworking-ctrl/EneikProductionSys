@@ -181,6 +181,8 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                         ? agyClient.generateSolution(task, scopedFilesContent, account, reflectionFeedback, workerDoctrineContext)
                         : agyClient.generateSolution(task, scopedFilesContent, account, reflectionFeedback);
 
+                recordTokenUsage(session, account, response);
+
                 // Dennett Dynamic Scope Expansion on SCOPE_INSUFFICIENT (within strict 2-attempt ceiling)
                 if (response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT) {
                     java.util.List<String> safeMissing = filterSafeDynamicScopePaths(response.missingFiles(), repoFiles);
@@ -534,6 +536,32 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
         return safe;
     }
 
+    private void recordTokenUsage(JulesSessionEntity session, AccountEntity account, DeepSeekResponse response) {
+        if (session == null || response == null) {
+            return;
+        }
+        int addedCached = Math.max(0, response.cachedTokens());
+        int addedPrompt = Math.max(0, response.promptTokens());
+        int addedCompletion = Math.max(0, response.completionTokens());
+        int prevCached = session.getCachedTokens() != null ? Math.max(0, session.getCachedTokens()) : 0;
+        int prevPrompt = session.getPromptTokens() != null ? Math.max(0, session.getPromptTokens()) : 0;
+        int prevCompletion = session.getCompletionTokens() != null ? Math.max(0, session.getCompletionTokens()) : 0;
+
+        session.setCachedTokens(prevCached + addedCached);
+        session.setPromptTokens(prevPrompt + addedPrompt);
+        session.setCompletionTokens(prevCompletion + addedCompletion);
+        if (response.modelName() != null && !response.modelName().isBlank()) {
+            session.setModelName(response.modelName());
+        }
+        sessionRepository.save(session);
+
+        long addedBillable = (long) addedPrompt + addedCompletion;
+        if (account != null && accountRepository != null && addedBillable > 0) {
+            account.setTokensUsedToday(account.getTokensUsedToday() + addedBillable);
+            accountRepository.save(account);
+        }
+    }
+
     private boolean isAdmissibleDynamicPath(String path) {
         if (path == null || path.isBlank()) return false;
         String norm = fileScopeEnforcer.normalizePath(path);
@@ -544,9 +572,12 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                 || norm.startsWith(".env") || norm.contains("com/eneik/production/")) {
             return false;
         }
-        return norm.startsWith("src/") || norm.startsWith("frontend/") || norm.startsWith("backend/")
-                || norm.startsWith("docs/") || norm.startsWith("tests/") || norm.startsWith("design/")
-                || norm.equals("pom.xml") || norm.equals("package.json") || norm.equals("playwright.config.ts");
+        return norm.startsWith("src/") || norm.startsWith("app/") || norm.startsWith("frontend/")
+                || norm.startsWith("backend/") || norm.startsWith("docs/") || norm.startsWith("tests/")
+                || norm.startsWith("design/") || norm.equals("pom.xml") || norm.equals("package.json")
+                || norm.equals("playwright.config.ts") || norm.equals("Dockerfile")
+                || norm.equals("docker-compose.yml") || norm.equals("requirements.txt")
+                || norm.equals("pyproject.toml") || norm.equals("pytest.ini") || norm.equals("README.md");
     }
 
     private String toJsonArrayString(List<String> items) {

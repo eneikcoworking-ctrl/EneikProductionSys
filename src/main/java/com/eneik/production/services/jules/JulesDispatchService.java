@@ -209,6 +209,10 @@ public class JulesDispatchService {
      */
     @Transactional
     public void cancelSession(java.util.UUID sessionId, String reason) {
+        cancelSession(sessionId, reason, true);
+    }
+
+    public void cancelSession(java.util.UUID sessionId, String reason, boolean failTask) {
         JulesSessionEntity session = julesSessionRepository.findById(sessionId).orElse(null);
         if (session == null) {
             return;
@@ -233,8 +237,10 @@ public class JulesDispatchService {
                 claimService.releaseTerminalClaim(task.getId());
                 log.info("Cancelled session {} without changing already-terminal task {} ({})",
                         session.getExternalSessionId(), task.getId(), task.getStatus());
-            } else {
+            } else if (failTask) {
                 claimService.closeTaskAsFailed(session.getTaskId(), reason);
+            } else {
+                claimService.returnTaskToQueueWithoutPenalty(session.getTaskId(), reason);
             }
         }
     }

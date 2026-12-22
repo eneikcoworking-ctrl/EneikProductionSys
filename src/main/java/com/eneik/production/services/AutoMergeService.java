@@ -166,6 +166,19 @@ public class AutoMergeService {
         this.verdictGate = verdictGate;
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private OpsAuditorService opsAuditorService;
+
+    public void setOpsAuditorService(OpsAuditorService opsAuditorService) {
+        this.opsAuditorService = opsAuditorService;
+    }
+
+    private volatile OpsAuditorService.EscalationNotifier blindJudgeEscalationNotifier;
+
+    public void setBlindJudgeEscalationNotifier(OpsAuditorService.EscalationNotifier notifier) {
+        this.blindJudgeEscalationNotifier = notifier;
+    }
+
     public AutoMergeService(PrReviewRepository prReviewRepository,
                             com.eneik.production.repositories.JulesSessionRepository julesSessionRepository,
                             com.eneik.production.repositories.TaskRepository taskRepository,
@@ -1372,12 +1385,7 @@ public class AutoMergeService {
                         reviewTask, reviewSession.getId(), commitKey, prDiff, checks.detail());
                 if (!blindDecision.permitsMerge()) {
                     if (blindDecision.belnapStatus() == com.eneik.production.services.worker.BelnapStatus.FALSE) {
-                        review.setCiStatus("judge_refuted");
-                        review.setDiffSummary(PrReviewEntity.REJECTION_PREFIX
-                                + ": BLIND_JUDGE_REFUTED - " + blindDecision.reason());
-                        prReviewRepository.save(review);
-                        log.warn("AutoMergeService: Blind Adversarial Judge REFUTED PR {} before merge: {}",
-                                review.getPrUrl(), blindDecision.reason());
+                        handleBlindJudgeRefutation(review, reviewSession, reviewTask, githubPr, blindDecision.reason());
                     } else {
                         // Belnap NEITHER (timeout / 429 / UNAVAILABLE): fail-closed, retry/escalate, NEVER SATISFIED
                         review.setCiStatus("judge_neither");
@@ -1457,6 +1465,156 @@ public class AutoMergeService {
                 mainHealthCircuitBreaker.invalidate(mainRepairProject);
             }
             recordSuccessfulMerge(review, pullRequestTarget);
+        }
+    }
+
+    /**
+     * Pass 5.1: Closes the feedback loop after Blind Adversarial Judge returns Belnap FALSE (REFUTED):
+     * 1) Marks review rejected/judge_refuted and closes the rejected session & GitHub PR.
+     * 2) On Attempt #1: re-queues the SAME task in-place for Attempt #2 (escalated to Carbon)
+     *    with the judge's refutation reason prepended to the task description.
+     * 3) After Attempt #2 (max attempts reached): transitions the task to TaskStatus.blocked
+     *    with payload escalation_state=blocked_escalation and notifies Sovereign Ops.
+     */
+    void handleBlindJudgeRefutation(
+            PrReviewEntity review,
+            com.eneik.production.models.persistence.JulesSessionEntity reviewSession,
+            TaskEntity reviewTask,
+            GitHubPullRequestService.GitHubPullRequest githubPr,
+            String rawReason) {
+        String safeReason = (rawReason == null || rawReason.isBlank())
+                ? "Blind Adversarial Judge refuted PR"
+                : rawReason.trim();
+
+        review.setCiStatus("judge_refuted");
+        review.setDiffSummary(PrReviewEntity.REJECTION_PREFIX + ": BLIND_JUDGE_REFUTED - " + safeReason);
+        prReviewRepository.save(review);
+
+        if (reviewSession != null) {
+            reviewSession.setStatus("closed_no_code");
+            reviewSession.setBelnapStatus(com.eneik.production.services.worker.BelnapStatus.FALSE.name());
+            reviewSession.setClosureReason("BLIND_JUDGE_REFUTED: " + safeReason);
+            reviewSession.setClosedAt(Instant.now());
+            julesSessionRepository.save(reviewSession);
+        }
+
+        if (gitHubPullRequestService != null && reviewTask != null && reviewTask.getProject() != null) {
+            String closeReason = "Closed by Blind Adversarial Judge (REFUTED): " + safeReason;
+            try {
+                if (githubPr != null) {
+                    gitHubPullRequestService.closeSinglePullRequest(reviewTask.getProject(), githubPr, closeReason);
+                } else {
+                    List<com.eneik.production.models.persistence.JulesSessionEntity> sessions =
+                            reviewSession != null ? List.of(reviewSession) : List.of();
+                    gitHubPullRequestService.closeOpenPullRequestsForTask(
+                            reviewTask.getProject(), reviewTask, sessions, closeReason);
+                }
+            } catch (Exception e) {
+                log.warn("AutoMergeService: failed to close refuted PR {} on GitHub: {}",
+                        review.getPrUrl(), e.getMessage());
+            }
+        }
+
+        if (reviewTask == null) {
+            log.warn("AutoMergeService: Blind Adversarial Judge REFUTED PR {} (no linked task found): {}",
+                    review.getPrUrl(), safeReason);
+            return;
+        }
+
+        ObjectNode payload = objectMapper.createObjectNode();
+        if (reviewTask.getPayload() instanceof ObjectNode existing) {
+            payload.setAll(existing);
+        }
+        int currentAttempt = Math.max(1, com.eneik.production.services.worker.agy.LocalAgyCliClient.resolveTaskAttempt(reviewTask));
+        int priorRecoveries = Math.max(0, payload.path(OpsAuditorService.RECOVERY_ATTEMPTS_KEY).asInt(0));
+        int priorRefutations = Math.max(0, payload.path("judge_refutations").asInt(0));
+        payload.put("judge_refutations", priorRefutations + 1);
+        payload.put("last_judge_refutation", safeReason);
+
+        if (currentAttempt < OpsAuditorService.MAX_ATTEMPTS_PER_TASK) {
+            int nextAttempt = currentAttempt + 1;
+            payload.put(OpsAuditorService.ATTEMPT_NUMBER_KEY, nextAttempt);
+            payload.put(OpsAuditorService.RECOVERY_ATTEMPTS_KEY, priorRecoveries + 1);
+            reviewTask.setPayload(payload);
+
+            String origDesc = reviewTask.getDescription() != null ? reviewTask.getDescription() : "";
+            String marker = "### BLIND ADVERSARIAL JUDGE REFUTATION FEEDBACK";
+            String briefSeparator = "Original task brief:\n";
+            if (origDesc.contains(marker) && origDesc.contains(briefSeparator)) {
+                origDesc = origDesc.substring(origDesc.indexOf(briefSeparator) + briefSeparator.length());
+            }
+            reviewTask.setDescription(marker + " (Attempt #" + nextAttempt + "/" + OpsAuditorService.MAX_ATTEMPTS_PER_TASK
+                    + ", escalated to Carbon):\n"
+                    + "Your previous PR was REFUTED by the Blind Adversarial Judge and closed on GitHub.\n"
+                    + "Refutation verdict: " + safeReason + "\n"
+                    + "Fix the scope or correctness defect strictly against the original task brief.\n\n"
+                    + briefSeparator + origDesc);
+            reviewTask.setRetryCount(reviewTask.getRetryCount() + 1);
+            reviewTask.initializeStatus(TaskStatus.queued);
+            reviewTask.setJulesDispatchStatus("queued for attempt #" + nextAttempt + "/"
+                    + OpsAuditorService.MAX_ATTEMPTS_PER_TASK + " after BLIND_JUDGE_REFUTED: " + safeReason);
+            taskRepository.save(reviewTask);
+            if (claimService != null) {
+                claimService.releaseOpenClaimOnly(reviewTask.getId());
+            }
+            log.warn("AutoMergeService: Blind Adversarial Judge REFUTED PR {} (attempt #{}) -> closed PR and re-queued task {} in-place for attempt #{}/{} (Carbon): {}",
+                    review.getPrUrl(), currentAttempt, reviewTask.getId(), nextAttempt, OpsAuditorService.MAX_ATTEMPTS_PER_TASK, safeReason);
+        } else {
+            payload.put(OpsAuditorService.ESCALATION_STATE_KEY, OpsAuditorService.BLOCKED_ESCALATION_VALUE);
+            payload.put(OpsAuditorService.ATTEMPT_NUMBER_KEY, currentAttempt);
+            payload.put("escalated_at", Instant.now().toString());
+            payload.put("escalation_reason", "BLIND_JUDGE_REFUTED (attempt #" + currentAttempt + "): " + safeReason);
+            reviewTask.setPayload(payload);
+            reviewTask.initializeStatus(TaskStatus.blocked);
+            reviewTask.setJulesDispatchStatus("blocked_escalation: BLIND_JUDGE_REFUTED after "
+                    + currentAttempt + " attempts - " + safeReason);
+            taskRepository.save(reviewTask);
+            if (claimService != null) {
+                claimService.releaseOpenClaimOnly(reviewTask.getId());
+            }
+            notifyBlindJudgeEscalation(reviewTask.getProject(), reviewTask, currentAttempt,
+                    "BLIND_JUDGE_REFUTED: " + safeReason);
+            log.warn("AutoMergeService: Blind Adversarial Judge REFUTED PR {} on final attempt #{}/{} -> task {} transitioned to blocked_escalation: {}",
+                    review.getPrUrl(), currentAttempt, OpsAuditorService.MAX_ATTEMPTS_PER_TASK, reviewTask.getId(), safeReason);
+        }
+    }
+
+    private void notifyBlindJudgeEscalation(ProjectEntity project, TaskEntity task, int attempts, String reason) {
+        if (blindJudgeEscalationNotifier != null) {
+            try {
+                blindJudgeEscalationNotifier.notifyEscalation(project, task, attempts, reason);
+            } catch (Exception e) {
+                log.warn("AutoMergeService: custom blindJudgeEscalationNotifier failed for task {}: {}",
+                        task.getId(), e.getMessage());
+            }
+            return;
+        }
+        if (opsAuditorService != null) {
+            opsAuditorService.notifySovereignOpsEscalation(project, task, attempts, reason);
+            return;
+        }
+        String bridgeBase = System.getenv().getOrDefault("SOVEREIGN_HOST_BRIDGE_URL", "http://host.docker.internal:8095/execute-agy");
+        int idx = bridgeBase.indexOf("/execute-agy");
+        String escalationUrl = (idx > 0 ? bridgeBase.substring(0, idx) : "http://host.docker.internal:8095")
+                + "/api/factory/escalation";
+        try {
+            ObjectNode body = objectMapper.createObjectNode();
+            body.put("task_id", task.getId() != null ? task.getId().toString() : "");
+            body.put("project", project != null && project.getName() != null ? project.getName() : "unknown");
+            body.put("title", task.getTitle() != null ? task.getTitle() : "Untitled task");
+            body.put("attempts", attempts);
+            body.put("reason", reason != null ? reason : "BLIND_JUDGE_REFUTED");
+            body.put("role", task.getRole() != null ? task.getRole().getTag() : "");
+            body.put("feature_id", task.getFeatureId() != null ? task.getFeatureId().toString() : "");
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(escalationUrl))
+                    .timeout(java.time.Duration.ofSeconds(3))
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
+                    .build();
+            sharedHttpClient.send(req, HttpResponse.BodyHandlers.discarding());
+        } catch (Exception e) {
+            log.debug("AutoMergeService: escalation webhook to {} skipped/failed: {}", escalationUrl, e.getMessage());
         }
     }
 

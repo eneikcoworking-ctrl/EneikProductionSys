@@ -859,9 +859,15 @@ public class ProjectFlowService {
                     .findFirst()
                     .orElse(null);
             if (activeSession != null) {
-                julesDispatchService.cancelSession(activeSession.getId(), reason);
+                // Cancel the active session and return the task to queued without marking it failed,
+                // so operator pauses never corrupt First-Pass Yield (FPY) or trigger false SPC_LINE_STOP.
+                julesDispatchService.cancelSession(activeSession.getId(), reason, false);
+            } else if (status == TaskStatus.queued || status == TaskStatus.blocked) {
+                // Never started (queued) or already blocked: preserve status when project is frozen so
+                // pausing a project does not convert untouched queued backlog into fake Six Sigma defects.
+                claimService.releaseOpenClaimOnly(task.getId());
             } else {
-                claimService.closeTaskAsFailed(task.getId(), reason);
+                claimService.returnTaskToQueueWithoutPenalty(task.getId(), reason);
             }
         }
         try {
@@ -5154,19 +5160,11 @@ public class ProjectFlowService {
                 %s
                   Classify every epic created under this floor as Must-Be, because that is what it is: its
                   absence is a defect, its presence delights nobody.
-                - MEASUREMENT FLOOR (unconditional - every product gets exactly one such epic, whatever it
-                  is): the product must measure whether it is actually achieving what it exists for. Derive
-                  this the Goal-Question-Metric way, never by installing a counter: read the brief for the
-                  ONE outcome the client is really buying (more bookings, fewer support calls, faster order
-                  handling, less manual re-typing), write the two or three questions whose answers would
-                  tell you whether that outcome is happening, and only then define the metrics that answer
-                  exactly those questions. State the goal and the questions explicitly in the epic's jtbd
-                  and requirements, so the link from metric back to purpose stays visible and checkable.
-                  A metric that answers none of the stated questions must not be built - "we might want it
-                  later" is how dashboards become noise nobody reads. Instrumenting a funnel the client
-                  never asked about is the same error in the other direction: measure the client's outcome,
-                  not everything measurable. This epic is Must-Be: a product nobody can tell is working is
-                  indistinguishable from one that is not.
+                - MEASUREMENT SCOPE (strictly brief-driven): do NOT invent a standalone Goal-Question-Metric
+                  (GQM), analytics, or telemetry epic unless the client brief explicitly asks for metrics,
+                  analytics, or outcome measurement. Adding unrequested measurement epics causes scope drift
+                  and will be refuted by the Blind Adversarial Judge. When the brief DOES explicitly request
+                  metrics or analytics, define only the metrics that directly answer the brief's stated goal.
                 %s
                 - Classify Kano at the EPIC level ONLY (Must-Be, Performance, Attractive, or Reverse) - do
                   not repeat it per task slice. "Reverse" means the client asked for something the product

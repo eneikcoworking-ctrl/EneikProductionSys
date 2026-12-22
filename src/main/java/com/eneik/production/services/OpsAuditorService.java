@@ -862,7 +862,7 @@ public class OpsAuditorService {
         this.escalationNotifier = escalationNotifier != null ? escalationNotifier : this::postEscalationToBridge;
     }
 
-    private void notifySovereignOpsEscalation(ProjectEntity project, TaskEntity task, int attempts, String reason) {
+    public void notifySovereignOpsEscalation(ProjectEntity project, TaskEntity task, int attempts, String reason) {
         try {
             escalationNotifier.notifyEscalation(project, task, attempts, reason);
         } catch (Exception e) {
