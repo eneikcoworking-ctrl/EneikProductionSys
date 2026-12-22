@@ -152,12 +152,34 @@ public class ProjectFlowService {
     // once. More simultaneous compiler sessions is more surface area for the exact same-wishlist race this
     // project already found and fixed once, and burns the reserved compiler account's daily quota faster
     // than the work needs.
-    @Value("${orchestration.wip-limit-project-compiling:15}")
-    private int wipLimitProjectCompiling;
+    @Value("${orchestration.wip-limit-project-compiling:2}")
+    private int wipLimitProjectCompiling = 2;
 
     // Per-feature: how many wishlists sharing one featureId may be pending+compiling at once.
-    @Value("${orchestration.wip-limit-feature-in-flight:15}")
-    private int wipLimitFeatureInFlight;
+    @Value("${orchestration.wip-limit-feature-in-flight:2}")
+    private int wipLimitFeatureInFlight = 2;
+
+    // Pass 1 Operator directive (2026-12-22): Lean Pull WIP ceiling (2-3 project WIP, 1-2 active worker slots).
+    @Value("${orchestration.max-active-worker-slots:2}")
+    private int maxActiveWorkerSlots = 2;
+
+    @Value("${orchestration.max-project-wip:3}")
+    private int maxProjectWip = 3;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker;
+
+    public void setMainHealthCircuitBreaker(com.eneik.production.services.quality.MainHealthCircuitBreaker breaker) {
+        this.mainHealthCircuitBreaker = breaker;
+    }
+
+    public void setMaxActiveWorkerSlots(int maxActiveWorkerSlots) {
+        this.maxActiveWorkerSlots = maxActiveWorkerSlots;
+    }
+
+    public void setMaxProjectWip(int maxProjectWip) {
+        this.maxProjectWip = maxProjectWip;
+    }
 
     // Confirmed live incident 2026-08-02 (eneikdru account overload, 26 coverage-audit dispatches in ~5h):
     // the merge-watermark check alone (see checkAndDispatchCoverageAudits) has no time floor - a wishlist
@@ -6687,7 +6709,66 @@ public class ProjectFlowService {
                 .sorted(java.util.Comparator.comparingInt(this::queuedDispatchClass))
                 .toList();
 
+        // Pass 1 Lean/TOC Pull Enforcement (2026-12-22):
+        // 1. Project-wide WIP ceiling (2-3) & active worker slots ceiling (1-2; strictly 1 on red main).
+        // 2. When main CI is red, ONLY MAIN_CI_RECOVERY tasks are eligible (0 new features).
+        // 3. Invariant: 1 (featureId, role) = max 1 active task / PR at any time.
+        boolean mainBroken = mainHealthCircuitBreaker != null && mainHealthCircuitBreaker.isMainBroken(project);
+        int effectiveMaxSlots = mainBroken
+                ? com.eneik.production.services.toc.TocSubordinationLever.MAIN_CI_RECOVERY_WORKER_SLOTS
+                : (maxActiveWorkerSlots > 0 ? maxActiveWorkerSlots : 2);
+        int effectiveMaxWip = mainBroken
+                ? com.eneik.production.services.toc.TocSubordinationLever.MAIN_CI_RECOVERY_WORKER_SLOTS
+                : (maxProjectWip > 0 ? maxProjectWip : 3);
+
+        List<TaskEntity> projectTasksSnapshot = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
+        int activeWorkerSlots = 0;
+        int totalProjectWip = 0;
+        java.util.Set<String> activeFeatureRoles = new java.util.HashSet<>();
+        if (projectTasksSnapshot != null) {
+            for (TaskEntity pt : projectTasksSnapshot) {
+                if (pt == null || pt.getStatus() == null) {
+                    continue;
+                }
+                TaskStatus st = pt.getStatus();
+                if (st == TaskStatus.claimed || st == TaskStatus.in_progress) {
+                    activeWorkerSlots++;
+                    totalProjectWip++;
+                } else if (st == TaskStatus.pending_review || st == TaskStatus.review) {
+                    totalProjectWip++;
+                }
+                if ((st == TaskStatus.claimed || st == TaskStatus.in_progress
+                        || st == TaskStatus.pending_review || st == TaskStatus.review)
+                        && pt.getFeatureId() != null && pt.getRole() != null && pt.getRole().getTag() != null) {
+                    activeFeatureRoles.add(pt.getFeatureId() + "::" + pt.getRole().getTag());
+                }
+            }
+        }
+
         for (TaskEntity task : queuedTasks) {
+            if (mainBroken && !com.eneik.production.services.toc.TocSubordinationLever.isMainCiRecoveryTask(task)) {
+                log.info("ProjectFlowService [MAIN_CI_JIDOKA]: skipping non-recovery task {} while main CI is red (0 new features)",
+                        task.getId());
+                continue;
+            }
+            if (activeWorkerSlots >= effectiveMaxSlots) {
+                log.info("ProjectFlowService [LEAN_WIP]: active worker slots full ({}/{}) for project {}; deferring remaining queued tasks",
+                        activeWorkerSlots, effectiveMaxSlots, project.getName());
+                break;
+            }
+            if (!isWishlistCompilerTask(task) && totalProjectWip >= effectiveMaxWip) {
+                log.info("ProjectFlowService [LEAN_WIP]: project WIP limit reached ({}/{}) for project {}; deferring task {}",
+                        totalProjectWip, effectiveMaxWip, project.getName(), task.getId());
+                break;
+            }
+            String featureRoleKey = (task.getFeatureId() != null && task.getRole() != null && task.getRole().getTag() != null)
+                    ? task.getFeatureId() + "::" + task.getRole().getTag()
+                    : null;
+            if (featureRoleKey != null && !isFactoryCarrier(task) && activeFeatureRoles.contains(featureRoleKey)) {
+                log.info("ProjectFlowService [ONE_PR_PER_FEATURE_ROLE]: skipping task {} because ({}) already has an active task/PR",
+                        task.getId(), featureRoleKey);
+                continue;
+            }
             if (verdictGate != null) {
                 com.eneik.production.services.verdict.VerdictGate.ActionProhibition p =
                         verdictGate.evaluateTaskProhibition(project, task);
@@ -6914,7 +6995,13 @@ public class ProjectFlowService {
             // eneikdru, while six other accounts accepted sessions in the same window - and the refusals
             // arrived on this branch's own log line, not the pinned compiler one. The rotation that fixes
             // it was already written here; it was simply never called from this loop.
-            dispatchToGeneralPool(task);
+            if (dispatchToGeneralPool(task)) {
+                activeWorkerSlots++;
+                totalProjectWip++;
+                if (featureRoleKey != null) {
+                    activeFeatureRoles.add(featureRoleKey);
+                }
+            }
         }
     }
 
@@ -7510,39 +7597,42 @@ public class ProjectFlowService {
         List<CollaboratorDto> collaborators = new ArrayList<>();
         Set<String> seenUsernames = new HashSet<>();
         if (project.getFactoryReport() != null) {
-            try {
-                ObjectNode report = (ObjectNode) objectMapper.readTree(project.getFactoryReport());
-                if (report.has("collaborators")) {
-                    for (JsonNode node : report.get("collaborators")) {
-                        String username = node.get("username").asText();
-                        if (!seenUsernames.add(username)) {
-                            continue;
+            String rawReport = project.getFactoryReport().trim();
+            if (rawReport.startsWith("{")) {
+                try {
+                    ObjectNode report = (ObjectNode) objectMapper.readTree(rawReport);
+                    if (report.has("collaborators")) {
+                        for (JsonNode node : report.get("collaborators")) {
+                            String username = node.get("username").asText();
+                            if (!seenUsernames.add(username)) {
+                                continue;
+                            }
+                            String status = node.get("status").asText();
+                            String label = switch (status) {
+                                case "invitation_sent" -> "Invitation sent";
+                                case "already_has_access" -> "Collaborator";
+                                case "validation_failed_or_pending" -> "Pending or validation warning";
+                                case "not_found" -> "GitHub user not found";
+                                default -> status;
+                            };
+                            String tone = switch (status) {
+                                case "invitation_sent", "already_has_access" -> "idle";
+                                case "validation_failed_or_pending" -> "offline";
+                                default -> "busy";
+                            };
+                            collaborators.add(new CollaboratorDto(
+                                    username,
+                                    status,
+                                    node.get("githubStatus").asText(),
+                                    node.get("detail").asText(),
+                                    label,
+                                    tone
+                            ));
                         }
-                        String status = node.get("status").asText();
-                        String label = switch (status) {
-                            case "invitation_sent" -> "Invitation sent";
-                            case "already_has_access" -> "Collaborator";
-                            case "validation_failed_or_pending" -> "Pending or validation warning";
-                            case "not_found" -> "GitHub user not found";
-                            default -> status;
-                        };
-                        String tone = switch (status) {
-                            case "invitation_sent", "already_has_access" -> "idle";
-                            case "validation_failed_or_pending" -> "offline";
-                            default -> "busy";
-                        };
-                        collaborators.add(new CollaboratorDto(
-                                username,
-                                status,
-                                node.get("githubStatus").asText(),
-                                node.get("detail").asText(),
-                                label,
-                                tone
-                        ));
                     }
+                } catch (Exception e) {
+                    log.warn("Failed to parse JSON factory report for project {}: {}", project.getId(), e.getMessage());
                 }
-            } catch (Exception e) {
-                log.error("Failed to parse factory report for project {}", project.getId(), e);
             }
         }
 

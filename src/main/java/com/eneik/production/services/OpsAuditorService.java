@@ -60,6 +60,11 @@ import java.util.regex.Pattern;
 public class OpsAuditorService {
     private static final Logger log = LoggerFactory.getLogger(OpsAuditorService.class);
     static final int MAX_EVIDENCE_PER_BATCH = 5;
+    public static final String RECOVERY_ATTEMPTS_KEY = "recovery_attempts";
+    public static final String ATTEMPT_NUMBER_KEY = "attempt_number";
+    public static final String ESCALATION_STATE_KEY = "escalation_state";
+    public static final String BLOCKED_ESCALATION_VALUE = "blocked_escalation";
+    public static final int MAX_ATTEMPTS_PER_TASK = 2;
     static final String RECOVERY_TITLE_PREFIX = "Recovery: ";
     static final int MAX_TASK_TITLE_LENGTH = 80;
     private static final Pattern LEADING_RECOVERY_PREFIX = Pattern.compile("(?i)^(?:recovery:\\s*)+");
@@ -287,6 +292,9 @@ public class OpsAuditorService {
         List<TaskEntity> projectTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId());
         for (TaskEntity task : projectTasks) {
             if (task.getStatus() != TaskStatus.failed || task.getRole() == null || task.getFeatureId() == null) {
+                continue;
+            }
+            if (isEscalatedTask(task)) {
                 continue;
             }
             if (readinessService.isAuxiliaryTask(task)) {
@@ -778,43 +786,119 @@ public class OpsAuditorService {
             return false;
         }
 
-        TaskEntity recovery = new TaskEntity();
-        recovery.setProject(project);
-        recovery.setTargetContext(failedTask.getTargetContext());
-        recovery.setRole(failedTask.getRole());
-        recovery.setFeatureId(failedTask.getFeatureId());
-        recovery.setTitle(buildRecoveryTitle(failedTask.getTitle()));
-        recovery.initializeStatus(TaskStatus.queued);
-        String sanitizedOriginalBrief = stripInheritedFlywayInstruction(failedTask.getDescription());
-        String freshFlywayVersion = com.eneik.production.services.compiler.TechnicalLeadCompiler.reserveNextFlywayVersion();
-        String freshFlywayBlock = com.eneik.production.services.compiler.TechnicalLeadCompiler.buildMandatoryFlywayInstruction(freshFlywayVersion);
-        recovery.setDescription("This is a recovery attempt for a previous task that failed and was retired "
-                + "without a replacement, leaving dependent work stuck.\n\n"
-                + "Original task title: " + failedTask.getTitle() + "\n"
-                + "Original failure reason: " + (failedTask.getJulesDispatchStatus() == null
-                        ? "(none recorded)" : failedTask.getJulesDispatchStatus()) + "\n"
-                + "Auditor's reasoning for retrying now: " + decision.reasoning() + "\n\n"
-                + freshFlywayBlock + "\n\n"
-                + "Original task brief (re-attempt this goal, learning from the prior failure - do not repeat "
-                + "whatever caused it):\n"
-                + sanitizedOriginalBrief);
-
+        // Pass 1 Operator directive (2026-12-22): NEVER clone a new TaskEntity UUID with "Recovery: " prefix.
+        // Re-attempt strictly in-place inside the same task (max 2 attempts total); on exhaustion, transition
+        // to blocked_escalation and notify Sovereign Ops directly.
         ObjectNode payload = objectMapper.createObjectNode();
         if (failedTask.getPayload() instanceof ObjectNode originalPayload) {
             payload.setAll(originalPayload);
         }
-        payload.put(RECOVERS_FAILED_TASK_ID_KEY, failedTaskId.toString());
-        recovery.setPayload(payload);
+        int priorRecoveries = Math.max(0, payload.path(RECOVERY_ATTEMPTS_KEY).asInt(0));
+        int nextAttemptNumber = priorRecoveries + 2; // Attempt #1 was the initial run that failed
 
-        recovery.setAcceptanceCriteria(failedTask.getAcceptanceCriteria() != null
-                ? failedTask.getAcceptanceCriteria()
-                : "Given the goal of the task this replaces, When this attempt ends, Then that goal is met and the failure recorded against the original does not recur, shown by the artefact the original was to produce.");
-        recovery = taskRepository.save(recovery);
-        log.info("OpsAuditorService: created recovery task {} (role={}, feature={}) for failed task {} in project {} "
-                        + "- Gemini's reasoning: {}",
-                recovery.getId(), failedTask.getRole().getTag(), failedTask.getFeatureId(), failedTaskId,
+        if (nextAttemptNumber > MAX_ATTEMPTS_PER_TASK) {
+            payload.put(ESCALATION_STATE_KEY, BLOCKED_ESCALATION_VALUE);
+            payload.put(ATTEMPT_NUMBER_KEY, MAX_ATTEMPTS_PER_TASK);
+            payload.put("escalated_at", java.time.Instant.now().toString());
+            payload.put("escalation_reason", decision.reasoning() == null ? "Max 2 attempts exhausted" : decision.reasoning());
+            failedTask.setPayload(payload);
+            failedTask.initializeStatus(TaskStatus.blocked);
+            failedTask.setJulesDispatchStatus("blocked_escalation: max " + MAX_ATTEMPTS_PER_TASK
+                    + " attempts exhausted; escalated to Sovereign Ops");
+            taskRepository.save(failedTask);
+            notifySovereignOpsEscalation(project, failedTask, MAX_ATTEMPTS_PER_TASK, decision.reasoning());
+            log.warn("OpsAuditorService: task {} exhausted {}/{} attempts -> transitioned to blocked_escalation in project {}",
+                    failedTaskId, MAX_ATTEMPTS_PER_TASK, MAX_ATTEMPTS_PER_TASK, project.getName());
+            return false;
+        }
+
+        String sanitizedOriginalBrief = stripInheritedFlywayInstruction(failedTask.getDescription());
+        String freshFlywayVersion = com.eneik.production.services.compiler.TechnicalLeadCompiler.reserveNextFlywayVersion();
+        String freshFlywayBlock = com.eneik.production.services.compiler.TechnicalLeadCompiler.buildMandatoryFlywayInstruction(freshFlywayVersion);
+        String originalFailureReason = failedTask.getJulesDispatchStatus() == null
+                ? "(none recorded)" : failedTask.getJulesDispatchStatus();
+
+        failedTask.setDescription("In-place retry attempt #" + nextAttemptNumber + "/" + MAX_ATTEMPTS_PER_TASK
+                + " (same task UUID, escalated model tier).\n\n"
+                + "Previous failure reason: " + originalFailureReason + "\n"
+                + "Auditor reasoning: " + decision.reasoning() + "\n\n"
+                + freshFlywayBlock + "\n\n"
+                + "Original task brief:\n"
+                + sanitizedOriginalBrief);
+        payload.put(RECOVERY_ATTEMPTS_KEY, priorRecoveries + 1);
+        payload.put(ATTEMPT_NUMBER_KEY, nextAttemptNumber);
+        payload.put("last_failure_reason", originalFailureReason);
+        failedTask.setPayload(payload);
+        failedTask.initializeStatus(TaskStatus.queued);
+        failedTask.setJulesDispatchStatus("queued for attempt #" + nextAttemptNumber + "/" + MAX_ATTEMPTS_PER_TASK);
+        if (failedTask.getAcceptanceCriteria() == null) {
+            failedTask.setAcceptanceCriteria("Given the goal of this task, When attempt #" + nextAttemptNumber
+                    + " ends, Then the goal is met and the prior failure does not recur.");
+        }
+        taskRepository.save(failedTask);
+        log.info("OpsAuditorService: re-queued task {} in-place for attempt #{}/{} (role={}, feature={}) in project {} "
+                        + "- reasoning: {}",
+                failedTaskId, nextAttemptNumber, MAX_ATTEMPTS_PER_TASK,
+                failedTask.getRole().getTag(), failedTask.getFeatureId(),
                 project.getName(), decision.reasoning());
         return true;
+    }
+
+    static boolean isEscalatedTask(TaskEntity task) {
+        if (task == null || task.getPayload() == null) {
+            return false;
+        }
+        return BLOCKED_ESCALATION_VALUE.equalsIgnoreCase(task.getPayload().path(ESCALATION_STATE_KEY).asText(""));
+    }
+
+    @FunctionalInterface
+    public interface EscalationNotifier {
+        void notifyEscalation(ProjectEntity project, TaskEntity task, int attempts, String reason);
+    }
+
+    private volatile EscalationNotifier escalationNotifier = this::postEscalationToBridge;
+
+    public void setEscalationNotifier(EscalationNotifier escalationNotifier) {
+        this.escalationNotifier = escalationNotifier != null ? escalationNotifier : this::postEscalationToBridge;
+    }
+
+    private void notifySovereignOpsEscalation(ProjectEntity project, TaskEntity task, int attempts, String reason) {
+        try {
+            escalationNotifier.notifyEscalation(project, task, attempts, reason);
+        } catch (Exception e) {
+            log.warn("OpsAuditorService: failed to send blocked_escalation notification for task {}: {}",
+                    task != null ? task.getId() : "null", e.getMessage());
+        }
+    }
+
+    private void postEscalationToBridge(ProjectEntity project, TaskEntity task, int attempts, String reason) {
+        String bridgeBase = System.getenv().getOrDefault("SOVEREIGN_HOST_BRIDGE_URL", "http://host.docker.internal:8095/execute-agy");
+        int idx = bridgeBase.indexOf("/execute-agy");
+        String escalationUrl = (idx > 0 ? bridgeBase.substring(0, idx) : "http://host.docker.internal:8095")
+                + "/api/factory/escalation";
+        try {
+            ObjectNode body = objectMapper.createObjectNode();
+            body.put("task_id", task.getId() != null ? task.getId().toString() : "");
+            body.put("project", project != null && project.getName() != null ? project.getName() : "unknown");
+            body.put("title", task.getTitle() != null ? task.getTitle() : "Untitled task");
+            body.put("attempts", attempts);
+            body.put("reason", reason != null ? reason : "Max 2 attempts exhausted");
+            body.put("role", task.getRole() != null ? task.getRole().getTag() : "");
+            body.put("feature_id", task.getFeatureId() != null ? task.getFeatureId().toString() : "");
+
+            java.net.http.HttpClient client = java.net.http.HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofSeconds(2))
+                    .build();
+            java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create(escalationUrl))
+                    .timeout(java.time.Duration.ofSeconds(3))
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
+                    .build();
+            client.send(req, java.net.http.HttpResponse.BodyHandlers.discarding());
+        } catch (Exception e) {
+            log.debug("OpsAuditorService: escalation webhook to {} skipped/failed: {}", escalationUrl, e.getMessage());
+        }
     }
 
     static String buildRecoveryTitle(String originalTitle) {

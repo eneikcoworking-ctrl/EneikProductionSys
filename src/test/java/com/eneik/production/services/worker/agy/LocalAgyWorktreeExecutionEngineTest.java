@@ -352,16 +352,11 @@ class LocalAgyWorktreeExecutionEngineTest {
         when(fileScopeEnforcer.parseDeclaredScope(any())).thenReturn(List.of("src/main/resources/db/migration/V1__init.sql"));
         when(worktreeManager.readScopedFiles(any(), any())).thenReturn("-- sql");
 
-        DeepSeekResponse draft1ScopeInsufficient = new DeepSeekResponse(
-                "Need test", "missing test", ScopeStatus.SCOPE_INSUFFICIENT,
-                List.of("src/test/java/com/eneik/factory/MigrationTest.java"), List.of(), 10, 5, 2, "gemini", "{}"
-        );
-        DeepSeekResponse draft2Bad = new DeepSeekResponse("Patch 2", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "gemini", "{2}");
-        DeepSeekResponse draft3Bad = new DeepSeekResponse("Patch 3", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "gemini", "{3}");
-        DeepSeekResponse draft4Good = new DeepSeekResponse("Patch 4", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "gemini", "{4}");
+        DeepSeekResponse draft1Bad = new DeepSeekResponse("Patch 1", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "gemini", "{1}");
+        DeepSeekResponse draft2Good = new DeepSeekResponse("Patch 2", "ok", ScopeStatus.SUFFICIENT, List.of(), List.of(), 10, 5, 2, "gemini", "{2}");
 
         when(agyClient.generateSolution(any(), any(), any(), any()))
-                .thenReturn(draft1ScopeInsufficient, draft2Bad, draft3Bad, draft4Good);
+                .thenReturn(draft1Bad, draft2Good);
 
         String verboseFailure = "[INFO] Scanning for projects...\n"
                 + "[ERROR] Tests run: 1, Failures: 1, Errors: 0 <<< FAILURE!\n"
@@ -370,7 +365,6 @@ class LocalAgyWorktreeExecutionEngineTest {
                 + "x".repeat(700);
         when(verificationRunner.runVerification(any(), any()))
                 .thenReturn(com.eneik.production.services.worker.verification.VerificationResult.failure(1, verboseFailure, "SUREFIRE_FAILURE_1"))
-                .thenReturn(com.eneik.production.services.worker.verification.VerificationResult.failure(1, verboseFailure, "SUREFIRE_FAILURE_2"))
                 .thenReturn(com.eneik.production.services.worker.verification.VerificationResult.success(0, "Tests run: 1, Failures: 0"));
 
         when(githubPrService.createPullRequest(any(), any(), any(), any(), any()))
@@ -380,13 +374,14 @@ class LocalAgyWorktreeExecutionEngineTest {
                 )));
 
         var result = engine.dispatch(task, account, "NORMAL");
-        assertTrue(result.success(), "Task should succeed on draft #4 after Dynamic Scope Expansion");
+        assertTrue(result.success(), "Task should succeed on draft #2 within strict 2-attempt cap");
 
         ArgumentCaptor<String> feedbackCaptor = ArgumentCaptor.forClass(String.class);
-        verify(agyClient, times(4)).generateSolution(any(), any(), any(), feedbackCaptor.capture());
-        String draft3Feedback = feedbackCaptor.getAllValues().get(2);
-        assertNotNull(draft3Feedback);
-        assertTrue(draft3Feedback.contains("AssertionFailedError"), "Feedback must contain AssertionFailedError, got: " + draft3Feedback);
-        assertTrue(draft3Feedback.contains("<<< FAILURE!"), "Feedback must contain <<< FAILURE!, got: " + draft3Feedback);
+        verify(agyClient, times(2)).generateSolution(any(), any(), any(), feedbackCaptor.capture());
+        String draft2Feedback = feedbackCaptor.getAllValues().get(1);
+        assertNotNull(draft2Feedback);
+        assertTrue(draft2Feedback.contains("AssertionFailedError"), "Feedback must contain AssertionFailedError, got: " + draft2Feedback);
+        assertTrue(draft2Feedback.contains("<<< FAILURE!"), "Feedback must contain <<< FAILURE!, got: " + draft2Feedback);
+        assertEquals(2, task.getPayload().path("attempt_number").asInt(), "Attempt #2 must propagate attempt_number=2 for model escalation");
     }
 }

@@ -246,6 +246,36 @@ class TocSubordinationLeverTest {
     }
 
     @Test
+    void redMainImmediatelySubordinatesFeatureWorkToSingleMainCiRecoverySlot() {
+        var observations = mock(ClientRuntimeObservationRepository.class);
+        var levers = mock(LeverPromotionService.class);
+        var breaker = mock(com.eneik.production.services.quality.MainHealthCircuitBreaker.class);
+        ProjectEntity project = project();
+        when(breaker.isMainBroken(project)).thenReturn(true);
+
+        // Even with no promoted stage (shadow/null), red main enforces hard Jidoka immediately
+        var lever = new TocSubordinationLever(observations, levers);
+        lever.setMainHealthCircuitBreaker(breaker);
+
+        assertFalse(lever.subordinate(project, OperationalAction.ORCHESTRATE, true));
+        assertFalse(lever.subordinate(project, OperationalAction.CHECK_COVERAGE_AUDITS, true));
+        assertFalse(lever.subordinate(project, OperationalAction.RECOVER_FAILED_FRONTIER, true));
+        assertFalse(lever.subordinate(project, OperationalAction.REVIVE_FAILED_TASK, true));
+        assertTrue(lever.subordinate(project, OperationalAction.DISPATCH_QUEUED_TASKS, true));
+        assertTrue(lever.subordinate(project, OperationalAction.MERGE_PR, true));
+        assertTrue(lever.subordinate(project, OperationalAction.SYNC_GITHUB, true));
+        assertTrue(lever.maxActiveWorkerSlots(project) == 1);
+
+        var regularTask = new com.eneik.production.models.persistence.TaskEntity();
+        regularTask.setTitle("Add user dashboard");
+        assertFalse(TocSubordinationLever.isMainCiRecoveryTask(regularTask));
+
+        var recoveryTask = new com.eneik.production.models.persistence.TaskEntity();
+        recoveryTask.setTitle("MAIN_CI_RECOVERY: fix broken test");
+        assertTrue(TocSubordinationLever.isMainCiRecoveryTask(recoveryTask));
+    }
+
+    @Test
     void anInstrumentFailureIsNotEvidenceThatTheProductIsBroken() {
         // Same rule as the posterior's (V104): a launch nobody answered is not a launch that failed, so it
         // must not be what puts the whole project into subordination.

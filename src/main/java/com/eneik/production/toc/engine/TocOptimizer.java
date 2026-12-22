@@ -22,6 +22,7 @@ public class TocOptimizer {
     private static final int HIGH_PRIORITY_BYPASS = 80;
 
     public static final long DEFAULT_MAX_BUFFER_CAPACITY = 15L;
+    public static final long MAX_DERIVED_WIP_BUFFER_CAPACITY = 3L;
 
     private final TocExecutionGraph graph;
 
@@ -30,6 +31,7 @@ public class TocOptimizer {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.eneik.production.repositories.AccountRepository accountRepository;
 
+    private volatile long configuredMaxBufferCapacity = DEFAULT_MAX_BUFFER_CAPACITY;
     private volatile long maxBufferCapacity = DEFAULT_MAX_BUFFER_CAPACITY;
     private volatile boolean ropeThrottlingActive = false;
     private volatile String currentConstraintName = "NONE";
@@ -44,6 +46,7 @@ public class TocOptimizer {
     public TocOptimizer(TocExecutionGraph graph,
                         @Value("${eneik.toc.max-buffer-capacity:15}") long maxBufferCapacity) {
         this.graph = graph;
+        this.configuredMaxBufferCapacity = maxBufferCapacity;
         this.maxBufferCapacity = maxBufferCapacity;
         this.latestDbrStatus = new DbrStatus(
                 "NONE",
@@ -115,15 +118,19 @@ public class TocOptimizer {
 
         if (accountRepository != null) {
             try {
-                long derivedCapacity = accountRepository.findAll().stream()
+                // Dimensional consistency fix (Pass 1, 2026-12-22):
+                // bufferSize is instantaneous in-flight WIP (concurrency units), NEVER daily quota (tasks/day).
+                // Summing estimatedDailyCapacity (e.g. 10 accounts * 15/day = 150) broke DBR Rope physics.
+                // Derive instantaneous concurrency ceiling bounded by configuredMaxBufferCapacity and MAX_DERIVED_WIP_BUFFER_CAPACITY (3).
+                long activeAccounts = accountRepository.findAll().stream()
                         .filter(a -> a.isEnabled() && a.getStatus() != com.eneik.production.models.persistence.AccountStatus.decommissioned)
-                        .mapToLong(a -> a.getEstimatedDailyCapacity() != null ? a.getEstimatedDailyCapacity() : 15)
-                        .sum();
-                if (derivedCapacity > 0) {
-                    this.maxBufferCapacity = derivedCapacity;
+                        .count();
+                if (activeAccounts > 0) {
+                    long derivedWipLimit = Math.min(this.configuredMaxBufferCapacity, Math.min(MAX_DERIVED_WIP_BUFFER_CAPACITY, activeAccounts));
+                    this.maxBufferCapacity = Math.max(1L, derivedWipLimit);
                 }
             } catch (Exception e) {
-                log.warn("[TOC-SENTINEL] Could not derive buffer capacity from accounts: {}", e.getMessage());
+                log.warn("[TOC-SENTINEL] Could not derive WIP buffer capacity from accounts: {}", e.getMessage());
             }
         }
 
@@ -228,6 +235,7 @@ public class TocOptimizer {
     }
 
     public void setMaxBufferCapacity(long maxBufferCapacity) {
+        this.configuredMaxBufferCapacity = maxBufferCapacity;
         this.maxBufferCapacity = maxBufferCapacity;
         DbrStatus current = this.latestDbrStatus;
         if (current != null) {

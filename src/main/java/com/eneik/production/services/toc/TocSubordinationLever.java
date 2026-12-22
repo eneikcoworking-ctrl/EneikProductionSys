@@ -83,8 +83,57 @@ public class TocSubordinationLever {
             OperationalAction.REVIVE_FAILED_TASK,
             OperationalAction.NUDGE_SESSION);
 
+    /**
+     * Actions permitted when main branch CI is red (`BLOCKED_BY_MAIN_CI` / Jidoka):
+     * 1 slot strictly for MAIN_CI_RECOVERY and merging its green fix, 0 new features / audits / revivals.
+     */
+    private static final Set<OperationalAction> SERVES_MAIN_CI_RECOVERY = Set.of(
+            OperationalAction.OBSERVE,
+            OperationalAction.ADD_WISHLIST,
+            OperationalAction.DISPATCH_QUEUED_TASKS,
+            OperationalAction.MERGE_PR,
+            OperationalAction.SYNC_GITHUB,
+            OperationalAction.CHECK_LAUNCHABILITY,
+            OperationalAction.OBSERVE_CLIENT_RUNTIME);
+
+    public static final int DEFAULT_MAX_ACTIVE_WORKER_SLOTS = 2;
+    public static final int MAIN_CI_RECOVERY_WORKER_SLOTS = 1;
+
     private final ClientRuntimeObservationRepository observationRepository;
     private final LeverPromotionService leverPromotionService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.quality.MainHealthCircuitBreaker mainHealthCircuitBreaker;
+
+    public void setMainHealthCircuitBreaker(com.eneik.production.services.quality.MainHealthCircuitBreaker breaker) {
+        this.mainHealthCircuitBreaker = breaker;
+    }
+
+    public boolean isMainCiBroken(ProjectEntity project) {
+        return mainHealthCircuitBreaker != null && project != null && mainHealthCircuitBreaker.isMainBroken(project);
+    }
+
+    public int maxActiveWorkerSlots(ProjectEntity project) {
+        return isMainCiBroken(project) ? MAIN_CI_RECOVERY_WORKER_SLOTS : DEFAULT_MAX_ACTIVE_WORKER_SLOTS;
+    }
+
+    public static boolean isMainCiRecoveryTask(com.eneik.production.models.persistence.TaskEntity task) {
+        if (task == null) {
+            return false;
+        }
+        if (task.getPayload() != null) {
+            String constraintRef = task.getPayload().path("toc_constraint_ref").asText("");
+            String taskType = task.getPayload().path("taskType").asText("");
+            if ("MAIN_CI_RECOVERY".equalsIgnoreCase(constraintRef)
+                    || "MAIN_CI_RECOVERY".equalsIgnoreCase(taskType)
+                    || "main_ci_recovery".equalsIgnoreCase(taskType)) {
+                return true;
+            }
+        }
+        String title = task.getTitle() != null ? task.getTitle() : "";
+        String desc = task.getDescription() != null ? task.getDescription() : "";
+        return title.contains("MAIN_CI_RECOVERY") || desc.contains("MAIN_CI_RECOVERY");
+    }
 
     /**
      * Optional so every existing construction site keeps compiling; without it the lever records as before
@@ -115,6 +164,19 @@ public class TocSubordinationLever {
      */
     public boolean subordinate(ProjectEntity project, OperationalAction action, boolean incumbentAllowed) {
         try {
+            // Hard Jidoka subordination (Pass 1, 2026-12-22): when main branch CI is red,
+            // immediately subordinate non-recovery work without waiting for shadow promotion:
+            // 1 slot for MAIN_CI_RECOVERY, 0 new features / compilations / audits.
+            if (isMainCiBroken(project)) {
+                boolean allowedForMainRecovery = SERVES_MAIN_CI_RECOVERY.contains(action);
+                boolean effective = incumbentAllowed && allowedForMainRecovery;
+                if (incumbentAllowed && !allowedForMainRecovery) {
+                    log.info("[TOC-SUBORDINATION][MAIN_CI_JIDOKA] project {} action {} denied while main CI is red (0 new features; 1 slot reserved for MAIN_CI_RECOVERY).",
+                            project.getId(), action);
+                }
+                return effective;
+            }
+
             resolvePendingObservations(project);
             if (!constraintIsOpen(project)) {
                 return incumbentAllowed;

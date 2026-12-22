@@ -64,6 +64,30 @@ public class ContinuousOrchestrationService {
     @org.springframework.beans.factory.annotation.Value("${orchestration.unchanged-failed-recalc-cooldown-minutes:5}")
     private int unchangedFailedRecalcCooldownMinutes = 5;
 
+    // Pass 1 Operator directive (2026-12-22): strict Operator Pull mode — disable background autopoiesis spam by default.
+    @org.springframework.beans.factory.annotation.Value("${orchestration.perpetual-autopoiesis-enabled:false}")
+    private boolean perpetualAutopoiesisEnabled = false;
+
+    @org.springframework.beans.factory.annotation.Value("${eneik.budget-state-path:/var/lib/eneik_budget.json}")
+    private String budgetStatePath = "/var/lib/eneik_budget.json";
+
+    boolean isFactoryPausedByOperator() {
+        try {
+            java.nio.file.Path path = java.nio.file.Path.of(budgetStatePath);
+            if (!java.nio.file.Files.isRegularFile(path)) {
+                return false;
+            }
+            String raw = java.nio.file.Files.readString(path);
+            if (raw == null || raw.isBlank()) {
+                return false;
+            }
+            com.fasterxml.jackson.databind.JsonNode root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(raw);
+            return root.path("factory_paused").asBoolean(false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private final java.util.Map<UUID, UnchangedFailureCooldownState> unchangedFailureCooldownByProject =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -245,6 +269,10 @@ public class ContinuousOrchestrationService {
 
     @Scheduled(fixedDelayString = "${orchestration.delay-ms:${orchestration.rate-ms:60000}}")
     public void continuousOrchestrate() {
+        if (isFactoryPausedByOperator()) {
+            log.debug("[ORCHESTRATION] Factory paused by operator ({}); skipping orchestration tick (0 tokens).", budgetStatePath);
+            return;
+        }
         if (tocSentinelService != null) {
             com.eneik.production.toc.model.TocToken token = tocSentinelService.startExecution("ORCHESTRATION_CYCLE", 30);
             if (token.getStatus() == com.eneik.production.toc.model.TocToken.TokenStatus.THROTTLED) {
@@ -449,11 +477,8 @@ public class ContinuousOrchestrationService {
                     }
                 }
 
-                // NIKLAS_LUHMANN_01_AUTOPOIETIC_CLOSURE [D014]: Perpetual Autopoiesis (Mechanism #8)
-                // When there is no active work in flight, the factory never stops in a passive standby:
-                // it audits and triggers evolutionary hardening for institutional purity (D010),
-                // temporal session continuity (D002), and dynamic document generation (D003/D007).
-                if (!mainBroken && isPerpetualAutopoiesisEvolutionNeeded(project, flowSnapshot)) {
+                // Pass 1 Operator directive (2026-12-22): strict Pull mode — Perpetual Autopoiesis disabled by default.
+                if (perpetualAutopoiesisEnabled && !mainBroken && isPerpetualAutopoiesisEvolutionNeeded(project, flowSnapshot)) {
                     try {
                         AutopoiesisEvolutionResult evolution = triggerPerpetualAutopoiesisEvolution(project, flowSnapshot);
                         if (evolution.evolutionTriggered()) {
@@ -1427,6 +1452,9 @@ public class ContinuousOrchestrationService {
      * dynamic document generation (D003), and targeted packaging (D007).
      */
     public boolean isPerpetualAutopoiesisEvolutionNeeded(ProjectEntity project, com.eneik.production.dto.operational.FlowCoreDto flowSnapshot) {
+        if (!perpetualAutopoiesisEnabled) {
+            return false;
+        }
         if (project == null || flowSnapshot == null || flowSnapshot.snapshot() == null || flowSnapshot.snapshot().counts() == null) {
             return false;
         }
@@ -1467,6 +1495,9 @@ public class ContinuousOrchestrationService {
     }
 
     public AutopoiesisEvolutionResult triggerPerpetualAutopoiesisEvolution(ProjectEntity project, com.eneik.production.dto.operational.FlowCoreDto flowSnapshot) {
+        if (!perpetualAutopoiesisEnabled) {
+            return AutopoiesisEvolutionResult.notNeeded("Perpetual autopoiesis disabled by Operator directive (strict Pull mode)");
+        }
         if (project == null || project.getId() == null) {
             return AutopoiesisEvolutionResult.notNeeded("No active project");
         }

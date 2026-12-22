@@ -3,34 +3,82 @@
 Sovereign Host Bridge for EneikProductionSys (GEMINI.md §0, §1, D006 Raz Deontic Boundary).
 Exposes an HTTP API on port 8095 allowing Dockerized backend services to execute:
 1. Sovereign worker agy CLI commands on host profiles (remotecli3..remotecli10)
+   - Strict ban on Hydrogen Low/Medium and Claude/Anthropic for code & architecture
+   - Real model + attempt escalation (Neon Medium -> Neon High -> Carbon Medium -> Carbon High)
+   - Full prompt via NDJSON stdin (--input-format stream-json --output-format stream-json):
+     no 110KB middle truncation, no cross-PID transcript_full.jsonl race, real AGY token accounting
+   - Unified Quota Governor (/opt/sovereign-ops/quota_guard.py): auto-pause when 5h quota < 30%
+     and hard per-task token cap
 2. Empirical Playwright headless browser rendering and DOM geometry measurements
+3. Direct blocked_escalation forwarding to Sovereign Ops (/api/factory/escalation)
 """
 
-import sys
-import os
+import fcntl
 import json
-import time
-import hashlib
-import base64
+import os
+import queue
+import signal
 import subprocess
+import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from socketserver import ThreadingMixIn
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 import eneik_budget_guard as budget_guard
+
+SOVEREIGN_OPS_DIR = os.environ.get("SOVEREIGN_OPS_DIR", "/opt/sovereign-ops")
+if os.path.isdir(SOVEREIGN_OPS_DIR) and SOVEREIGN_OPS_DIR not in sys.path:
+    sys.path.insert(0, SOVEREIGN_OPS_DIR)
+try:
+    import quota_guard
+except Exception:
+    quota_guard = None
 
 HOST = "0.0.0.0"
 PORT = 8095
 DEEPSEEK_API_URL = os.environ.get("DEEPSEEK_API_URL", "https://api.deepseek.com/chat/completions")
 # 2026-12-06 Operator directive: AGY Gemini subscription PRIMARY -> DeepSeek RESERVE only.
 BRIDGE_PRIMARY_PROVIDER = os.environ.get("SOVEREIGN_BRIDGE_PROVIDER", "agy_first").strip().lower()
+SOVEREIGN_OPS_ESCALATION_URL = os.environ.get(
+    "SOVEREIGN_OPS_ESCALATION_URL",
+    "http://127.0.0.1:8094/api/factory/escalation",
+)
+ESCALATION_FALLBACK_FILE = Path(
+    os.environ.get("SOVEREIGN_OPS_ESCALATIONS_FILE", "/opt/sovereign-ops/data/factory_escalations.jsonl")
+)
+
+# Unified Quota Governor thresholds (Pass 1 Operator directive 2026-12-22)
+MIN_5H_QUOTA_PCT = int(os.environ.get("SOVEREIGN_BRIDGE_MIN_5H_QUOTA_PCT", "30"))
+MAX_TOKENS_PER_TASK = int(os.environ.get("SOVEREIGN_BRIDGE_MAX_TOKENS_PER_TASK", "350000"))
+QUOTA_ACCOUNT_KEY = os.environ.get("SOVEREIGN_BRIDGE_QUOTA_ACCOUNT", "account_primary")
+QUOTA_CACHE_PATH = Path(
+    os.environ.get("SOVEREIGN_OPS_USAGE_CACHE", "/opt/sovereign-ops/data/agy_usage_cache.json")
+)
+TASK_TOKENS_FILE = Path(os.environ.get("ENEIK_TASK_TOKENS_FILE", "/var/lib/eneik_task_tokens.json"))
+TASK_TOKENS_LOCK = Path(os.environ.get("ENEIK_TASK_TOKENS_LOCK", "/var/lib/eneik_task_tokens.lock"))
 
 FORBIDDEN_USERS = {"remotecli", "remotecli2"}
 ALLOWED_WORKER_USERS = {f"remotecli{i}" for i in range(3, 11)} | {"root"}
+
+# Ordered capability ladder for Factory code/architecture workers (Hydrogen Low/Medium strictly banned).
+MODEL_LADDER = (
+    "Gemini 4 Neon (Medium)",
+    "Gemini 4 Neon (High)",
+    "Gemini 4 Carbon (Medium)",
+    "Gemini 4 Carbon (High)",
+)
+FORBIDDEN_MODEL_SUBSTRINGS = ("claude", "anthropic", "sonnet", "haiku", "opus")
+BANNED_WEAK_MODEL_SUBSTRINGS = ("hydrogen",)
 
 RENDER_HELPER_JS = """
 const { chromium } = require('playwright');
@@ -66,7 +114,7 @@ async function run() {
 
         const classEls = document.querySelectorAll('[class*="w-["]');
         for (const el of classEls) {
-          const match = el.className.match(/w-\[(\d+)px\]/);
+          const match = el.className.match(/w-\\[(\\d+)px\\]/);
           if (match) {
             forced = Math.max(forced, parseInt(match[1], 10));
           }
@@ -109,32 +157,54 @@ run().catch(err => {
 });
 """
 
-WORKER_AGY_MODELS = ("Gemini 4 Hydrogen (Medium)", "Gemini 4 Neon (Medium)")
-WORKER_AGY_MODELS_STRONG = ("Gemini 4 Neon (High)", "Gemini 4 Carbon (Medium)")
-
 
 def normalize_model_name(model_str):
+    """Normalizes any requested model into the sanctioned Neon/Carbon ladder.
+
+    Hard invariants (Pass 1 Operator directive 2026-12-22):
+    - Claude/Anthropic models are strictly forbidden (raises ValueError).
+    - Hydrogen Low/Medium are banned for Factory code/architecture workers and upgraded to Neon (Medium).
+    """
     if not model_str:
-        return "Gemini 4 Hydrogen (Medium)"
-    m = model_str.lower()
-    if "carbon" in m or "opus" in m:
-        return "Gemini 4 Carbon (Medium)"
-    if "argon" in m or "pro" in m or "neon" in m or "vision" in m or "compiler" in m:
         return "Gemini 4 Neon (Medium)"
-    if "hydrogen" in m:
-        return "Gemini 4 Hydrogen (Medium)"
-    if "flash" in m or "low" in m:
-        return "Gemini 4 Hydrogen (Low)"
-    return "Gemini 4 Hydrogen (Medium)"
+    m = str(model_str).strip().lower()
+    if any(tok in m for tok in FORBIDDEN_MODEL_SUBSTRINGS):
+        raise ValueError(f"Model '{model_str}' is strictly forbidden (Claude/Anthropic prohibited).")
+    if "carbon" in m:
+        if "high" in m or "xhigh" in m:
+            return "Gemini 4 Carbon (High)"
+        return "Gemini 4 Carbon (Medium)"
+    if "neon" in m or "argon" in m or "pro" in m or "vision" in m or "compiler" in m:
+        if "high" in m or "xhigh" in m:
+            return "Gemini 4 Neon (High)"
+        return "Gemini 4 Neon (Medium)"
+    # Any legacy hydrogen / flash / low / unknown request upgrades to minimum sanctioned Neon (Medium).
+    return "Gemini 4 Neon (Medium)"
 
 
 def select_agy_models(raw_model, payload):
-    """Philosopher-equivalent AGY cascade for workers: always weak-first (Hydrogen -> Neon)."""
-    attempt = int(payload.get("attempt") or payload.get("retryCount") or 1)
+    """Builds the ordered AGY model cascade honoring requested `model` and `attempt` escalation.
+
+    - Respects `raw_model` (normalized into MODEL_LADDER; Hydrogen banned).
+    - When `attempt >= 2` or `escalate=True`, steps up at least one rung on MODEL_LADDER
+      so retries never repeat the exact weak tier that already failed.
+    - Returns up to 2 distinct rungs (primary + next rung fallback).
+    """
+    base_model = normalize_model_name(raw_model)
+    try:
+        attempt = max(1, int(payload.get("attempt") or payload.get("retryCount") or 1))
+    except (TypeError, ValueError):
+        attempt = 1
     escalate = bool(payload.get("escalate", False)) or attempt >= 2
+
+    idx = MODEL_LADDER.index(base_model) if base_model in MODEL_LADDER else 0
     if escalate:
-        return list(WORKER_AGY_MODELS_STRONG)
-    return list(WORKER_AGY_MODELS)
+        idx = min(len(MODEL_LADDER) - 1, idx + 1)
+
+    cascade = [MODEL_LADDER[idx]]
+    if idx + 1 < len(MODEL_LADDER):
+        cascade.append(MODEL_LADDER[idx + 1])
+    return cascade
 
 
 def select_deepseek_models(raw_model, payload):
@@ -142,7 +212,381 @@ def select_deepseek_models(raw_model, payload):
     return ["deepseek-v4-pro", "deepseek-flash"]
 
 
-def call_deepseek_worker(prompt, model_name, timeout_sec=180):
+def check_quota_governor(
+    *,
+    account_key: str = QUOTA_ACCOUNT_KEY,
+    min_5h_pct: int = MIN_5H_QUOTA_PCT,
+    cache_path: Path = QUOTA_CACHE_PATH,
+) -> tuple[bool, str, dict]:
+    """Checks shared Sovereign Ops 5h Gemini quota cache (0 tokens).
+
+    Pauses Factory execution whenever account_primary 5h remaining quota < min_5h_pct (default 30%),
+    protecting the Operator's interactive console from quota starvation.
+    """
+    cache_data = {}
+    if quota_guard is not None:
+        try:
+            cache_data = quota_guard.read_usage_cache(cache_path)
+        except Exception:
+            cache_data = {}
+    elif cache_path.exists():
+        try:
+            parsed = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                cache_data = parsed
+        except Exception:
+            cache_data = {}
+
+    entry = cache_data.get(account_key)
+    if not isinstance(entry, dict) or not entry.get("parsed"):
+        return True, "quota_cache_unparsed_allow", {}
+
+    five_h = entry.get("five_hour_pct")
+    weekly = entry.get("weekly_pct")
+    if five_h is not None:
+        try:
+            five_h_val = int(five_h)
+            if five_h_val < int(min_5h_pct):
+                return (
+                    False,
+                    f"quota_governor_5h_reserve({account_key}: 5h={five_h_val}% < {min_5h_pct}%)",
+                    entry,
+                )
+        except (TypeError, ValueError):
+            pass
+    if weekly is not None:
+        try:
+            weekly_val = int(weekly)
+            if weekly_val <= 5:
+                return (
+                    False,
+                    f"quota_governor_weekly_reserve({account_key}: weekly={weekly_val}% <= 5%)",
+                    entry,
+                )
+        except (TypeError, ValueError):
+            pass
+    return True, "ok", entry
+
+
+def _with_task_tokens_lock(fn, *, tokens_file: Path = TASK_TOKENS_FILE, lock_file: Path = TASK_TOKENS_LOCK):
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            data = {}
+            if tokens_file.exists():
+                try:
+                    loaded = json.loads(tokens_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            res, dirty = fn(data)
+            if dirty:
+                tokens_file.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(prefix=tokens_file.name + ".", dir=str(tokens_file.parent))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=2)
+                        f.write("\n")
+                    os.chmod(tmp, 0o644)
+                    os.replace(tmp, tokens_file)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+            return res
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def check_task_token_budget(
+    task_id: str,
+    *,
+    max_tokens: int = MAX_TOKENS_PER_TASK,
+    tokens_file: Path = TASK_TOKENS_FILE,
+    lock_file: Path = TASK_TOKENS_LOCK,
+) -> tuple[bool, int, int]:
+    """Returns (allowed, spent_tokens, cap_tokens) for a specific task_id."""
+    if not task_id or max_tokens <= 0:
+        return True, 0, max_tokens
+
+    def _read(data):
+        rec = data.get(task_id)
+        spent = int(rec.get("total_tokens", 0)) if isinstance(rec, dict) else 0
+        return spent, False
+
+    spent = _with_task_tokens_lock(_read, tokens_file=tokens_file, lock_file=lock_file)
+    return spent < max_tokens, spent, max_tokens
+
+
+def record_task_tokens(
+    task_id: str,
+    tokens: int,
+    *,
+    model: str = "",
+    tokens_file: Path = TASK_TOKENS_FILE,
+    lock_file: Path = TASK_TOKENS_LOCK,
+) -> int:
+    """Atomically accumulates token consumption for `task_id`."""
+    if not task_id or tokens <= 0:
+        return 0
+
+    def _add(data):
+        # Keep map bounded to latest 500 tasks to prevent unbounded file growth
+        if len(data) > 500:
+            ordered = sorted(
+                data.items(),
+                key=lambda kv: float((kv[1] or {}).get("updated_ts", 0.0)),
+            )
+            for old_k, _ in ordered[: len(data) - 400]:
+                data.pop(old_k, None)
+        rec = data.setdefault(task_id, {"total_tokens": 0, "calls": 0, "models": []})
+        rec["total_tokens"] = int(rec.get("total_tokens", 0)) + int(tokens)
+        rec["calls"] = int(rec.get("calls", 0)) + 1
+        if model and model not in rec["models"]:
+            rec["models"].append(model)
+        rec["updated_ts"] = time.time()
+        return rec["total_tokens"], True
+
+    return int(_with_task_tokens_lock(_add, tokens_file=tokens_file, lock_file=lock_file))
+
+
+def _estimate_tokens_fallback(prompt_text: str, response_text: str) -> dict:
+    """Conservative fallback usage estimate ONLY when CLI omits structured usage."""
+    inp = max(1, len((prompt_text or "").encode("utf-8")) // 4)
+    out = max(1, len((response_text or "").encode("utf-8")) // 4)
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "thinking_tokens": 0,
+        "cache_read_tokens": 0,
+        "total_tokens": inp + out,
+        "estimated": True,
+    }
+
+
+def _kill_proc_group(proc_obj) -> None:
+    if proc_obj is None:
+        return
+    try:
+        os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc_obj.kill()
+        except Exception:
+            pass
+
+
+def run_agy_stream_json(
+    user: str,
+    agy_model: str,
+    prompt: str,
+    timeout_sec: int,
+    sandbox_dir: str = "/tmp/agy-worker-sandbox",
+) -> dict:
+    """Executes `agy` using NDJSON stream-json over stdin/stdout.
+
+    Properties:
+    - Zero Linux MAX_ARG_STRLEN 128KB truncation (full prompt travels over stdin).
+    - Zero cross-PID transcript_full.jsonl race (reads strictly this process's stdout stream).
+    - Captures exact conversation_id from `init` and real token `usage` from `step_update`/`result`.
+    """
+    os.makedirs(sandbox_dir, exist_ok=True)
+    try:
+        os.chmod(sandbox_dir, 0o777)
+    except OSError:
+        pass
+
+    base_args = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--model",
+        agy_model,
+        "--no-server",
+        "--disable-slash-commands",
+    ]
+    if user == "root":
+        cmd = ["/usr/local/bin/agy"] + base_args
+    else:
+        cmd = ["sudo", "-n", "-u", user, f"/home/{user}/.local/bin/agy"] + base_args
+
+    proc_obj = subprocess.Popen(
+        cmd,
+        cwd=sandbox_dir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        start_new_session=True,
+    )
+
+    out_q: "queue.Queue[str | None]" = queue.Queue()
+    stderr_lines: list[str] = []
+
+    def _pump_stdout():
+        try:
+            assert proc_obj.stdout is not None
+            for ln in proc_obj.stdout:
+                s = ln.strip()
+                if s:
+                    out_q.put(s)
+        except Exception:
+            pass
+        finally:
+            out_q.put(None)
+
+    def _pump_stderr():
+        try:
+            assert proc_obj.stderr is not None
+            for ln in proc_obj.stderr:
+                s = ln.strip()
+                if s:
+                    stderr_lines.append(s)
+                    if len(stderr_lines) > 40:
+                        stderr_lines.pop(0)
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_pump_stdout, daemon=True)
+    t_err = threading.Thread(target=_pump_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    start_ts = time.monotonic()
+    deadline = start_ts + max(10, int(timeout_sec))
+    init_deadline = min(deadline, start_ts + 20.0)
+    conversation_id = ""
+    text_chunks: list[str] = []
+    final_response = ""
+    last_usage: dict | None = None
+    turn_sent = False
+    timed_out = False
+    result_error = ""
+
+    def _send_turn():
+        nonlocal turn_sent
+        if turn_sent or proc_obj.stdin is None:
+            return
+        msg = json.dumps(
+            {"event": "user", "message": {"role": "user", "content": prompt}},
+            ensure_ascii=False,
+        )
+        proc_obj.stdin.write(msg + "\n")
+        proc_obj.stdin.flush()
+        turn_sent = True
+
+    try:
+        # 1. Wait for `init` event (bound strictly to this process's stdout)
+        while not turn_sent:
+            rem = init_deadline - time.monotonic()
+            if rem <= 0:
+                _send_turn()
+                break
+            try:
+                line = out_q.get(timeout=min(rem, 0.5))
+            except queue.Empty:
+                if proc_obj.poll() is not None:
+                    break
+                continue
+            if line is None:
+                break
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            ename = ev.get("event")
+            if ename == "init":
+                conversation_id = str(ev.get("conversation_id") or "")
+                _send_turn()
+                break
+            elif ename == "result":
+                res = ev.get("result") or {}
+                if isinstance(res.get("usage"), dict):
+                    last_usage = res["usage"]
+                if str(res.get("status") or "").upper() == "ERROR":
+                    result_error = str(res.get("error") or "init_error")
+                    break
+
+        # 2. Read stream events until `result` for this turn
+        if turn_sent and not result_error:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                try:
+                    line = out_q.get(timeout=min(rem, 0.5))
+                except queue.Empty:
+                    if proc_obj.poll() is not None:
+                        break
+                    continue
+                if line is None:
+                    break
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                ename = ev.get("event")
+                if ename == "step_update":
+                    su = ev.get("step_update") or {}
+                    if isinstance(su.get("usage"), dict):
+                        last_usage = su["usage"]
+                    if su.get("step_type") == "agent_response":
+                        delta = su.get("text_delta")
+                        if delta:
+                            text_chunks.append(str(delta))
+                elif ename == "result":
+                    res = ev.get("result") or {}
+                    if isinstance(res.get("usage"), dict):
+                        last_usage = res["usage"]
+                    status = str(res.get("status") or "").upper()
+                    if status == "ERROR":
+                        result_error = str(res.get("error") or "agy_turn_error")
+                    else:
+                        final_response = str(res.get("response") or "")
+                    break
+                elif ename == "error":
+                    result_error = str(ev.get("error") or ev)
+                    break
+    finally:
+        try:
+            if proc_obj.stdin:
+                proc_obj.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc_obj.wait(timeout=2.0)
+        except Exception:
+            _kill_proc_group(proc_obj)
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+
+    content = final_response.strip() if final_response.strip() else "".join(text_chunks).strip()
+    stderr_str = "\n".join(stderr_lines).strip()
+    if result_error:
+        stderr_str = f"{result_error}\n{stderr_str}".strip() if stderr_str else result_error
+
+    ok = (not timed_out) and (not result_error) and bool(content)
+    usage_dict = last_usage if isinstance(last_usage, dict) and last_usage else (
+        _estimate_tokens_fallback(prompt, content) if content else None
+    )
+    return {
+        "ok": ok,
+        "timed_out": timed_out,
+        "exit_code": 0 if ok else (124 if timed_out else (proc_obj.returncode or 1)),
+        "stdout": content,
+        "stderr": stderr_str,
+        "usage": usage_dict,
+        "conversation_id": conversation_id,
+    }
+
+
+def call_deepseek_worker(prompt, model_name, timeout_sec=180, task_id: str = ""):
     api_key = budget_guard.read_deepseek_api_key()
     if not api_key:
         raise RuntimeError("DEEPSEEK_API_KEY not configured")
@@ -178,8 +622,12 @@ def call_deepseek_worker(prompt, model_name, timeout_sec=180):
         content = data["choices"][0]["message"]["content"]
         usage_dict = data.get("usage") or {}
         tokens = int(usage_dict.get("total_tokens", 0))
-        budget_guard.record_deepseek_usage(model_name, total_tokens=tokens, source="sovereign_bridge", usage=usage_dict)
-        return content
+        recorded = budget_guard.record_deepseek_usage(
+            model_name, total_tokens=tokens, source="sovereign_bridge", usage=usage_dict
+        )
+        if task_id and recorded > 0:
+            record_task_tokens(task_id, recorded, model=model_name)
+        return content, recorded
     except urllib.error.HTTPError as he:
         err_body = ""
         try:
@@ -194,8 +642,38 @@ def call_deepseek_worker(prompt, model_name, timeout_sec=180):
             budget_guard.mark_deepseek_exhausted(str(exc)[:160])
         raise
 
+
+def forward_escalation_to_ops(payload: dict) -> tuple[bool, dict]:
+    """Forwards a blocked_escalation event to Sovereign Ops console (0 tokens), with local file fallback."""
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        SOVEREIGN_OPS_ESCALATION_URL,
+        data=body_bytes,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return True, data
+    except Exception as exc:
+        # Local file fallback so escalations are never lost if sovereign-ops is restarting
+        fallback_rec = dict(payload)
+        fallback_rec.setdefault("ts", datetime.now(timezone.utc).isoformat())
+        fallback_rec.setdefault("status", "blocked_escalation")
+        fallback_rec["bridge_fallback_error"] = str(exc)[:200]
+        try:
+            ESCALATION_FALLBACK_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(ESCALATION_FALLBACK_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(fallback_rec, ensure_ascii=False) + "\n")
+            return True, {"ok": True, "escalated": True, "fallback": "file"}
+        except Exception as fexc:
+            return False, {"ok": False, "error": f"{exc}; fallback={fexc}"}
+
+
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+
 
 class SovereignBridgeHandler(BaseHTTPRequestHandler):
 
@@ -212,20 +690,28 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path in ("/health", "/api/health", "/"):
-            workers = sorted([u for u in ALLOWED_WORKER_USERS if u != "root"], key=lambda x: int(x.replace("remotecli", "")))
+            workers = sorted(
+                [u for u in ALLOWED_WORKER_USERS if u != "root"],
+                key=lambda x: int(x.replace("remotecli", "")),
+            )
+            quota_ok, quota_reason, quota_entry = check_quota_governor()
             self._send_json(200, {
                 "status": "ok",
                 "service": "eneik-sovereign-bridge",
                 "playwright": "ready",
-                "workers": workers
+                "workers": workers,
+                "quota_governor": {
+                    "allowed": quota_ok,
+                    "reason": quota_reason,
+                    "min_5h_pct": MIN_5H_QUOTA_PCT,
+                    "max_tokens_per_task": MAX_TOKENS_PER_TASK,
+                    "five_hour_pct": quota_entry.get("five_hour_pct"),
+                },
             })
             return
 
         if path == "/budget/deepseek/can-use":
             qs = urllib.parse.parse_qs(parsed.query)
-            # Учёт ТОЛЬКО в токенах (директива Оператора 2026-12-01).
-            # Legacy-клиенты (Java-роутер Фабрики 1.0) присылают estimated_usd — конвертируем
-            # по консервативной ставке uncached-input $0.27/1M, чтобы не занизить резерв.
             est_tokens = 0
             if qs.get("estimated_tokens"):
                 try:
@@ -265,8 +751,14 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             self.handle_budget_deepseek_record(payload)
         elif path == "/budget/deepseek/exhausted":
             self.handle_budget_deepseek_exhausted(payload)
+        elif path in ("/api/factory/escalation", "/escalation"):
+            self.handle_factory_escalation(payload)
         else:
             self._send_json(404, {"error": "Endpoint not found", "path": path})
+
+    def handle_factory_escalation(self, payload):
+        ok, resp = forward_escalation_to_ops(payload if isinstance(payload, dict) else {})
+        self._send_json(200 if ok else 502, resp)
 
     def handle_budget_deepseek_record(self, payload):
         model = str(payload.get("model") or "deepseek-chat")
@@ -296,19 +788,21 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"marked": True})
 
     def handle_execute_agy(self, payload):
-        import glob, signal
         user = payload.get("user") or payload.get("workerUser") or "remotecli3"
         user = user.strip().lower()
 
         # Joseph Raz Deontic Gate (D006)
         if user in FORBIDDEN_USERS:
-            err_msg = f"Raz Deontic Gate Violation (D006): Identity '{user}' belongs to Factory Sovereign Core (L1/L2) and is STRICTLY FORBIDDEN from executing worker tasks!"
+            err_msg = (
+                f"Raz Deontic Gate Violation (D006): Identity '{user}' belongs to Factory Sovereign Core "
+                "(L1/L2) and is STRICTLY FORBIDDEN from executing worker tasks!"
+            )
             sys.stderr.write(f"SECURITY AUDIT: {err_msg}\n")
             self._send_json(403, {
                 "error": "Forbidden",
                 "code": 403,
                 "reason": "D006_RAZ_DEONTIC_SEPARATION",
-                "message": err_msg
+                "message": err_msg,
             })
             return
 
@@ -316,12 +810,23 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(403, {
                 "error": "Forbidden",
                 "code": 403,
-                "message": f"Worker user '{user}' is not in permitted worker set (remotecli3..remotecli10, root)"
+                "message": f"Worker user '{user}' is not in permitted worker set (remotecli3..remotecli10, root)",
             })
             return
 
-        raw_model = payload.get("model", "deepseek-flash")
-        model = normalize_model_name(raw_model)
+        raw_model = payload.get("model") or "Gemini 4 Neon (Medium)"
+        try:
+            agy_cascade = select_agy_models(raw_model, payload)
+        except ValueError as ve:
+            self._send_json(403, {
+                "error": "ForbiddenModel",
+                "code": 403,
+                "reason": "FORBIDDEN_MODEL_POLICY",
+                "message": str(ve),
+            })
+            return
+
+        task_id = str(payload.get("taskId") or payload.get("task_id") or "").strip()
         raw_prompt = payload.get("prompt", "")
         no_tools_header = (
             "CRITICAL EXECUTION CONTRACT (ZERO TOOL CALLS):\n"
@@ -344,7 +849,36 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             })
             return
 
-        # 1. PRIMARY: Gemini subscription via AGY (Operator directive 2026-12-06)
+        # Unified Quota Governor: auto-pause Factory when 5h quota < 30% (protect Operator console)
+        quota_ok, quota_reason, _ = check_quota_governor()
+        if not quota_ok:
+            sys.stderr.write(f"[SovereignBridge] Quota Governor paused factory dispatch: {quota_reason}\n")
+            self._send_json(503, {
+                "exitCode": 1,
+                "stdout": "",
+                "stderr": f"Factory auto-paused by Quota Governor: {quota_reason}",
+                "durationMs": 0,
+                "provider": "quota_governor_paused",
+            })
+            return
+
+        # Hard per-task token budget guard
+        task_ok, spent_tokens, cap_tokens = check_task_token_budget(task_id)
+        if not task_ok:
+            msg = f"Task {task_id} exceeded hard token cap ({spent_tokens} >= {cap_tokens} tokens)"
+            sys.stderr.write(f"[SovereignBridge] 429 TASK_TOKEN_CAP: {msg}\n")
+            self._send_json(429, {
+                "exitCode": 1,
+                "stdout": "",
+                "stderr": msg,
+                "durationMs": 0,
+                "provider": "task_token_budget_exceeded",
+                "taskTokensSpent": spent_tokens,
+                "taskTokenCap": cap_tokens,
+            })
+            return
+
+        # 1. PRIMARY: Gemini subscription via AGY (stdin stream-json, full prompt without truncation)
         agy_ok, agy_reason = budget_guard.can_use_agy(source="sovereign_bridge", is_worker_fallback=False)
         agy_fail_reason = "" if agy_ok else f"agy_guard:{agy_reason}"
         last_agy_error = ""
@@ -354,118 +888,53 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         timed_out_last = False
 
         if agy_ok:
-            raw_bytes = raw_prompt.encode("utf-8")
-            agy_raw_prompt = raw_prompt
-            if len(raw_bytes) > 110000:
-                head_part = raw_bytes[:95000].decode("utf-8", errors="ignore")
-                tail_part = raw_bytes[-12000:].decode("utf-8", errors="ignore")
-                agy_raw_prompt = head_part + "\n...[middle truncated to fit Linux MAX_ARG_STRLEN 128KB]...\n" + tail_part
-            prompt = no_tools_header + agy_raw_prompt + "\n\nREMINDER: DO NOT CALL ANY TOOLS. Output ONLY the raw JSON object now."
-            sandbox_dir = "/tmp/agy-worker-sandbox"
-            os.makedirs(sandbox_dir, exist_ok=True)
-            os.chmod(sandbox_dir, 0o777)
-
-            brain_base = "/root/.gemini/antigravity-cli/brain" if user == "root" else f"/home/{user}/.gemini/antigravity-cli/brain"
-            agy_cascade = select_agy_models(raw_model, payload)
+            # Full prompt sent via NDJSON stdin — zero 110KB middle truncation!
+            prompt = no_tools_header + raw_prompt + "\n\nREMINDER: DO NOT CALL ANY TOOLS. Output ONLY the raw JSON object now."
 
             for agy_model in agy_cascade:
-                attempt_start = time.time()
-                budget_guard.record_agy_call(source="sovereign_bridge", is_worker_fallback=False, model=agy_model)
-                if user == "root":
-                    cmd = ["/usr/local/bin/agy", "--model", agy_model, "-p", prompt]
-                else:
-                    bin_path = f"/home/{user}/.local/bin/agy"
-                    cmd = ["sudo", "-n", "-u", user, bin_path, "--model", agy_model, "-p", prompt]
-
-                proc_obj = None
                 try:
-                    proc_obj = subprocess.Popen(
-                        cmd,
-                        cwd=sandbox_dir,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        start_new_session=True
+                    res = run_agy_stream_json(user, agy_model, prompt, timeout_sec)
+                    usage_dict = res.get("usage")
+                    recorded_tokens = budget_guard.record_agy_usage(
+                        model=agy_model,
+                        usage=usage_dict,
+                        source=f"sovereign_bridge:{user}",
+                        count_call=True,
                     )
+                    if task_id and recorded_tokens > 0:
+                        record_task_tokens(task_id, recorded_tokens, model=agy_model)
 
-                    captured_content = None
-                    while (time.time() - attempt_start) < timeout_sec:
-                        # Check any transcript_full.jsonl modified after attempt_start whose last step is DONE PLANNER_RESPONSE
-                        if os.path.exists(brain_base):
-                            for b_id in os.listdir(brain_base):
-                                tf_path = os.path.join(brain_base, b_id, ".system_generated", "logs", "transcript_full.jsonl")
-                                if os.path.exists(tf_path) and os.path.getmtime(tf_path) >= attempt_start:
-                                    try:
-                                        with open(tf_path, "r", encoding="utf-8") as tf:
-                                            lines = [ln.strip() for ln in tf if ln.strip()]
-                                        if lines:
-                                            last_obj = json.loads(lines[-1])
-                                            if (last_obj.get("type") == "PLANNER_RESPONSE"
-                                                    and last_obj.get("status") == "DONE"
-                                                    and not last_obj.get("tool_calls")):
-                                                content = last_obj.get("content", "")
-                                                if content and content.strip():
-                                                    captured_content = content
-                                    except Exception:
-                                        pass
-                        if captured_content:
-                            break
-                        if proc_obj.poll() is not None:
-                            break
-                        time.sleep(0.5)
-
-                    if captured_content:
-                        try:
-                            os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-                        except Exception:
-                            pass
+                    if res.get("ok"):
                         duration_ms = int((time.time() - start_time) * 1000)
-                        sys.stderr.write(f"[SovereignBridge] Fast-path transcript capture for {user} ({agy_model}) in {duration_ms}ms ({len(captured_content)} chars)\n")
+                        content = res["stdout"]
+                        sys.stderr.write(
+                            f"[SovereignBridge] AGY stream-json succeeded for {user} ({agy_model}) "
+                            f"in {duration_ms}ms ({len(content)} chars, {recorded_tokens} tok, conv={res.get('conversation_id','')[:8]})\n"
+                        )
                         self._send_json(200, {
                             "exitCode": 0,
-                            "stdout": captured_content,
+                            "stdout": content,
                             "stderr": "",
                             "durationMs": duration_ms,
                             "provider": f"agy:{agy_model}",
+                            "tokensUsed": recorded_tokens,
+                            "conversationId": res.get("conversation_id", ""),
                         })
                         return
 
-                    if proc_obj.poll() is not None:
-                        stdout_str, stderr_str = proc_obj.communicate(timeout=5)
-                        if proc_obj.returncode == 0 and stdout_str and stdout_str.strip():
-                            duration_ms = int((time.time() - start_time) * 1000)
-                            self._send_json(200, {
-                                "exitCode": 0,
-                                "stdout": stdout_str,
-                                "stderr": stderr_str,
-                                "durationMs": duration_ms,
-                                "provider": f"agy:{agy_model}",
-                            })
-                            return
-                        last_exit_code = proc_obj.returncode
-                        last_stdout = stdout_str or ""
-                        last_stderr = stderr_str or ""
-                        last_agy_error = f"{agy_model} exit={proc_obj.returncode}: {(stderr_str or stdout_str or '')[:200]}"
-                        sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} failed for {user}: {last_agy_error}\n")
-                        continue
-
-                    # Timed out
-                    try:
-                        os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-                    except Exception:
-                        pass
-                    timed_out_last = True
-                    last_agy_error = f"{agy_model} timed out after {timeout_sec}s"
-                    sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} timed out for {user}\n")
+                    last_exit_code = int(res.get("exit_code") or 1)
+                    last_stdout = res.get("stdout") or ""
+                    last_stderr = res.get("stderr") or ""
+                    timed_out_last = bool(res.get("timed_out"))
+                    last_agy_error = (
+                        f"{agy_model} timed out after {timeout_sec}s"
+                        if timed_out_last
+                        else f"{agy_model} exit={last_exit_code}: {last_stderr[:200]}"
+                    )
+                    sys.stderr.write(f"[SovereignBridge] AGY step {agy_model} failed for {user}: {last_agy_error}\n")
                 except Exception as e:
-                    if proc_obj is not None:
-                        try:
-                            os.killpg(os.getpgid(proc_obj.pid), signal.SIGKILL)
-                        except Exception:
-                            pass
                     last_agy_error = f"{agy_model} exception: {e}"
-                    sys.stderr.write(f"[SovereignBridge] AGY cascade step {agy_model} error: {e}\n")
+                    sys.stderr.write(f"[SovereignBridge] AGY step {agy_model} error: {e}\n")
             agy_fail_reason = last_agy_error or "agy_cascade_failed"
 
         # 2. RESERVE: DeepSeek ONLY when AGY Gemini subscription is exhausted or failed
@@ -477,11 +946,14 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                 ds_prompt = no_tools_header + raw_prompt + "\n\nREMINDER: Output ONLY the raw JSON object now."
                 for ds_model in select_deepseek_models(raw_model, payload):
                     try:
-                        ds_content = call_deepseek_worker(ds_prompt, ds_model, timeout_sec=timeout_sec)
+                        ds_content, ds_tokens = call_deepseek_worker(
+                            ds_prompt, ds_model, timeout_sec=timeout_sec, task_id=task_id
+                        )
                         if ds_content and ds_content.strip():
                             duration_ms = int((time.time() - start_time) * 1000)
                             sys.stderr.write(
-                                f"[SovereignBridge] DeepSeek reserve ({ds_model}) succeeded for {user} in {duration_ms}ms ({len(ds_content)} chars)\n"
+                                f"[SovereignBridge] DeepSeek reserve ({ds_model}) succeeded for {user} "
+                                f"in {duration_ms}ms ({len(ds_content)} chars, {ds_tokens} tok)\n"
                             )
                             self._send_json(200, {
                                 "exitCode": 0,
@@ -489,12 +961,15 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                                 "stderr": "",
                                 "durationMs": duration_ms,
                                 "provider": f"deepseek_reserve:{ds_model}",
+                                "tokensUsed": ds_tokens,
                                 "fallbackReason": agy_fail_reason,
                             })
                             return
                     except Exception as ds_exc:
                         deepseek_fail_reason = str(ds_exc)
-                        sys.stderr.write(f"[SovereignBridge] DeepSeek reserve ({ds_model}) failed: {deepseek_fail_reason[:200]}\n")
+                        sys.stderr.write(
+                            f"[SovereignBridge] DeepSeek reserve ({ds_model}) failed: {deepseek_fail_reason[:200]}\n"
+                        )
                         still_ok, _ = budget_guard.can_use_deepseek(estimated_tokens=32_000, check_remote_balance=False)
                         if not still_ok:
                             break
@@ -546,19 +1021,19 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             "-v", f"{host_path}:/workspace",
             "-v", "/root/.m2:/root/.m2",
             "-w", "/workspace",
-            "maven:3.9.9-eclipse-temurin-21"
+            "maven:3.9.9-eclipse-temurin-21",
         ] + [str(c) for c in build_command]
 
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=280)
             self._send_json(200, {
                 "exitCode": proc.returncode,
-                "output": (proc.stdout or "") + "\n" + (proc.stderr or "")
+                "output": (proc.stdout or "") + "\n" + (proc.stderr or ""),
             })
         except Exception as e:
             self._send_json(500, {
                 "exitCode": 1,
-                "output": f"Host bridge verification error: {str(e)}"
+                "output": f"Host bridge verification error: {str(e)}",
             })
 
     def handle_render_viewports(self, payload):
@@ -566,7 +1041,6 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
         env["NODE_PATH"] = "/usr/local/lib/node_modules"
 
         input_json = json.dumps(payload)
-        start_time = time.time()
 
         try:
             proc = subprocess.run(
@@ -575,14 +1049,14 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                 capture_output=True,
                 text=True,
                 timeout=30,
-                env=env
+                env=env,
             )
 
             if proc.returncode != 0:
                 self._send_json(500, {
                     "error": "Playwright render failed",
                     "stderr": proc.stderr,
-                    "stdout": proc.stdout
+                    "stdout": proc.stdout,
                 })
                 return
 
@@ -594,8 +1068,8 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "Internal render error", "details": str(e)})
 
     def log_message(self, format, *args):
-        # Concise logging
         sys.stderr.write(f"[SovereignBridge] {self.address_string()} - {format % args}\n")
+
 
 def main():
     server = ThreadingHTTPServer((HOST, PORT), SovereignBridgeHandler)
@@ -606,6 +1080,7 @@ def main():
         pass
     finally:
         server.server_close()
+
 
 if __name__ == "__main__":
     main()

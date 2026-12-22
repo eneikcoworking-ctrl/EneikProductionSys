@@ -184,6 +184,19 @@ public class LocalAgyCliClient {
                                              AccountEntity account,
                                              String reflectionFeedback,
                                              String workerDoctrineContext) throws Exception {
+        return generateSolution(task, fileContentsContext, account, reflectionFeedback, workerDoctrineContext, resolveTaskAttempt(task));
+    }
+
+    /**
+     * Generates code solution via local agy CLI with explicit attempt number for real model escalation.
+     */
+    public DeepSeekResponse generateSolution(TaskEntity task,
+                                             String fileContentsContext,
+                                             AccountEntity account,
+                                             String reflectionFeedback,
+                                             String workerDoctrineContext,
+                                             int attempt) throws Exception {
+        int effectiveAttempt = Math.max(1, attempt);
         String executionUser;
         if (account != null && account.getName() != null && account.getName().trim().startsWith("remotecli")) {
             executionUser = account.getName().trim();
@@ -193,13 +206,19 @@ public class LocalAgyCliClient {
         AgyWorkerSecurityGuard.validateWorkerExecutionUser(executionUser);
 
         String cynefin = task != null ? task.getCynefinDomain() : "complicated";
-        String model = commandBuilder.resolveModel(cynefin);
+        String model = commandBuilder.resolveModel(cynefin, effectiveAttempt);
+        String taskId = task != null && task.getId() != null ? task.getId().toString() : "";
 
         String fullPrompt = buildAgyPrompt(task, fileContentsContext, reflectionFeedback, workerDoctrineContext);
-        List<String> command = commandBuilder.buildCommand(executionUser, cynefin, fullPrompt);
+        List<String> command = commandBuilder.buildCommand(
+                executionUser,
+                commandBuilder.resolveBinaryPath(executionUser),
+                model,
+                fullPrompt
+        );
 
-        log.info("LocalAgyCliClient: Executing agy under [{}] with model [{}] for task {}",
-                executionUser, model, task != null ? task.getId() : "unknown");
+        log.info("LocalAgyCliClient: Executing agy under [{}] with model [{}] (attempt={}) for task {}",
+                executionUser, model, effectiveAttempt, taskId.isEmpty() ? "unknown" : taskId);
 
         ProcessResult result;
         String binaryPath = commandBuilder.resolveBinaryPath(executionUser);
@@ -210,16 +229,16 @@ public class LocalAgyCliClient {
                 result = processRunner.run(command, LocalAgyCommandBuilder.DEFAULT_TIMEOUT_SECONDS);
             } catch (IOException e) {
                 if (!customRunnerSet && e.getMessage() != null && e.getMessage().contains("No such file")) {
-                    log.info("Local binary not executable, falling back to host bridge for task {}", task != null ? task.getId() : "unknown");
-                    result = callHostBridge(executionUser, model, fullPrompt, LocalAgyCommandBuilder.DEFAULT_TIMEOUT_SECONDS);
+                    log.info("Local binary not executable, falling back to host bridge for task {}", taskId.isEmpty() ? "unknown" : taskId);
+                    result = callHostBridge(executionUser, model, fullPrompt, LocalAgyCommandBuilder.DEFAULT_TIMEOUT_SECONDS, effectiveAttempt, taskId);
                 } else {
                     throw e;
                 }
             }
         } else {
             log.info("Local binary {} absent or not executable; executing agy via Host Bridge for task {}",
-                    binaryPath, task != null ? task.getId() : "unknown");
-            result = callHostBridge(executionUser, model, fullPrompt, LocalAgyCommandBuilder.DEFAULT_TIMEOUT_SECONDS);
+                    binaryPath, taskId.isEmpty() ? "unknown" : taskId);
+            result = callHostBridge(executionUser, model, fullPrompt, LocalAgyCommandBuilder.DEFAULT_TIMEOUT_SECONDS, effectiveAttempt, taskId);
         }
 
         if (result.exitCode() != 0) {
@@ -236,18 +255,41 @@ public class LocalAgyCliClient {
         return outputParser.parse(stdout, model);
     }
 
+    static int resolveTaskAttempt(TaskEntity task) {
+        if (task == null || task.getPayload() == null) {
+            return 1;
+        }
+        int fromAttemptNumber = task.getPayload().path("attempt_number").asInt(0);
+        int fromRecovery = task.getPayload().path("recovery_attempts").asInt(0);
+        return Math.max(1, Math.max(fromAttemptNumber, fromRecovery + 1));
+    }
+
     ProcessResult callHostBridge(String executionUser, String model, String prompt, int timeoutSeconds) throws IOException {
+        return callHostBridge(executionUser, model, prompt, timeoutSeconds, 1, null);
+    }
+
+    ProcessResult callHostBridge(String executionUser,
+                                 String model,
+                                 String prompt,
+                                 int timeoutSeconds,
+                                 int attempt,
+                                 String taskId) throws IOException {
         int effectivePayloadTimeoutSeconds = Math.max(timeoutSeconds, DEFAULT_BRIDGE_EXECUTION_TIMEOUT_SECONDS);
+        int effectiveAttempt = Math.max(1, attempt);
         java.time.Duration effectiveReadTimeout = resolveBridgeReadTimeout(timeoutSeconds);
         String jsonPayload;
         try {
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            java.util.Map<String, Object> req = java.util.Map.of(
-                    "user", executionUser,
-                    "model", model,
-                    "prompt", prompt,
-                    "timeoutSeconds", effectivePayloadTimeoutSeconds
-            );
+            java.util.Map<String, Object> req = new java.util.LinkedHashMap<>();
+            req.put("user", executionUser);
+            req.put("model", model);
+            req.put("attempt", effectiveAttempt);
+            req.put("escalate", effectiveAttempt >= 2);
+            if (taskId != null && !taskId.isBlank()) {
+                req.put("taskId", taskId);
+            }
+            req.put("prompt", prompt);
+            req.put("timeoutSeconds", effectivePayloadTimeoutSeconds);
             jsonPayload = mapper.writeValueAsString(req);
         } catch (Exception e) {
             throw new IOException("Failed to serialize host bridge request: " + e.getMessage(), e);
@@ -280,9 +322,19 @@ public class LocalAgyCliClient {
                     return new ProcessResult(exitCode, stdout, stderr);
                 }
 
+                // 503 (operator pause / Quota Governor) and 429 (task token cap / quota exhausted) are
+                // authoritative policy decisions from the live bridge — do NOT retry backup IPs.
+                if (response.statusCode() == 503 || response.statusCode() == 429) {
+                    throw new BridgePolicyRejectionException(
+                            "Host bridge policy rejection HTTP " + response.statusCode() + ": " + response.body()
+                    );
+                }
+
                 throw new IOException("Host bridge returned HTTP " + response.statusCode() + ": " + response.body());
             } catch (com.eneik.production.services.worker.worktree.ExclusionaryReasonViolationException d006) {
                 throw d006;
+            } catch (BridgePolicyRejectionException policyRejection) {
+                throw policyRejection;
             } catch (java.net.http.HttpConnectTimeoutException e) {
                 log.warn("Connect timeout ({}ms) reaching bridge at {}; trying next backup endpoint: {}",
                         bridgeConnectTimeout.toMillis(), url, e.getMessage());
@@ -302,6 +354,12 @@ public class LocalAgyCliClient {
         }
 
         throw new IOException("All Sovereign Host Bridge endpoints failed. Last error: " + (lastException != null ? lastException.getMessage() : "unknown"), lastException);
+    }
+
+    static final class BridgePolicyRejectionException extends IOException {
+        BridgePolicyRejectionException(String message) {
+            super(message);
+        }
     }
 
     public String buildAgyPrompt(TaskEntity task, String fileContentsContext, String reflectionFeedback) {

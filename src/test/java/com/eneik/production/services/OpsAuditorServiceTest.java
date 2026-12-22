@@ -274,11 +274,13 @@ class OpsAuditorServiceTest {
         service.runAuditCycle();
 
         TaskEntity saved = savedCaptor.getValue();
+        assertEquals(failedTask.getId(), saved.getId(), "Pass 1: must retry in-place with same task UUID (zero Recovery clones)");
         assertEquals("BARCAN-TAG-08", saved.getRole().getTag());
         assertEquals(featureId, saved.getFeatureId());
         assertEquals(TaskStatus.queued, saved.getStatus());
         assertEquals("proj|BARCAN-TAG-08|data schema jtbd", saved.getPayload().path("ems_semantic_key").asText());
-        assertEquals(failedTask.getId().toString(), saved.getPayload().path("recoversFailedTaskId").asText());
+        assertEquals(1, saved.getPayload().path(OpsAuditorService.RECOVERY_ATTEMPTS_KEY).asInt());
+        assertEquals(2, saved.getPayload().path(OpsAuditorService.ATTEMPT_NUMBER_KEY).asInt());
     }
 
     @Test
@@ -348,7 +350,9 @@ class OpsAuditorServiceTest {
 
         service.runAuditCycle();
 
-        assertEquals(failedTask.getId().toString(), savedCaptor.getValue().getPayload().path("recoversFailedTaskId").asText());
+        assertEquals(failedTask.getId(), savedCaptor.getValue().getId());
+        assertEquals(TaskStatus.queued, savedCaptor.getValue().getStatus());
+        assertEquals(2, savedCaptor.getValue().getPayload().path(OpsAuditorService.ATTEMPT_NUMBER_KEY).asInt());
     }
 
     /**
@@ -389,7 +393,9 @@ class OpsAuditorServiceTest {
 
         service.runAuditCycle();
 
-        assertEquals(failedTask.getId().toString(), savedCaptor.getValue().getPayload().path("recoversFailedTaskId").asText());
+        assertEquals(failedTask.getId(), savedCaptor.getValue().getId());
+        assertEquals(TaskStatus.queued, savedCaptor.getValue().getStatus());
+        assertEquals(2, savedCaptor.getValue().getPayload().path(OpsAuditorService.ATTEMPT_NUMBER_KEY).asInt());
     }
 
     @Test
@@ -659,11 +665,9 @@ class OpsAuditorServiceTest {
         service.runAuditCycle();
 
         TaskEntity saved = savedCaptor.getValue();
-        assertEquals("Recovery: Data Schema (3e433e12-4567-89ab-cdef-0123456789ab)", saved.getTitle());
-        assertTrue(saved.getTitle().length() <= OpsAuditorService.MAX_TASK_TITLE_LENGTH);
-        assertTrue(saved.getTitle().startsWith(OpsAuditorService.RECOVERY_TITLE_PREFIX));
-        assertTrue(!saved.getTitle().substring(OpsAuditorService.RECOVERY_TITLE_PREFIX.length())
-                .toLowerCase().startsWith("recovery:"));
+        assertEquals(failedTask.getId(), saved.getId(), "Pass 1: in-place retry keeps original UUID without spawning a new Recovery clone");
+        assertEquals(TaskStatus.queued, saved.getStatus());
+        assertEquals(2, saved.getPayload().path(OpsAuditorService.ATTEMPT_NUMBER_KEY).asInt());
     }
 
     @Test
@@ -704,7 +708,7 @@ class OpsAuditorServiceTest {
     }
 
     @Test
-    void threeConsecutiveRecoveriesYieldThreeDistinctFlywayVersionsAndOneOpenPr() {
+    void maxTwoAttemptsInPlaceThenBlockedEscalationWithZeroNewTaskUuids() {
         setUp();
         ProjectEntity project = project();
         UUID featureId = UUID.randomUUID();
@@ -713,74 +717,51 @@ class OpsAuditorServiceTest {
         var ghPrService = mock(com.eneik.production.services.github.GitHubPullRequestService.class);
         service.setGitHubPullRequestService(ghPrService);
 
-        java.util.Set<String> openPrBranches = new java.util.LinkedHashSet<>();
-        java.util.List<String> versions = new java.util.ArrayList<>();
+        java.util.List<UUID> escalatedTaskIds = new java.util.ArrayList<>();
+        service.setEscalationNotifier((proj, t, attempts, reason) -> escalatedTaskIds.add(t.getId()));
+
         java.util.regex.Pattern flywayPattern = java.util.regex.Pattern.compile("use exactly (V\\d+)\\.");
 
-        TaskEntity current = new TaskEntity();
-        current.setId(UUID.randomUUID());
-        current.setProject(project);
-        current.setStatus(TaskStatus.failed);
-        current.setRole(failedRole);
-        current.setFeatureId(featureId);
-        current.setTitle("Data Schema");
-        current.setDescription(
+        UUID originalUuid = UUID.randomUUID();
+        TaskEntity task = new TaskEntity();
+        task.setId(originalUuid);
+        task.setProject(project);
+        task.setStatus(TaskStatus.failed);
+        task.setRole(failedRole);
+        task.setFeatureId(featureId);
+        task.setTitle("Data Schema");
+        task.setDescription(
                 "MANDATORY Flyway version (old): IF this task ends up needing a migration, use exactly V20261101000000001. Do NOT scan the migration directory and pick your own number.\n\n"
                         + "Actual feature brief: create users table.");
-        openPrBranches.add("worker/" + current.getId());
 
         when(settingsService.effectiveBoolean("ops_auditor_enabled")).thenReturn(true);
         when(projectRepository.findAll()).thenReturn(List.of(project));
         when(wishlistRepository.findByProjectId(project.getId())).thenReturn(List.of());
         when(readinessService.isAuxiliaryTask(any())).thenReturn(false);
         when(readinessService.isDependencySatisfied(any())).thenReturn(false);
-        when(ghPrService.closeOpenPullRequestsForTask(any(), any(), any(), anyString())).thenAnswer(inv -> {
-            TaskEntity closedTask = inv.getArgument(1);
-            openPrBranches.remove("worker/" + closedTask.getId());
-            return 1;
-        });
+        when(taskRepository.findById(originalUuid)).thenReturn(java.util.Optional.of(task));
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenAnswer(inv -> List.of(task));
+        when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> inv.getArgument(0));
 
-        java.util.List<TaskEntity> history = new java.util.ArrayList<>();
-        history.add(current);
+        // Cycle 1: Attempt #1 failed -> re-queued in-place as Attempt #2 (same UUID, fresh Flyway version, NO "Recovery:" prefix)
+        var decision1 = new OpsAuditorService.AuditorDecision("createTargetedRecoveryTask", originalUuid.toString(), "retry attempt 2");
+        assertTrue(service.createTargetedRecoveryTask(project, decision1));
+        assertEquals(originalUuid, task.getId());
+        assertEquals("Data Schema", task.getTitle());
+        assertEquals(TaskStatus.queued, task.getStatus());
+        assertEquals(2, task.getPayload().path(OpsAuditorService.ATTEMPT_NUMBER_KEY).asInt());
+        assertTrue(!task.getDescription().contains("V20261101000000001"), "Inherited Flyway version must be stripped");
+        assertTrue(flywayPattern.matcher(task.getDescription()).find(), "Fresh Flyway version must be injected");
+        assertTrue(escalatedTaskIds.isEmpty());
 
-        for (int attempt = 1; attempt <= 3; attempt++) {
-            TaskEntity failedTarget = current;
-            when(taskRepository.findById(failedTarget.getId())).thenReturn(java.util.Optional.of(failedTarget));
-            when(taskRepository.findByProjectIdOrderByCreatedAtDesc(project.getId())).thenReturn(List.copyOf(history));
-            when(mlPredictionServiceClient.chatCritical(anyString(), anyString())).thenReturn("""
-                    {"decisions": [{"tool": "createTargetedRecoveryTask", "args": {"subjectId": "%s", "reasoning": "attempt %d"}}]}
-                    """.formatted(failedTarget.getId(), attempt));
-            when(taskRepository.save(any(TaskEntity.class))).thenAnswer(inv -> {
-                TaskEntity saved = inv.getArgument(0);
-                if (saved.getId() == null) {
-                    saved.setId(UUID.randomUUID());
-                }
-                return saved;
-            });
-
-            service.runAuditCycle();
-
-            ArgumentCaptor<TaskEntity> captor = ArgumentCaptor.forClass(TaskEntity.class);
-            verify(taskRepository, org.mockito.Mockito.times(attempt)).save(captor.capture());
-            TaskEntity recovery = captor.getValue();
-
-            String desc = recovery.getDescription();
-            assertTrue(!desc.contains("V20261101000000001"), "Inherited Flyway version must be stripped");
-            java.util.regex.Matcher m = flywayPattern.matcher(desc);
-            assertTrue(m.find(), "Recovery must contain a fresh MANDATORY Flyway version");
-            versions.add(m.group(1));
-            assertTrue(!m.find(), "Recovery must contain exactly one MANDATORY Flyway version block");
-
-            openPrBranches.add("worker/" + recovery.getId());
-            assertEquals(1, openPrBranches.size(), "Exactly 1 open PR must remain after recovery #" + attempt);
-
-            recovery.setStatus(TaskStatus.failed);
-            history.add(recovery);
-            current = recovery;
-        }
-
-        assertEquals(3, new java.util.HashSet<>(versions).size(),
-                "3 consecutive recoveries must reserve 3 distinct Flyway versions, got: " + versions);
+        // Cycle 2: Attempt #2 also failed -> HARD STOP: blocked_escalation + Sovereign Ops notification, 0 new UUIDs
+        task.initializeStatus(TaskStatus.failed);
+        var decision2 = new OpsAuditorService.AuditorDecision("createTargetedRecoveryTask", originalUuid.toString(), "still failing after attempt 2");
+        assertTrue(!service.createTargetedRecoveryTask(project, decision2));
+        assertEquals(originalUuid, task.getId());
+        assertEquals(TaskStatus.blocked, task.getStatus());
+        assertEquals(OpsAuditorService.BLOCKED_ESCALATION_VALUE, task.getPayload().path(OpsAuditorService.ESCALATION_STATE_KEY).asText());
+        assertEquals(List.of(originalUuid), escalatedTaskIds);
     }
 
     @Test

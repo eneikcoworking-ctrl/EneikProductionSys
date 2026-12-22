@@ -233,6 +233,24 @@ class OperationalPolicyServiceTest {
         assertFalse(service.authorize(frozen, OperationalAction.MERGE_PR).allowed());
     }
 
+    @Test
+    void blockedByMainCiEnforcesIronJidokaStoppingFeatureWorkAndAudits() {
+        FlowCoreDto redMain = core("BLOCKED_BY_MAIN_CI", "active", 3, 1, 1, 2, 0);
+
+        // New compilations, audits, frontier recoveries, revivals, reviews must stop at 0 tokens
+        assertFalse(service.authorize(redMain, OperationalAction.ORCHESTRATE).allowed());
+        assertFalse(service.authorize(redMain, OperationalAction.CHECK_COVERAGE_AUDITS).allowed());
+        assertFalse(service.authorize(redMain, OperationalAction.RUN_PROJECT_AUDIT_PIPELINE).allowed());
+        assertFalse(service.authorize(redMain, OperationalAction.JUDGE_DELIVERED_WORK).allowed());
+        assertFalse(service.authorize(redMain, OperationalAction.REVIVE_FAILED_TASK).allowed());
+        assertFalse(service.authorize(redMain, OperationalAction.DISPATCH_REVIEW_TASKS).allowed());
+
+        // Recovery observation & MAIN_CI_RECOVERY dispatch/merge path remain open
+        assertTrue(service.authorize(redMain, OperationalAction.SYNC_GITHUB).allowed());
+        assertTrue(service.authorize(redMain, OperationalAction.CHECK_LAUNCHABILITY).allowed());
+        assertTrue(service.authorize(redMain, OperationalAction.DISPATCH_QUEUED_TASKS).allowed());
+    }
+
     private FlowCoreDto core(String state,
                              String projectStatus,
                              long queuedTasks,

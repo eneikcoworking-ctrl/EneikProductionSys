@@ -1139,7 +1139,16 @@ class ContinuousOrchestrationServiceTest {
         when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
                 .thenReturn(List.of());
 
-        // When: check autopoiesis need
+        // Pass 1 Operator directive (2026-12-22): Perpetual Autopoiesis is DISABLED by default (strict Operator Pull)
+        assertFalse(service.isPerpetualAutopoiesisEvolutionNeeded(project, flowSnapshot));
+        ContinuousOrchestrationService.AutopoiesisEvolutionResult disabledResult =
+                service.triggerPerpetualAutopoiesisEvolution(project, flowSnapshot);
+        assertFalse(disabledResult.evolutionTriggered());
+        assertEquals("NOT_NEEDED", disabledResult.status());
+        verify(wishlistRepository, never()).save(any(WishlistEntity.class));
+
+        // When explicitly enabled via configuration flag, evolution remains deduplicated
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "perpetualAutopoiesisEnabled", true);
         assertTrue(service.isPerpetualAutopoiesisEvolutionNeeded(project, flowSnapshot));
         ContinuousOrchestrationService.AutopoiesisEvolutionResult result = service.triggerPerpetualAutopoiesisEvolution(project, flowSnapshot);
 
@@ -1373,6 +1382,7 @@ class ContinuousOrchestrationServiceTest {
         when(wishlistRepository.findByProjectIdAndSourceAndStatusIn(eq(project.getId()), eq(WishlistSource.self_falsification), any()))
                 .thenReturn(List.of(refusedPending, deadConverted));
 
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "perpetualAutopoiesisEnabled", true);
         ContinuousOrchestrationService.AutopoiesisEvolutionResult triggered =
                 service.triggerPerpetualAutopoiesisEvolution(project, mock(FlowCoreDto.class));
         assertEquals("TRIGGERED", triggered.status());

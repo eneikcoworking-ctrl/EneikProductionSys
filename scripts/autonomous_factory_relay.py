@@ -15,6 +15,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eneik_budget_guard as budget_guard
 import eneik_model_escalation as model_escalation
 
+# 2026-12-22 Pass 1 Operator Directive:
+# 3-role relay (L1 <-> L2 <-> Aesthetic) is permanently DECOMMISSIONED (0 background token burn).
+# Deadlocks after 2 worker attempts escalate directly to Sovereign Ops (/api/factory/escalation).
+RELAY_DECOMMISSIONED = True
+RELAY_DECOMMISSION_REASON = (
+    "3-role factory relay (L1<->L2<->Aesthetic) decommissioned by Operator directive (Pass 1, 2026-12-22). "
+    "Deadlocks after 2 attempts escalate directly to Sovereign Ops (/api/factory/escalation)."
+)
+
 REPO_DIR = "/opt/EneikProductionSys"
 MECHANISMS_FILE = os.path.join(REPO_DIR, "docs", "FACTORY_MECHANISMS.md")
 MANAGER_STATE_FILE = os.path.join(REPO_DIR, "docs", "reports", "MANAGER_STATE.md")
@@ -1002,6 +1011,9 @@ def execute_relay_round():
 
 
 def main():
+    if RELAY_DECOMMISSIONED:
+        log(f"DECOMMISSIONED: {RELAY_DECOMMISSION_REASON}")
+        return
     log("Запуск автономного демона фабрики Eneik (Dennettian Homeostatic Relay 24/7)...")
     while True:
         try:

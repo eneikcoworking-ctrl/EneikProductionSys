@@ -81,7 +81,7 @@ class LocalAgyCliClientTest {
         assertTrue(executedCommand.get().contains("sudo"));
         assertTrue(executedCommand.get().contains("remotecli3"));
         assertTrue(executedCommand.get().contains("--model"));
-        assertTrue(executedCommand.get().contains("gemini-3.8-flash-medium"));
+        assertTrue(executedCommand.get().contains("Gemini 4 Neon (Medium)"));
     }
 
     @Test
@@ -260,6 +260,63 @@ class LocalAgyCliClientTest {
             assertEquals("backup-ok", res.stdout());
             assertEquals(1, backupHits.get(), "Backup bridge endpoint must serve request on primary connect failure");
         } finally {
+            backupServer.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("Pass 1: callHostBridge forwards model, attempt, escalate, taskId and does NOT failover on HTTP 503/429")
+    void pass1_bridgeForwardsAttemptAndSuppressesFailoverOnPolicyRejection() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger primaryHits = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger backupHits = new java.util.concurrent.atomic.AtomicInteger(0);
+        AtomicReference<String> capturedBody = new AtomicReference<>();
+
+        com.sun.net.httpserver.HttpServer primaryServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        primaryServer.createContext("/execute-agy", exchange -> {
+            primaryHits.incrementAndGet();
+            capturedBody.set(new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+            byte[] body = "{\"exitCode\":1,\"stderr\":\"Factory auto-paused by Quota Governor\",\"provider\":\"quota_governor_paused\"}"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(503, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        primaryServer.start();
+
+        com.sun.net.httpserver.HttpServer backupServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        backupServer.createContext("/execute-agy", exchange -> {
+            backupHits.incrementAndGet();
+            byte[] body = "{\"exitCode\":0,\"stdout\":\"should-not-hit\",\"stderr\":\"\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        backupServer.start();
+
+        try {
+            String primaryUrl = "http://127.0.0.1:" + primaryServer.getAddress().getPort() + "/execute-agy";
+            String backupUrl = "http://127.0.0.1:" + backupServer.getAddress().getPort() + "/execute-agy";
+            client.configureBridgeForTesting(
+                    java.util.List.of(primaryUrl, backupUrl),
+                    java.time.Duration.ofSeconds(2),
+                    java.time.Duration.ofSeconds(5)
+            );
+
+            assertThrows(java.io.IOException.class, () ->
+                    client.callHostBridge("remotecli3", "Gemini 4 Neon (High)", "prompt", 180, 2, "task-999")
+            );
+            assertEquals(1, primaryHits.get());
+            assertEquals(0, backupHits.get(), "HTTP 503 policy rejection must NOT fail over to backup IPs");
+            String sent = capturedBody.get();
+            assertNotNull(sent);
+            assertTrue(sent.contains("\"attempt\":2"));
+            assertTrue(sent.contains("\"escalate\":true"));
+            assertTrue(sent.contains("\"taskId\":\"task-999\""));
+            assertTrue(sent.contains("Gemini 4 Neon (High)"));
+        } finally {
+            primaryServer.stop(0);
             backupServer.stop(0);
         }
     }

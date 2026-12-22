@@ -23,6 +23,13 @@ public class OperationalPolicyService {
             "FROZEN", "PROJECT_NOT_ACTIVE", "ACCEPTED", "ARCHIVED",
             "GITHUB_RATE_LIMITED", "BLOCKED_BY_DUPLICATE_CONTENT");
 
+    /**
+     * Jidoka (TPS / Lean): when main branch CI is red (`BLOCKED_BY_MAIN_CI`), all non-recovery
+     * feature work, audits, and non-recovery revivals stop immediately (0 tokens wasted on a broken baseline).
+     * Only MAIN_CI_RECOVERY dispatch (1 slot) and merge of the green recovery PR remain open.
+     */
+    static final String BLOCKED_BY_MAIN_CI = "BLOCKED_BY_MAIN_CI";
+
     private final OperationalFlowCoreService flowCoreService;
     private final com.eneik.production.services.verdict.VerdictGate verdictGate;
 
@@ -175,14 +182,18 @@ public class OperationalPolicyService {
             // a merged task, an unsatisfied dependency, or a prior resume (bounded at one), and moves the
             // status by compare-and-set. Authorizing it more often cannot produce double work.
             case RECOVER_FAILED_FRONTIER -> activeProject && snapshot.counts().failedTasksRecoveryCanResume() > 0
-                    && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState());
+                    && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState())
+                    && !BLOCKED_BY_MAIN_CI.equals(snapshot.currentState());
             case DISPATCH_QUEUED_TASKS -> activeProject && snapshot.counts().queuedTasks() > 0
                     && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState());
             case DISPATCH_REVIEW_TASKS -> activeProject
                     && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState())
+                    && !BLOCKED_BY_MAIN_CI.equals(snapshot.currentState())
                     && (snapshot.counts().reviewTasks() > 0 || snapshot.evidence().openReviews() > 0);
-            case CHECK_COVERAGE_AUDITS, RUN_PROJECT_AUDIT_PIPELINE, CHECK_LAUNCHABILITY,
-                    JUDGE_DELIVERED_WORK -> activeProject
+            case CHECK_COVERAGE_AUDITS, RUN_PROJECT_AUDIT_PIPELINE, JUDGE_DELIVERED_WORK -> activeProject
+                    && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState())
+                    && !BLOCKED_BY_MAIN_CI.equals(snapshot.currentState());
+            case CHECK_LAUNCHABILITY -> activeProject
                     && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState());
             // Deliberately narrower than hardBlocked (2026-07-31, same shape as DISPATCH_QUEUED_TASKS
             // above): confirmed live, PR#13 (task 529e5252) was already approved by review with no
@@ -213,7 +224,8 @@ public class OperationalPolicyService {
             // specific already-dead task carries no dependency on an unrelated task/review/stall elsewhere
             // in the project - only genuinely global conditions should stop it.
             case REVIVE_FAILED_TASK -> activeProject
-                    && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState());
+                    && !GLOBALLY_BLOCKING_STATES.contains(snapshot.currentState())
+                    && !BLOCKED_BY_MAIN_CI.equals(snapshot.currentState());
             // Same narrowing reasoning as REVIVE_FAILED_TASK/MERGE_PR (2026-08-03): resolving one specific
             // already-dead-ended task's orphaned PR carries no dependency on an unrelated task/review/stall
             // elsewhere in the project - only genuinely global conditions should stop it.
@@ -324,6 +336,10 @@ public class OperationalPolicyService {
         }
         return switch (action) {
             case NUDGE_SESSION, BOOST_PRIORITY -> isHardBlocked(state);
+            case ORCHESTRATE -> isTerminal(state) || deniesCompilation(state);
+            case RECOVER_FAILED_FRONTIER, DISPATCH_REVIEW_TASKS, CHECK_COVERAGE_AUDITS,
+                    RUN_PROJECT_AUDIT_PIPELINE, JUDGE_DELIVERED_WORK, REVIVE_FAILED_TASK ->
+                    GLOBALLY_BLOCKING_STATES.contains(state) || BLOCKED_BY_MAIN_CI.equals(state);
             case SYNC_GITHUB -> "GITHUB_RATE_LIMITED".equals(state);
             case COLLAPSE_DUPLICATE_TASK -> Set.of("FROZEN", "PROJECT_NOT_ACTIVE", "ACCEPTED", "ARCHIVED",
                     "GITHUB_RATE_LIMITED").contains(state);
@@ -388,7 +404,7 @@ public class OperationalPolicyService {
         // against it is identical, but it has not been observed denying, and changing what has not been
         // measured is how a repair becomes a guess.
         return Set.of("BLOCKED_BY_DUPLICATE_CONTENT", "GITHUB_RATE_LIMITED",
-                "BLOCKED_BY_FAILED_FRONTIER").contains(state);
+                "BLOCKED_BY_FAILED_FRONTIER", BLOCKED_BY_MAIN_CI).contains(state);
     }
 
     private static boolean isHardBlocked(String state) {

@@ -155,4 +155,35 @@ class TocOptimizerTest {
         assertThat(TocOptimizer.computeRecommendation(false, "BOTTLENECK", 3, 15))
                 .isEqualTo("System flow optimal. Primary constraint: 'BOTTLENECK'.");
     }
+
+    @Test
+    @DisplayName("Pass 1 TOC dimensional consistency: daily account quota must NEVER inflate instantaneous WIP buffer")
+    void accountDailyCapacityDoesNotInflateInstantaneousWipBuffer() {
+        com.eneik.production.repositories.AccountRepository accountRepo =
+                org.mockito.Mockito.mock(com.eneik.production.repositories.AccountRepository.class);
+        java.util.List<com.eneik.production.models.persistence.AccountEntity> accounts = new java.util.ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            var acc = new com.eneik.production.models.persistence.AccountEntity();
+            acc.setEnabled(true);
+            acc.setStatus(com.eneik.production.models.persistence.AccountStatus.idle);
+            acc.setEstimatedDailyCapacity(15); // 10 * 15 = 150 tasks/day (NOT instantaneous WIP!)
+            accounts.add(acc);
+        }
+        org.mockito.Mockito.when(accountRepo.findAll()).thenReturn(accounts);
+        optimizer.setAccountRepository(accountRepo);
+
+        TocNode dispatch = graph.getOrCreateNode("DISPATCH_PROCESSING");
+        TocNode orchestrate = graph.getOrCreateNode("ORCHESTRATION_PROCESSING");
+        orchestrate.recordExecution(100_000_000L, true);
+        dispatch.recordExecution(500_000_000L, true);
+        dispatch.incrementInFlight();
+        dispatch.incrementInFlight();
+        dispatch.incrementInFlight(); // 3 concurrent in-flight tasks
+
+        DbrStatus status = optimizer.evaluateConstraintsAndDbr();
+
+        assertThat(status.maxBufferCapacity()).isEqualTo(TocOptimizer.MAX_DERIVED_WIP_BUFFER_CAPACITY);
+        assertThat(status.ropeThrottlingActive()).isTrue();
+        assertThat(optimizer.shouldAdmit("NORMAL_WORKFLOW", 30)).isFalse();
+    }
 }

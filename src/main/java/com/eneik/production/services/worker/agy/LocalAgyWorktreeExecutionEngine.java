@@ -152,23 +152,33 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                     ? workerContextAssembler.assemble(task, mode)
                     : "";
 
-            // Multiple Drafts loop (up to 2 attempts, up to 4 if Dynamic Scope Expansion triggers)
+            // Multiple Drafts loop (strictly capped at 2 attempts; attempt #2 escalates model one rung)
             String reflectionFeedback = null;
             boolean success = false;
             String pullRequestUrl = null;
             int maxAttempts = 2;
+            int baseTaskAttempt = LocalAgyCliClient.resolveTaskAttempt(task);
 
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-                log.info("Task {}: Generating draft #{} via Local agy CLI...", taskId, attempt);
+                int effectiveAttempt = Math.max(attempt, baseTaskAttempt);
+                if (task != null) {
+                    com.fasterxml.jackson.databind.node.ObjectNode payloadNode =
+                            (task.getPayload() instanceof com.fasterxml.jackson.databind.node.ObjectNode existing)
+                                    ? existing
+                                    : new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode();
+                    payloadNode.put("attempt_number", effectiveAttempt);
+                    task.setPayload(payloadNode);
+                }
+                log.info("Task {}: Generating draft #{} (effectiveAttempt={}) via Local agy CLI...", taskId, attempt, effectiveAttempt);
 
                 DeepSeekResponse response = (workerDoctrineContext != null && !workerDoctrineContext.isBlank())
                         ? agyClient.generateSolution(task, scopedFilesContent, account, reflectionFeedback, workerDoctrineContext)
                         : agyClient.generateSolution(task, scopedFilesContent, account, reflectionFeedback);
 
-                // Dennett Dynamic Scope Expansion on SCOPE_INSUFFICIENT
+                // Dennett Dynamic Scope Expansion on SCOPE_INSUFFICIENT (within strict 2-attempt ceiling)
                 if (response.scopeStatus() == ScopeStatus.SCOPE_INSUFFICIENT) {
                     java.util.List<String> safeMissing = filterSafeDynamicScopePaths(response.missingFiles(), repoFiles);
-                    if (!safeMissing.isEmpty() && maxAttempts < 4) {
+                    if (!safeMissing.isEmpty() && attempt < maxAttempts) {
                         log.info("Task {}: Dennett Dynamic Scope Expansion adding {} to scope within worktree", taskId, safeMissing);
                         for (String m : safeMissing) {
                             if (!declaredScope.contains(m)) {
@@ -188,7 +198,6 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                         reflectionFeedback = "Dynamic Scope Expansion (Dennett): The requested files " + safeMissing
                                 + " are now permitted in your scope and loaded above (if they exist in the repository). "
                                 + "Do NOT return SCOPE_INSUFFICIENT again. Output scope_status=SUFFICIENT with the complete file changes.";
-                        maxAttempts = 4;
                         continue;
                     }
                     log.warn("Task {}: Local agy returned SCOPE_INSUFFICIENT. Missing files: {}",

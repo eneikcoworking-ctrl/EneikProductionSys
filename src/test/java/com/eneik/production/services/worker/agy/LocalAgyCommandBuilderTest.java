@@ -13,18 +13,24 @@ class LocalAgyCommandBuilderTest {
     private final LocalAgyCommandBuilder builder = new LocalAgyCommandBuilder();
 
     @Test
-    @DisplayName("Cynefin Model Routing: 'complex' maps to Gemini 4 Neon (Medium); 'clear' and 'complicated' map to Gemini 4 Hydrogen (Medium)")
+    @DisplayName("Cynefin Model Routing (Pass 1): Hydrogen banned; clear->Neon(M), complicated->Neon(H), complex/chaotic->Carbon(M) with attempt escalation")
     void testCynefinRouting() {
-        assertEquals("Gemini 4 Neon (Medium)", builder.resolveModel("complex"));
-        assertEquals("Gemini 4 Neon (Medium)", builder.resolveModel("COMPLEX"));
-        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel("clear"));
-        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel("complicated"));
-        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel("simple"));
-        assertEquals("Gemini 4 Hydrogen (Medium)", builder.resolveModel(null));
+        assertEquals("Gemini 4 Carbon (Medium)", builder.resolveModel("complex"));
+        assertEquals("Gemini 4 Carbon (Medium)", builder.resolveModel("COMPLEX"));
+        assertEquals("Gemini 4 Carbon (Medium)", builder.resolveModel("chaotic"));
+        assertEquals("Gemini 4 Neon (High)", builder.resolveModel("complicated"));
+        assertEquals("Gemini 4 Neon (Medium)", builder.resolveModel("clear"));
+        assertEquals("Gemini 4 Neon (Medium)", builder.resolveModel("simple"));
+        assertEquals("Gemini 4 Neon (Medium)", builder.resolveModel(null));
+
+        // Attempt 2 auto-escalation
+        assertEquals("Gemini 4 Neon (High)", builder.resolveModel("clear", 2));
+        assertEquals("Gemini 4 Carbon (Medium)", builder.resolveModel("complicated", 2));
+        assertEquals("Gemini 4 Carbon (High)", builder.resolveModel("complex", 2));
     }
 
     @Test
-    @DisplayName("Command generation for remotecli3 includes sudo -n -u remotecli3 and flags")
+    @DisplayName("Command generation for remotecli3 includes sudo -n -u remotecli3 and Neon/Carbon model")
     void testRemotecli3CommandGeneration() {
         List<String> cmd = builder.buildCommand("remotecli3", "complicated", "Refactor backend service");
 
@@ -34,7 +40,7 @@ class LocalAgyCommandBuilderTest {
         assertEquals("remotecli3", cmd.get(3));
         assertEquals("/home/remotecli3/.local/bin/agy", cmd.get(4));
         assertTrue(cmd.contains("--model"));
-        assertTrue(cmd.contains("Gemini 4 Hydrogen (Medium)"));
+        assertTrue(cmd.contains("Gemini 4 Neon (High)"));
         assertTrue(cmd.contains("--dangerously-skip-permissions"));
         assertTrue(cmd.contains("-p"));
         assertTrue(cmd.contains("Refactor backend service"));
@@ -47,7 +53,7 @@ class LocalAgyCommandBuilderTest {
 
         assertEquals("/usr/local/bin/agy", cmd.get(0));
         assertTrue(cmd.contains("--model"));
-        assertTrue(cmd.contains("Gemini 4 Neon (Medium)"));
+        assertTrue(cmd.contains("Gemini 4 Carbon (Medium)"));
         assertTrue(cmd.contains("--dangerously-skip-permissions"));
         assertTrue(cmd.contains("-p"));
         assertTrue(cmd.contains("Architectural redesign"));

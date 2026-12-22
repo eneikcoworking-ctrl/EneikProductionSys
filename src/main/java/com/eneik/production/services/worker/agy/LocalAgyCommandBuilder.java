@@ -13,22 +13,41 @@ import java.util.List;
 @Component
 public class LocalAgyCommandBuilder {
 
-    public static final String DEFAULT_FLASH_MODEL = "Gemini 4 Hydrogen (Medium)";
-    public static final String DEFAULT_PRO_MODEL = "Gemini 4 Neon (Medium)";
+    // Pass 1 Operator directive (2026-12-22): Hydrogen Low/Medium banned for Factory code & architecture.
+    public static final String DEFAULT_FLASH_MODEL = "Gemini 4 Neon (Medium)";
+    public static final String DEFAULT_PRO_MODEL = "Gemini 4 Neon (High)";
+    public static final String DEFAULT_COMPLEX_MODEL = "Gemini 4 Carbon (Medium)";
+    public static final String DEFAULT_ESCALATED_COMPLEX_MODEL = "Gemini 4 Carbon (High)";
     public static final String DEFAULT_REMOTECLI3_BIN = "/home/remotecli3/.local/bin/agy";
     public static final String DEFAULT_ROOT_BIN = "/usr/local/bin/agy";
     public static final int DEFAULT_TIMEOUT_SECONDS = 180;
 
     /**
-     * Resolves the appropriate model name according to Dave Snowden's Cynefin framework:
-     * - 'complex' -> Gemini 4 Neon (Medium)
-     * - 'clear', 'simple', 'complicated', or default -> Gemini 4 Hydrogen (Medium)
+     * Resolves the appropriate model name according to Dave Snowden's Cynefin framework (attempt #1):
+     * - 'complex' / 'chaotic' -> Gemini 4 Carbon (Medium)
+     * - 'complicated' -> Gemini 4 Neon (High)
+     * - 'clear', 'simple', or default -> Gemini 4 Neon (Medium)
+     * Hydrogen Low/Medium are strictly banned for code/architecture.
      */
     public String resolveModel(String cynefinDomain) {
-        if ("complex".equalsIgnoreCase(cynefinDomain)) {
-            return DEFAULT_PRO_MODEL;
+        return resolveModel(cynefinDomain, 1);
+    }
+
+    /**
+     * Resolves the model with automatic one-rung escalation on attempt >= 2:
+     * - 'complex' / 'chaotic': Carbon (Medium) -> Carbon (High)
+     * - 'complicated': Neon (High) -> Carbon (Medium)
+     * - 'clear' / 'simple' / default: Neon (Medium) -> Neon (High)
+     */
+    public String resolveModel(String cynefinDomain, int attempt) {
+        boolean escalate = attempt >= 2;
+        if ("complex".equalsIgnoreCase(cynefinDomain) || "chaotic".equalsIgnoreCase(cynefinDomain)) {
+            return escalate ? DEFAULT_ESCALATED_COMPLEX_MODEL : DEFAULT_COMPLEX_MODEL;
         }
-        return DEFAULT_FLASH_MODEL;
+        if ("complicated".equalsIgnoreCase(cynefinDomain)) {
+            return escalate ? DEFAULT_COMPLEX_MODEL : DEFAULT_PRO_MODEL;
+        }
+        return escalate ? DEFAULT_PRO_MODEL : DEFAULT_FLASH_MODEL;
     }
 
     /**
