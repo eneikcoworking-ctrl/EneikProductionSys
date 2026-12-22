@@ -228,14 +228,46 @@ public class LocalVerificationRunner {
             return List.of("npm", "test", "--", "--run");
         }
 
-        if (Files.exists(worktreePath.resolve("requirements.txt"))
-                || Files.exists(worktreePath.resolve("pytest.ini"))
-                || Files.exists(worktreePath.resolve("pyproject.toml"))) {
+        if (hasPythonProjectFiles(worktreePath)) {
             return List.of("pytest", "-q");
         }
 
         // Generic fallback check
         return List.of("mvn", "test");
+    }
+
+    /**
+     * Pass 5 (live calibration fix): Detects Python worktrees even when a task only writes stdlib
+     * Python + tests (e.g. sqlite3) without a root requirements.txt / pyproject.toml yet, preventing
+     * false fallback to `mvn test` on non-Java repos.
+     */
+    static boolean hasPythonProjectFiles(Path worktreePath) {
+        if (worktreePath == null || !Files.isDirectory(worktreePath)) {
+            return false;
+        }
+        if (Files.exists(worktreePath.resolve("requirements.txt"))
+                || Files.exists(worktreePath.resolve("pytest.ini"))
+                || Files.exists(worktreePath.resolve("pyproject.toml"))) {
+            return true;
+        }
+        try (var stream = Files.walk(worktreePath, 4)) {
+            return stream.anyMatch(p -> {
+                if (!Files.isRegularFile(p)) {
+                    return false;
+                }
+                Path rel = worktreePath.relativize(p);
+                for (Path part : rel) {
+                    String seg = part.toString();
+                    if (".git".equals(seg) || ".eneik".equals(seg) || "node_modules".equals(seg)
+                            || "target".equals(seg) || ".venv".equals(seg) || "__pycache__".equals(seg)) {
+                        return false;
+                    }
+                }
+                return p.getFileName().toString().endsWith(".py");
+            });
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**
@@ -262,9 +294,7 @@ public class LocalVerificationRunner {
             if (Files.exists(worktreePath.resolve("package.json"))) {
                 return "node:20-alpine";
             }
-            if (Files.exists(worktreePath.resolve("requirements.txt"))
-                    || Files.exists(worktreePath.resolve("pytest.ini"))
-                    || Files.exists(worktreePath.resolve("pyproject.toml"))) {
+            if (hasPythonProjectFiles(worktreePath)) {
                 return "python:3.12-slim";
             }
         }

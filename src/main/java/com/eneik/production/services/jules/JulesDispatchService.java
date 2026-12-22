@@ -2530,8 +2530,8 @@ public class JulesDispatchService {
     // tick; 2.5 seconds later the review sweep committed. Charter invariant 11 - lock granularity must
     // match causal dependency, and a diff fetch for another project depends on nothing this lock protects.
     @Scheduled(
-            fixedRateString = "${pr-review.batch-rate-ms:900000}",
-            initialDelayString = "${pr-review.batch-initial-delay-ms:60000}")
+            fixedRateString = "${pr-review.batch-rate-ms:60000}",
+            initialDelayString = "${pr-review.batch-initial-delay-ms:30000}")
     public void processPendingReviewBatch() {
         List<TaskEntity> pending = taskRepository.findByStatus(com.eneik.production.models.persistence.TaskStatus.pending_review);
         if (pending.isEmpty()) {

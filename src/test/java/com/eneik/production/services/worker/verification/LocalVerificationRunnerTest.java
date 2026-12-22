@@ -51,4 +51,25 @@ class LocalVerificationRunnerTest {
         assertEquals(aestheticMasterHtml, Files.readString(staticIndex, StandardCharsets.UTF_8),
                 "LocalVerificationRunner must NEVER overwrite aesthetic-master static/index.html");
     }
+
+    @Test
+    @DisplayName("Pass 5: Stdlib Python worktree without requirements.txt selects pytest + python:3.12-slim instead of Maven")
+    void stdlibPythonWorktreeWithoutRequirementsSelectsPytestAndPythonImage(@TempDir Path worktree) throws Exception {
+        Path appDir = worktree.resolve("app");
+        Path testsDir = worktree.resolve("tests");
+        Files.createDirectories(appDir);
+        Files.createDirectories(testsDir);
+        Files.writeString(appDir.resolve("storage.py"), "import sqlite3\n", StandardCharsets.UTF_8);
+        Files.writeString(testsDir.resolve("test_storage.py"), "def test_ok(): assert True\n", StandardCharsets.UTF_8);
+
+        LocalVerificationRunner runner = new LocalVerificationRunner(new SimulationStubDetector());
+        TaskEntity task = new TaskEntity();
+        task.setId(UUID.randomUUID());
+
+        java.util.List<String> cmd = runner.resolveArbiterCommand(worktree, task);
+        String image = runner.resolveDockerImage(worktree, cmd);
+
+        assertEquals(java.util.List.of("pytest", "-q"), cmd);
+        assertEquals("python:3.12-slim", image);
+    }
 }
