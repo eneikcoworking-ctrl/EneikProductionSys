@@ -262,9 +262,11 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                 try {
                     fileScopeEnforcer.enforce(worktreePath, task);
                 } catch (ExclusionaryReasonViolationException e) {
-                    log.warn("Draft #{} violated Raz deontic scope: {}", attempt, e.getMessage());
-                    reflectionFeedback = "Raz Deontic Gate breach: you modified files outside declared scope: " + e.getViolatingFiles()
-                            + ". Declared scope is: " + e.getDeclaredScope();
+                    log.warn("Draft #{} violated Raz deontic gate: {}", attempt, e.getMessage());
+                    reflectionFeedback = e.getMessage() != null && e.getMessage().contains("READ_ONLY_TEST_LOCK")
+                            ? e.getMessage()
+                            : "Raz Deontic Gate breach: you modified files outside declared scope: " + e.getViolatingFiles()
+                                    + ". Declared scope is: " + e.getDeclaredScope();
                     continue;
                 }
 

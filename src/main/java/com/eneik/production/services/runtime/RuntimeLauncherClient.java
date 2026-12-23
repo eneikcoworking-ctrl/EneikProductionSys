@@ -63,6 +63,9 @@ public class RuntimeLauncherClient {
     public record FetchResult(Integer statusCode, String body, long latencyMs, String error) {
     }
 
+    public record BoundarySmokeResult(boolean passed, long durationMs, int probesRun, int serverErrorCount, String error) {
+    }
+
     public LaunchResult launch(String repoUrl, String ref, String projectSlug) {
         try {
             Map<String, Object> body = Map.of("repo_url", repoUrl, "ref", ref, "project_slug", projectSlug);
@@ -119,6 +122,35 @@ public class RuntimeLauncherClient {
                     (String) response.get("error"));
         } catch (RestClientException e) {
             return new FetchResult(null, null, 0, "runtime-launcher unreachable: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Pass 6.2 (0-token 3s contract fuzz smoke): probes running product endpoints with empty,
+     * malformed, Cyrillic, and boundary payloads to catch uncaught HTTP 5xx crashes.
+     */
+    public BoundarySmokeResult boundarySmoke(String targetBaseUrl, java.util.List<String> paths) {
+        try {
+            java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+            body.put("base_url", targetBaseUrl);
+            if (paths != null && !paths.isEmpty()) {
+                body.put("paths", paths);
+            }
+            body.put("budget_seconds", 3.0);
+            var response = restTemplate.postForObject(baseUrl + "/boundary-smoke", body, Map.class);
+            if (response == null) {
+                return new BoundarySmokeResult(false, 0, 0, 0, "empty response from runtime-launcher");
+            }
+            Object errorsObj = response.get("server_errors");
+            int serverErrCount = errorsObj instanceof java.util.Collection<?> c ? c.size() : 0;
+            return new BoundarySmokeResult(
+                    Boolean.TRUE.equals(response.get("passed")),
+                    ((Number) response.getOrDefault("duration_ms", 0)).longValue(),
+                    ((Number) response.getOrDefault("probes_run", 0)).intValue(),
+                    serverErrCount,
+                    (String) response.get("error"));
+        } catch (RestClientException e) {
+            return new BoundarySmokeResult(false, 0, 0, 0, "runtime-launcher unreachable: " + e.getMessage());
         }
     }
 

@@ -125,3 +125,155 @@ def test_bound_memory_changes_nothing_when_no_limit_is_declared(tmp_path, monkey
 
     assert launcher._bound_memory(compose) == 0
     assert compose.read_text() == original
+
+
+def _start_local_http_server(handler_cls):
+    import threading
+    from http.server import HTTPServer
+
+    server = HTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}"
+
+
+def test_boundary_smoke_passes_on_clean_4xx_and_2xx_under_3s():
+    """Pass 6.2: Boundary HTTP smoke accepts 2xx/4xx responses on empty, malformed, Cyrillic, and
+    boundary-query payloads and stays strictly within the 3-second budget."""
+    import json
+    from http.server import BaseHTTPRequestHandler
+    import launcher
+
+    received = []
+
+    class CleanHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+        def do_GET(self):
+            received.append(("GET", self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            received.append(("POST", self.path, raw.decode("utf-8", errors="replace")))
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b'{"error":"invalid json"}')
+                return
+            if not parsed or parsed.get("value", 0) < 0:
+                self.send_response(422)
+                self.end_headers()
+                self.wfile.write(b'{"error":"validation failed"}')
+                return
+            self.send_response(201)
+            self.end_headers()
+
+    server, base_url = _start_local_http_server(CleanHandler)
+    try:
+        resp = launcher.boundary_smoke(launcher.BoundarySmokeRequest(
+            base_url=base_url,
+            paths=["/measurements"],
+            budget_seconds=3.0,
+        ))
+        assert resp.passed is True
+        assert resp.probes_run == 4
+        assert resp.server_errors == []
+        assert resp.duration_ms < 3000
+        # Confirm Cyrillic UTF-8 payload actually reached the server intact
+        assert any("Тестовый замер" in item[2] for item in received if item[0] == "POST")
+    finally:
+        server.shutdown()
+
+
+def test_boundary_smoke_fails_when_cyrillic_or_malformed_payload_triggers_http_500():
+    """Pass 6.2 falsification: any HTTP 500 on malformed JSON or Cyrillic payload must fail smoke."""
+    from http.server import BaseHTTPRequestHandler
+    import launcher
+
+    class CrashingHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if b"invalid-json" in raw or "Тестовый".encode("utf-8") in raw:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"Internal Server Error: UnicodeEncodeError")
+                return
+            self.send_response(400)
+            self.end_headers()
+
+    server, base_url = _start_local_http_server(CrashingHandler)
+    try:
+        resp = launcher.boundary_smoke(launcher.BoundarySmokeRequest(
+            base_url=base_url,
+            paths=["/api/items"],
+            budget_seconds=3.0,
+        ))
+        assert resp.passed is False
+        assert resp.probes_run == 4
+        assert len(resp.server_errors) == 2
+        assert "BOUNDARY_SMOKE_5XX" in (resp.error or "")
+        assert {e["probe_name"] for e in resp.server_errors} == {"malformed_json_post", "cyrillic_boundary_post"}
+    finally:
+        server.shutdown()
+
+
+def test_healthcheck_with_optional_boundary_smoke_surfaces_5xx_failure():
+    """Pass 6.2: /healthcheck remains backward compatible by default, and surfaces 5xx when
+    run_boundary_smoke=True."""
+    from http.server import BaseHTTPRequestHandler
+    import launcher
+
+    class HealthOkApi500Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"boom")
+
+    server, base_url = _start_local_http_server(HealthOkApi500Handler)
+    try:
+        default_hc = launcher.healthcheck(launcher.HealthCheckRequest(
+            url=f"{base_url}/health",
+            timeout_seconds=1.0,
+        ))
+        assert default_hc.status_code == 200
+        assert default_hc.boundary_smoke_passed is None
+
+        smoke_hc = launcher.healthcheck(launcher.HealthCheckRequest(
+            url=f"{base_url}/health",
+            timeout_seconds=1.0,
+            run_boundary_smoke=True,
+            smoke_paths=["/measurements"],
+        ))
+        assert smoke_hc.status_code == 200
+        assert smoke_hc.boundary_smoke_passed is False
+        assert smoke_hc.boundary_smoke_errors
+        assert "BOUNDARY_SMOKE_5XX" in (smoke_hc.error or "")
+    finally:
+        server.shutdown()
+

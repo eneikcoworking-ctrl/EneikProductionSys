@@ -38,6 +38,8 @@ public class LocalVerificationRunner {
             .build();
 
     private final SimulationStubDetector stubDetector;
+    private final SingleMutantFalsifier singleMutantFalsifier = new SingleMutantFalsifier();
+    private boolean singleMutantCheckEnabled = true;
 
     @Autowired(required = false)
     private com.eneik.production.services.settings.SystemSettingsService settingsService;
@@ -53,6 +55,14 @@ public class LocalVerificationRunner {
 
     public void setSettingsService(com.eneik.production.services.settings.SystemSettingsService settingsService) {
         this.settingsService = settingsService;
+    }
+
+    public void setSingleMutantCheckEnabled(boolean enabled) {
+        this.singleMutantCheckEnabled = enabled;
+    }
+
+    public boolean isSingleMutantCheckEnabled() {
+        return singleMutantCheckEnabled;
     }
 
     private boolean isExternalUiOwned(TaskEntity task) {
@@ -112,6 +122,12 @@ public class LocalVerificationRunner {
                 VerificationResult stubAudit = auditWorktreeAgainstSimulacra(worktreePath, task);
                 if (!stubAudit.passed()) {
                     return stubAudit;
+                }
+                if (singleMutantCheckEnabled) {
+                    VerificationResult mutantGate = runSingleMutantFalsification(worktreePath, task, targetCommand, result);
+                    if (!mutantGate.passed()) {
+                        return mutantGate;
+                    }
                 }
             }
 
@@ -798,6 +814,36 @@ public class LocalVerificationRunner {
             }
         } catch (Exception ignored) {
         }
+    }
+
+    /**
+     * Pass 6.2 (Meta ACH / Popperian Anti-Tautology Gate, D008):
+     * Executes one deterministic reversible micro-mutation on a modified product source file
+     * while holding HOST_VERIFICATION_SEMAPHORE. If the test suite still passes on the mutated
+     * implementation, fails with TAUTOLOGICAL_TEST_SURVIVED_MUTANT before PR / Blind Judge.
+     */
+    VerificationResult runSingleMutantFalsification(Path worktreePath,
+                                                    TaskEntity task,
+                                                    List<String> targetCommand,
+                                                    VerificationResult baselineGreenResult) {
+        SingleMutantFalsifier.MutantCheckOutcome outcome = singleMutantFalsifier.verifyWithSingleMutant(
+                worktreePath,
+                task,
+                () -> executeInIsolatedContainer(worktreePath, targetCommand));
+        if (outcome.status() == SingleMutantFalsifier.MutantStatus.SURVIVED && outcome.plan() != null) {
+            String summary = outcome.plan().summary();
+            String msg = "TAUTOLOGICAL_TEST_SURVIVED_MUTANT (Pass 6.2 Popper D008): "
+                    + "The test suite remained GREEN after injecting a reversible logic mutation into "
+                    + summary + ". Strengthen assertions so tests actually falsify broken product behavior.";
+            return VerificationResult.failureWithCounts(
+                    106,
+                    msg,
+                    "TAUTOLOGICAL_TEST_SURVIVED_MUTANT: " + summary,
+                    baselineGreenResult.testsRun(),
+                    baselineGreenResult.testsPassed(),
+                    baselineGreenResult.testsFailed());
+        }
+        return baselineGreenResult;
     }
 
     /**

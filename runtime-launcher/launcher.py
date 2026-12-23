@@ -30,11 +30,12 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import requests
 import yaml
 from fastapi import FastAPI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 app = FastAPI()
 
@@ -81,11 +82,39 @@ class LaunchResponse(BaseModel):
 class HealthCheckRequest(BaseModel):
     url: str
     timeout_seconds: float = 10.0
+    run_boundary_smoke: bool = False
+    smoke_paths: Optional[list[str]] = None
 
 
 class HealthCheckResponse(BaseModel):
     status_code: Optional[int]
     latency_ms: int
+    error: Optional[str] = None
+    boundary_smoke_passed: Optional[bool] = None
+    boundary_smoke_errors: Optional[list[dict]] = None
+
+
+class BoundarySmokeRequest(BaseModel):
+    base_url: str
+    paths: Optional[list[str]] = None
+    budget_seconds: float = 3.0
+
+
+class BoundarySmokeProbeResult(BaseModel):
+    probe_name: str
+    method: str
+    path: str
+    status_code: Optional[int] = None
+    latency_ms: int
+    error: Optional[str] = None
+
+
+class BoundarySmokeResponse(BaseModel):
+    passed: bool
+    duration_ms: int
+    probes_run: int
+    server_errors: list[dict] = Field(default_factory=list)
+    results: list[BoundarySmokeProbeResult] = Field(default_factory=list)
     error: Optional[str] = None
 
 
@@ -499,6 +528,167 @@ def _normalize_target_url(url: str) -> str:
     return url
 
 
+MAX_BOUNDARY_SMOKE_BUDGET_SECONDS = 3.0
+BOUNDARY_SMOKE_PROBES = (
+    (
+        "empty_json_post",
+        "POST",
+        "",
+        b"{}",
+        {"Content-Type": "application/json"},
+    ),
+    (
+        "malformed_json_post",
+        "POST",
+        "",
+        b"{invalid-json",
+        {"Content-Type": "application/json"},
+    ),
+    (
+        "cyrillic_boundary_post",
+        "POST",
+        "",
+        json.dumps(
+            {"name": "Тестовый замер №1 — «проверка»", "value": -1, "empty": ""},
+            ensure_ascii=False,
+        ).encode("utf-8"),
+        {"Content-Type": "application/json; charset=utf-8"},
+    ),
+    (
+        "boundary_query_get",
+        "GET",
+        "?q=%D0%A2%D0%B5%D1%81%D1%82&limit=-1&offset=999999",
+        None,
+        {},
+    ),
+)
+
+
+def _send_smoke_request(method: str, url: str, fallback_url: str, data: Optional[bytes],
+                        headers: dict, timeout_s: float) -> requests.Response:
+    try:
+        return requests.request(method, url, data=data, headers=headers, timeout=timeout_s)
+    except requests.RequestException:
+        if fallback_url != url:
+            return requests.request(method, fallback_url, data=data, headers=headers, timeout=timeout_s)
+        raise
+
+
+def _run_boundary_smoke(base_url: str,
+                        paths: Optional[list[str]] = None,
+                        budget_seconds: float = MAX_BOUNDARY_SMOKE_BUDGET_SECONDS) -> BoundarySmokeResponse:
+    """Pass 6.2 (0-token contract fuzz smoke, <= 3.0s):
+    Probes endpoints with empty JSON, malformed JSON, Cyrillic/negative UTF-8 JSON, and boundary
+    query params. Any HTTP 2xx/3xx/4xx passes; any HTTP 5xx (or total unreachability) fails."""
+    started = time.monotonic()
+    capped_budget = min(max(float(budget_seconds or MAX_BOUNDARY_SMOKE_BUDGET_SECONDS), 0.2),
+                        MAX_BOUNDARY_SMOKE_BUDGET_SECONDS)
+    deadline = started + capped_budget
+
+    raw_base = (base_url or "").strip().rstrip("/")
+    norm_base = _normalize_target_url(raw_base)
+    cleaned_paths: list[str] = []
+    for p in (paths or ["/"]):
+        if not p or not str(p).strip():
+            continue
+        item = str(p).strip()
+        if not item.startswith("/"):
+            item = "/" + item
+        if item not in cleaned_paths:
+            cleaned_paths.append(item)
+        if len(cleaned_paths) >= 3:
+            break
+    if not cleaned_paths:
+        cleaned_paths = ["/"]
+
+    results: list[BoundarySmokeProbeResult] = []
+    server_errors: list[dict] = []
+    answered_count = 0
+    last_conn_error: Optional[str] = None
+
+    for path in cleaned_paths:
+        for probe_name, method, query_suffix, payload, headers in BOUNDARY_SMOKE_PROBES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                break
+            per_req_timeout = min(1.0, remaining)
+            full_path = f"{path}{query_suffix}"
+            target_url = f"{norm_base}{full_path}"
+            fallback_url = f"{raw_base}{full_path}"
+            probe_started = time.monotonic()
+            try:
+                resp = _send_smoke_request(method, target_url, fallback_url, payload, headers, per_req_timeout)
+                latency_ms = _elapsed_ms(probe_started)
+                answered_count += 1
+                results.append(BoundarySmokeProbeResult(
+                    probe_name=probe_name,
+                    method=method,
+                    path=full_path,
+                    status_code=resp.status_code,
+                    latency_ms=latency_ms,
+                ))
+                if resp.status_code >= 500:
+                    server_errors.append({
+                        "probe_name": probe_name,
+                        "method": method,
+                        "path": full_path,
+                        "status_code": resp.status_code,
+                        "body_excerpt": (resp.text or "")[:300],
+                    })
+            except requests.RequestException as exc:
+                latency_ms = _elapsed_ms(probe_started)
+                last_conn_error = str(exc)
+                results.append(BoundarySmokeProbeResult(
+                    probe_name=probe_name,
+                    method=method,
+                    path=full_path,
+                    status_code=None,
+                    latency_ms=latency_ms,
+                    error=last_conn_error[:300],
+                ))
+        if (deadline - time.monotonic()) <= 0.05:
+            break
+
+    total_ms = _elapsed_ms(started)
+    if server_errors:
+        return BoundarySmokeResponse(
+            passed=False,
+            duration_ms=total_ms,
+            probes_run=len(results),
+            server_errors=server_errors,
+            results=results,
+            error=f"BOUNDARY_SMOKE_5XX: {len(server_errors)} HTTP 5xx server error(s) detected",
+        )
+    if answered_count == 0:
+        return BoundarySmokeResponse(
+            passed=False,
+            duration_ms=total_ms,
+            probes_run=len(results),
+            server_errors=[],
+            results=results,
+            error=f"BOUNDARY_SMOKE_UNREACHABLE: {last_conn_error or 'no response within budget'}",
+        )
+    return BoundarySmokeResponse(
+        passed=True,
+        duration_ms=total_ms,
+        probes_run=len(results),
+        server_errors=[],
+        results=results,
+    )
+
+
+def _extract_origin_base_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}"
+    return url.rstrip("/")
+
+
+@app.post("/boundary-smoke", response_model=BoundarySmokeResponse)
+def boundary_smoke(req: BoundarySmokeRequest) -> BoundarySmokeResponse:
+    return _run_boundary_smoke(req.base_url, req.paths, req.budget_seconds)
+
+
 @app.post("/healthcheck", response_model=HealthCheckResponse)
 def healthcheck(req: HealthCheckRequest) -> HealthCheckResponse:
     started = time.monotonic()
@@ -510,6 +700,15 @@ def healthcheck(req: HealthCheckRequest) -> HealthCheckResponse:
         try:
             response = requests.get(target_url, timeout=3.0)
             if response.status_code >= 200 and response.status_code < 400:
+                if req.run_boundary_smoke:
+                    smoke = _run_boundary_smoke(_extract_origin_base_url(req.url), req.smoke_paths)
+                    return HealthCheckResponse(
+                        status_code=response.status_code,
+                        latency_ms=_elapsed_ms(started),
+                        error=smoke.error if not smoke.passed else None,
+                        boundary_smoke_passed=smoke.passed,
+                        boundary_smoke_errors=smoke.server_errors if smoke.server_errors else None,
+                    )
                 return HealthCheckResponse(status_code=response.status_code, latency_ms=_elapsed_ms(started))
         except requests.RequestException as e:
             last_error = e
@@ -517,6 +716,15 @@ def healthcheck(req: HealthCheckRequest) -> HealthCheckResponse:
                 try:
                     response = requests.get(req.url, timeout=3.0)
                     if response.status_code >= 200 and response.status_code < 400:
+                        if req.run_boundary_smoke:
+                            smoke = _run_boundary_smoke(_extract_origin_base_url(req.url), req.smoke_paths)
+                            return HealthCheckResponse(
+                                status_code=response.status_code,
+                                latency_ms=_elapsed_ms(started),
+                                error=smoke.error if not smoke.passed else None,
+                                boundary_smoke_passed=smoke.passed,
+                                boundary_smoke_errors=smoke.server_errors if smoke.server_errors else None,
+                            )
                         return HealthCheckResponse(status_code=response.status_code, latency_ms=_elapsed_ms(started))
                 except requests.RequestException:
                     pass

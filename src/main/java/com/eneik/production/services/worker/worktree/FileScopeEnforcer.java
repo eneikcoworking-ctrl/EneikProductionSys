@@ -10,9 +10,12 @@ import org.springframework.stereotype.Component;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * Joseph Raz's Deontic Exclusionary Reason Enforcer (D006: PROHIBITION_AS_CODE).
@@ -23,6 +26,14 @@ import java.util.concurrent.TimeUnit;
 public class FileScopeEnforcer {
 
     private static final Logger log = LoggerFactory.getLogger(FileScopeEnforcer.class);
+    private static final Pattern ASSERTION_OR_TEST_DECL_PATTERN = Pattern.compile(
+            "(?:\\bassert[A-Za-z0-9_]*\\s*\\(|\\bAssertions\\.|\\bassertThat\\s*\\(|\\bfail\\s*\\(|\\bverify\\s*\\("
+                    + "|@Test\\b|@ParameterizedTest\\b"
+                    + "|^assert\\b|\\bself\\.assert[A-Za-z0-9_]*\\s*\\(|\\bpytest\\.raises\\b|\\bpytest\\.fail\\b|^def\\s+test_[A-Za-z0-9_]*\\s*\\("
+                    + "|\\bexpect\\s*\\(|\\.(?:toBe|toEqual|toStrictEqual|toContain|toThrow|toMatch|toHaveLength|toHaveBeenCalled)\\s*\\(|^(?:it|test|describe)\\s*\\()");
+    private static final Pattern TEST_SKIP_DIRECTIVE_PATTERN = Pattern.compile(
+            "(?:@Disabled\\b|@Ignore\\b|@pytest\\.mark\\.skip\\b|@pytest\\.mark\\.xfail\\b|\\bpytest\\.skip\\s*\\("
+                    + "|@unittest\\.skip\\b|\\bself\\.skipTest\\s*\\(|\\b(?:it|test|describe)\\.skip\\s*\\(|\\b(?:xit|xtest|xdescribe)\\s*\\()");
     private final ObjectMapper objectMapper;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -145,6 +156,14 @@ public class FileScopeEnforcer {
             }
         }
 
+        // Pass 6.2 (Anti-Reward-Hacking, Raz Deontic Gate D006): On attempt >= 2, existing test files
+        // already present in HEAD are strictly append-only / read-only assertions — workers may add new
+        // test cases or new test files, but may NEVER delete, skip, or weaken existing tests/assertions.
+        int effectiveAttempt = resolveEffectiveAttempt(task);
+        if (effectiveAttempt >= 2) {
+            enforceReadOnlyTestLock(worktreePath, effectiveAttempt, actualModifiedFiles, declaredScope);
+        }
+
         if (declaredScope.isEmpty()) {
             log.info("Task {} has no explicit fileScope; Raz gate permits product worktree modifications ({} files)",
                     task != null ? task.getId() : "unknown", actualModifiedFiles.size());
@@ -162,6 +181,196 @@ public class FileScopeEnforcer {
         }
 
         log.info("Raz Deontic Gate D006: fileScope verified clean ({} files in scope)", actualModifiedFiles.size());
+    }
+
+    /**
+     * Resolves the effective attempt number (>= 1) across task retryCount, payload.attempt_number,
+     * and payload.recovery_attempts.
+     */
+    public static int resolveEffectiveAttempt(TaskEntity task) {
+        if (task == null) {
+            return 1;
+        }
+        int fromRetry = Math.max(0, task.getRetryCount()) + 1;
+        int fromAttemptNumber = 0;
+        int fromRecovery = 0;
+        if (task.getPayload() != null) {
+            fromAttemptNumber = task.getPayload().path("attempt_number").asInt(0);
+            fromRecovery = task.getPayload().path("recovery_attempts").asInt(0);
+        }
+        return Math.max(1, Math.max(fromRetry, Math.max(fromAttemptNumber, fromRecovery + 1)));
+    }
+
+    /**
+     * Classifies whether a repository-relative path belongs to automated tests (Java/Python/JS/TS).
+     */
+    public static boolean isTestFile(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return false;
+        }
+        String norm = rawPath.trim().replace('\\', '/');
+        while (norm.startsWith("./")) {
+            norm = norm.substring(2);
+        }
+        if (norm.startsWith("/")) {
+            norm = norm.substring(1);
+        }
+        String lower = norm.toLowerCase(Locale.ROOT);
+        int lastSlash = lower.lastIndexOf('/');
+        String fileName = lastSlash >= 0 ? lower.substring(lastSlash + 1) : lower;
+
+        if (lower.startsWith("src/test/") || lower.contains("/src/test/")) {
+            return true;
+        }
+        if (lower.startsWith("tests/") || lower.contains("/tests/")
+                || lower.startsWith("test/") || lower.contains("/test/")
+                || lower.startsWith("__tests__/") || lower.contains("/__tests__/")) {
+            return true;
+        }
+        if (lower.endsWith("test.java") || lower.endsWith("tests.java")
+                || lower.endsWith("it.java") || lower.endsWith("spec.java")) {
+            return true;
+        }
+        if (lower.endsWith(".py") && (fileName.startsWith("test_") || lower.endsWith("_test.py"))) {
+            return true;
+        }
+        return lower.endsWith(".test.ts") || lower.endsWith(".test.tsx")
+                || lower.endsWith(".test.js") || lower.endsWith(".test.jsx")
+                || lower.endsWith(".spec.ts") || lower.endsWith(".spec.tsx")
+                || lower.endsWith(".spec.js") || lower.endsWith(".spec.jsx");
+    }
+
+    public static boolean isAssertionOrTestDeclaration(String line) {
+        if (line == null) {
+            return false;
+        }
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("#")
+                || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+            return false;
+        }
+        return ASSERTION_OR_TEST_DECL_PATTERN.matcher(trimmed).find();
+    }
+
+    public static boolean isTestSkipDirective(String line) {
+        if (line == null) {
+            return false;
+        }
+        String trimmed = line.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("#")
+                || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+            return false;
+        }
+        return TEST_SKIP_DIRECTIVE_PATTERN.matcher(trimmed).find();
+    }
+
+    /**
+     * Pass 6.2: Enforces append-only / read-only assertions on existing test files tracked in HEAD.
+     * Rolls back the worktree immediately and throws ExclusionaryReasonViolationException on breach.
+     */
+    void enforceReadOnlyTestLock(Path worktreePath,
+                                 int effectiveAttempt,
+                                 List<String> actualModifiedFiles,
+                                 List<String> declaredScope) {
+        if (actualModifiedFiles == null || actualModifiedFiles.isEmpty()) {
+            return;
+        }
+        List<String> violatingFiles = new ArrayList<>();
+        List<String> violationReasons = new ArrayList<>();
+
+        for (String rawFile : actualModifiedFiles) {
+            String path = normalizePath(rawFile);
+            if (!isTestFile(path)) {
+                continue;
+            }
+            if (!isTrackedInHead(worktreePath, path)) {
+                // Brand new test file added during retry is always allowed
+                continue;
+            }
+            Path diskPath = worktreePath.resolve(path);
+            if (!Files.exists(diskPath)) {
+                violatingFiles.add(path);
+                violationReasons.add("TEST_LOCK_DELETED_EXISTING_TEST(" + path + ")");
+                continue;
+            }
+            String breach = inspectTestDiffAgainstHead(worktreePath, path);
+            if (breach != null) {
+                violatingFiles.add(path);
+                violationReasons.add(breach);
+            }
+        }
+
+        if (!violatingFiles.isEmpty()) {
+            log.error("Raz Deontic Gate D006 BREACH (READ_ONLY_TEST_LOCK): attempt={} modified/weakened existing tests {}: {}",
+                    effectiveAttempt, violatingFiles, violationReasons);
+            rollbackWorktree(worktreePath);
+            throw new ExclusionaryReasonViolationException(
+                    "READ_ONLY_TEST_LOCK (D006): existing tests are read-only/append-only on attempt >= 2. "
+                            + "Fix the product implementation instead of deleting, skipping, or weakening existing assertions. Violations: "
+                            + String.join("; ", violationReasons),
+                    violatingFiles,
+                    declaredScope);
+        }
+    }
+
+    boolean isTrackedInHead(Path worktreePath, String normalizedPath) {
+        try {
+            Process p = new ProcessBuilder("git", "cat-file", "-e", "HEAD:" + normalizedPath)
+                    .directory(worktreePath.toFile())
+                    .redirectErrorStream(true)
+                    .start();
+            boolean finished = p.waitFor(10, TimeUnit.SECONDS);
+            return finished && p.exitValue() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    String inspectTestDiffAgainstHead(Path worktreePath, String normalizedPath) {
+        try {
+            Process p = new ProcessBuilder("git", "diff", "-U0", "HEAD", "--", normalizedPath)
+                    .directory(worktreePath.toFile())
+                    .redirectErrorStream(true)
+                    .start();
+            List<String> lines = new ArrayList<>();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    lines.add(line);
+                }
+            }
+            p.waitFor(15, TimeUnit.SECONDS);
+
+            for (String line : lines) {
+                if (line.startsWith("---") || line.startsWith("+++")
+                        || line.startsWith("@@") || line.startsWith("diff --git") || line.startsWith("index ")) {
+                    continue;
+                }
+                if (line.startsWith("-")) {
+                    String removed = line.substring(1).trim();
+                    if (isAssertionOrTestDeclaration(removed)) {
+                        return "TEST_LOCK_WEAKENED_OR_DELETED_ASSERTION(" + normalizedPath + "): removed `"
+                                + truncateForReason(removed) + "`";
+                    }
+                } else if (line.startsWith("+")) {
+                    String added = line.substring(1).trim();
+                    if (isTestSkipDirective(added)) {
+                        return "TEST_LOCK_SKIP_DIRECTIVE_ADDED(" + normalizedPath + "): added `"
+                                + truncateForReason(added) + "`";
+                    }
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            log.warn("Failed to inspect git diff for test lock on {}: {}", normalizedPath, e.getMessage());
+            return null;
+        }
+    }
+
+    private static String truncateForReason(String s) {
+        if (s == null) return "";
+        return s.length() <= 100 ? s : s.substring(0, 97) + "...";
     }
 
     public List<String> readGitStatusPorcelain(Path worktreePath) {

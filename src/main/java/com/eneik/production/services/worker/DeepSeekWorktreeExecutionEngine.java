@@ -206,8 +206,18 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             boolean scopeExpanded = false;
             int maxAttempts = BASE_DRAFT_ATTEMPTS;
 
+            int baseTaskAttempt = FileScopeEnforcer.resolveEffectiveAttempt(task);
             for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-                log.info("Task {}: Generating draft #{} via DeepSeek API...", taskId, attempt);
+                int effectiveAttempt = Math.max(attempt, baseTaskAttempt);
+                if (task != null) {
+                    com.fasterxml.jackson.databind.node.ObjectNode payloadNode =
+                            (task.getPayload() instanceof com.fasterxml.jackson.databind.node.ObjectNode existing)
+                                    ? existing
+                                    : new com.fasterxml.jackson.databind.ObjectMapper().createObjectNode();
+                    payloadNode.put("attempt_number", effectiveAttempt);
+                    task.setPayload(payloadNode);
+                }
+                log.info("Task {}: Generating draft #{} (effectiveAttempt={}) via DeepSeek API...", taskId, attempt, effectiveAttempt);
 
                 // Epistemic Pulse: DEEPSEEK_GENERATING
                 DeepSeekResponse response;
@@ -356,9 +366,11 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
                         fileScopeEnforcer.enforce(worktreePath, task);
                     }
                 } catch (ExclusionaryReasonViolationException e) {
-                    log.warn("Draft #{} violated Raz deontic scope: {}", attempt, e.getMessage());
-                    reflectionFeedback = "Raz Deontic Gate breach: you modified files outside declared scope: " + e.getViolatingFiles()
-                            + ". Declared scope is: " + e.getDeclaredScope();
+                    log.warn("Draft #{} violated Raz deontic gate: {}", attempt, e.getMessage());
+                    reflectionFeedback = e.getMessage() != null && e.getMessage().contains("READ_ONLY_TEST_LOCK")
+                            ? e.getMessage()
+                            : "Raz Deontic Gate breach: you modified files outside declared scope: " + e.getViolatingFiles()
+                                    + ". Declared scope is: " + e.getDeclaredScope();
                     continue;
                 }
 
