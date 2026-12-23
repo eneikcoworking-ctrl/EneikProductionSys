@@ -222,6 +222,32 @@ public class TechnicalLeadCompiler {
         return null;
     }
 
+    static ContractSkeletonExtractor.OneHopContractResult extractContractSkeletonForProject(
+            ProjectEntity project,
+            java.util.Collection<String> seedPaths) {
+        if (project == null || seedPaths == null || seedPaths.isEmpty()) {
+            return null;
+        }
+        try {
+            String workspacePath = project.getWorkspacePath();
+            if (workspacePath != null && !workspacePath.isBlank()) {
+                java.io.File ws = new java.io.File(workspacePath);
+                if (ws.isDirectory()) {
+                    return ContractSkeletonExtractor.extractForWorkspace(ws.toPath(), seedPaths, seedPaths);
+                }
+            }
+            if (project.getName() != null && !project.getName().isBlank()) {
+                String sanitized = project.getName().trim().replaceAll("[^a-zA-Z0-9._-]", "_") + ".git";
+                java.io.File mirrorDir = new java.io.File("/var/lib/eneik/mirrors", sanitized);
+                if (mirrorDir.isDirectory()) {
+                    return ContractSkeletonExtractor.extractForBareMirror(mirrorDir, seedPaths, seedPaths);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     static java.util.List<String> listBareMirrorFiles(ProjectEntity project) {
         if (project == null || project.getName() == null || project.getName().isBlank()) {
             return java.util.List.of();
@@ -768,6 +794,19 @@ public class TechnicalLeadCompiler {
         task.setFileScope(fileScopeResult.fileScopeJson());
         if (fileScopeResult.collisionNotes() != null && !fileScopeResult.collisionNotes().isBlank()) {
             task.setDescription(task.getDescription() + "\n\n" + fileScopeResult.collisionNotes());
+        }
+        // Pass 6.1 (LARGER / CodeNib 0-tok): Attach 1-hop contract skeleton & neighbor closure
+        if (!fileScopeResult.namespaceRefusal() && fileScopeResult.finalPaths() != null && !fileScopeResult.finalPaths().isEmpty()) {
+            ContractSkeletonExtractor.OneHopContractResult oneHop = extractContractSkeletonForProject(project, fileScopeResult.finalPaths());
+            if (oneHop != null && !oneHop.neighborFiles().isEmpty()) {
+                payload.set("one_hop_neighbors", objectMapper.valueToTree(oneHop.neighborFiles()));
+                if (oneHop.headSha() != null && !oneHop.headSha().isBlank()) {
+                    payload.put("contract_skeleton_head_sha", oneHop.headSha());
+                }
+                if (oneHop.skeletonBlock() != null && !oneHop.skeletonBlock().isBlank()) {
+                    task.setDescription(task.getDescription() + "\n\n" + oneHop.skeletonBlock());
+                }
+            }
         }
         if (fileScopeResult.namespaceRefusal()) {
             String statusValue = fileScopeResult.namespaceStatus() == NamespaceAuditStatus.UNKNOWN_NAMESPACE

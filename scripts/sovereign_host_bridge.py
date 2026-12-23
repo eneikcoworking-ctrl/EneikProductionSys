@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -157,6 +158,200 @@ run().catch(err => {
   process.exit(1);
 });
 """
+
+
+# Pass 6.1 (JetBrains Research "Simple Observation Masking", NeurIPS 2025/2026):
+# Compress verbose retry logs/tracebacks inside worker prompts before sending to AGY/DeepSeek
+# so raw stdout never causes Context Rot or token bloat (0 tokens, deterministic).
+OBSERVATION_MASK_MAX_LINES = 35
+_BOILERPLATE_PREFIXES = (
+    "[INFO]",
+    "Downloading from ",
+    "Downloaded from ",
+    "Progress (",
+    "====",
+    "----",
+    "platform ",
+    "cachedir:",
+    "rootdir:",
+    "collected ",
+)
+_MAVEN_FOOTER_NOISE = (
+    "Failed to execute goal",
+    "Re-run Maven using the -X",
+    "To see the full stack trace",
+    "For more information about the errors",
+    "-> [Help 1]",
+)
+_FRAMEWORK_FRAME_MARKERS = (
+    "org.junit.",
+    "org.opentest4j.",
+    "java.base/",
+    "jdk.internal.",
+    "sun.reflect.",
+    "org.springframework.",
+    "org.apache.maven.",
+    "site-packages/_pytest",
+    "site-packages/pluggy",
+    "/usr/lib/python",
+    "node_modules/",
+)
+_SIGNAL_MARKERS = (
+    "<<< FAILURE!",
+    "<<< ERROR!",
+    "AssertionFailedError",
+    "AssertionError",
+    "COMPILATION ERROR",
+    "cannot find symbol",
+    "Failures:",
+    "Errors:",
+    "FAILED ",
+    "FAIL ",
+    "E   ",
+    "ERROR:",
+    "SyntaxError:",
+    "ImportError:",
+    "ModuleNotFoundError:",
+    "TypeError:",
+    "ValueError:",
+    "KeyError:",
+    "AttributeError:",
+    "NullPointerException",
+    "expected:",
+    "but was:",
+    "error TS",
+    "[FAILURE_DIGEST",
+    "Signature:",
+    "Failing assertions",
+    "Product stack frames:",
+    "Relevant brief/criteria:",
+    "Refutation",
+    "BLIND_JUDGE_REFUTED",
+    "D010_SIMULACRA",
+    "ZERO_TESTS_EXECUTED",
+)
+
+
+def _is_stack_frame_line(line: str) -> bool:
+    s = line.strip()
+    return (
+        bool(re.match(r"^at\s+[A-Za-z0-9_.$@/]+\([^)]+\)", s))
+        or bool(re.match(r'^File\s+"[^"]+",\s*line\s+\d+,\s*in\s+', s))
+    )
+
+
+def _is_product_frame_line(line: str) -> bool:
+    low = line.lower()
+    return _is_stack_frame_line(line) and not any(m.lower() in low for m in _FRAMEWORK_FRAME_MARKERS)
+
+
+def _compress_feedback_block(block: str, max_lines: int = OBSERVATION_MASK_MAX_LINES) -> tuple[str, int]:
+    """Deterministically compresses a single verbose retry/feedback section to <= max_lines."""
+    raw_lines = block.splitlines()
+    if len(raw_lines) <= max_lines:
+        return block, 0
+
+    kept: list[str] = []
+    seen: set[str] = set()
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        if any(stripped.startswith(p) for p in _BOILERPLATE_PREFIXES):
+            continue
+        if stripped.startswith("[ERROR]") and any(m in stripped for m in _MAVEN_FOOTER_NOISE):
+            continue
+        if _is_stack_frame_line(stripped):
+            if _is_product_frame_line(stripped) and stripped not in seen:
+                seen.add(stripped)
+                kept.append(stripped)
+            continue
+        if (
+            stripped.startswith("### ")
+            or stripped.startswith("Popperian ")
+            or stripped.startswith("Your previous ")
+            or stripped.startswith("Fix the ")
+            or stripped.startswith("[ERROR]")
+            or any(m in stripped for m in _SIGNAL_MARKERS)
+        ):
+            if stripped not in seen:
+                seen.add(stripped)
+                kept.append(stripped)
+
+    if not kept:
+        # Fallback only when zero structured failure signals matched
+        for ln in raw_lines[-min(15, len(raw_lines)):]:
+            st = ln.strip()
+            if (
+                st
+                and not any(st.startswith(p) for p in _BOILERPLATE_PREFIXES)
+                and not (st.startswith("[ERROR]") and any(m in st for m in _MAVEN_FOOTER_NOISE))
+                and not (_is_stack_frame_line(st) and not _is_product_frame_line(st))
+                and st not in seen
+            ):
+                seen.add(st)
+                kept.append(st)
+
+    budget = max(1, max_lines - 1)
+    selected = kept[:budget]
+    omitted = max(0, len(raw_lines) - len(selected))
+    if omitted > 0:
+        selected.append(f"[observation masked: {omitted} verbose lines omitted]")
+    return "\n".join(selected), omitted
+
+
+def mask_retry_observations(prompt: str, attempt: int = 1) -> tuple[str, dict]:
+    """Applies JetBrains-style Simple Observation Masking to verbose retry logs in worker prompts.
+
+    Preserves `### TASK DEFINITION`, `LINEAGE ENVELOPE`, `### 1-HOP CONTRACT SKELETON`, and
+    `### EXISTING FILES IN SCOPE` verbatim; compresses only verbose retry/failure sections
+    (`### PREVIOUS ATTEMPT FEEDBACK`, `Output excerpt:`, `### BLIND ADVERSARIAL JUDGE REFUTATION`)
+    when they exceed OBSERVATION_MASK_MAX_LINES (35 lines).
+    """
+    if not prompt or len(prompt.splitlines()) <= OBSERVATION_MASK_MAX_LINES:
+        return prompt, {"masked": False, "omitted_lines": 0, "chars_saved": 0}
+
+    section_pattern = re.compile(
+        r"(###\s+(?:PREVIOUS ATTEMPT FEEDBACK|BLIND ADVERSARIAL JUDGE REFUTATION)[^\n]*\n)(.*?)(?=\n###\s+[A-Z]|\Z)",
+        re.DOTALL,
+    )
+    total_omitted = 0
+    orig_len = len(prompt)
+
+    def _replace_section(match: re.Match) -> str:
+        nonlocal total_omitted
+        header = match.group(1)
+        body = match.group(2)
+        compressed, omitted = _compress_feedback_block(body, OBSERVATION_MASK_MAX_LINES)
+        total_omitted += omitted
+        return header + compressed
+
+    masked_prompt = section_pattern.sub(_replace_section, prompt)
+
+    # Also mask standalone verbose `Output excerpt:` blocks if still > 35 lines
+    if total_omitted == 0 and "Output excerpt:" in masked_prompt:
+        excerpt_pat = re.compile(
+            r"(Output excerpt:\n)(.*?)(?=\n###\s+[A-Z]|\nFix the issues|\Z)",
+            re.DOTALL,
+        )
+
+        def _replace_excerpt(match: re.Match) -> str:
+            nonlocal total_omitted
+            header = match.group(1)
+            body = match.group(2)
+            compressed, omitted = _compress_feedback_block(body, OBSERVATION_MASK_MAX_LINES)
+            total_omitted += omitted
+            return header + compressed
+
+        masked_prompt = excerpt_pat.sub(_replace_excerpt, masked_prompt)
+
+    chars_saved = max(0, orig_len - len(masked_prompt))
+    return masked_prompt, {
+        "masked": total_omitted > 0,
+        "omitted_lines": total_omitted,
+        "chars_saved": chars_saved,
+        "attempt": int(attempt or 1),
+    }
 
 
 def normalize_model_name(model_str):
@@ -943,6 +1138,16 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
 
         task_id = str(payload.get("taskId") or payload.get("task_id") or "").strip()
         raw_prompt = payload.get("prompt", "")
+        try:
+            req_attempt = max(1, int(payload.get("attempt") or payload.get("retryCount") or 1))
+        except (TypeError, ValueError):
+            req_attempt = 1
+        raw_prompt, mask_stats = mask_retry_observations(raw_prompt, attempt=req_attempt)
+        if mask_stats.get("masked"):
+            sys.stderr.write(
+                f"[SovereignBridge] Observation Masking compressed retry log for task={task_id or 'unknown'} "
+                f"(omitted={mask_stats['omitted_lines']} lines, saved={mask_stats['chars_saved']} chars)\n"
+            )
         no_tools_header = (
             "CRITICAL EXECUTION CONTRACT (ZERO TOOL CALLS):\n"
             "1. DO NOT CALL ANY TOOLS! Never invoke run_command, read_file, write_file, edit_file, grep_search, or find_by_name.\n"

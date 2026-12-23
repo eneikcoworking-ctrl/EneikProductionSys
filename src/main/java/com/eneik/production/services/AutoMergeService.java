@@ -1543,10 +1543,12 @@ public class AutoMergeService {
             if (origDesc.contains(marker) && origDesc.contains(briefSeparator)) {
                 origDesc = origDesc.substring(origDesc.indexOf(briefSeparator) + briefSeparator.length());
             }
+            String compactJudgeDigest = com.eneik.production.services.worker.verification.FailureDigestFormatter
+                    .formatJudgeRefutation(safeReason, origDesc);
             reviewTask.setDescription(marker + " (Attempt #" + nextAttempt + "/" + OpsAuditorService.MAX_ATTEMPTS_PER_TASK
                     + ", escalated to Carbon):\n"
                     + "Your previous PR was REFUTED by the Blind Adversarial Judge and closed on GitHub.\n"
-                    + "Refutation verdict: " + safeReason + "\n"
+                    + "Refutation digest:\n" + compactJudgeDigest + "\n"
                     + "Fix the scope or correctness defect strictly against the original task brief.\n\n"
                     + briefSeparator + origDesc);
             reviewTask.setRetryCount(reviewTask.getRetryCount() + 1);

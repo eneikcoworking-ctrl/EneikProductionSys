@@ -6750,6 +6750,7 @@ public class ProjectFlowService {
         int totalProjectWip = 0;
         boolean hasOpenMainCiRecovery = false;
         java.util.Set<String> activeFeatureRoles = new java.util.HashSet<>();
+        java.util.Map<UUID, java.util.Collection<String>> activeTaskScopes = new java.util.LinkedHashMap<>();
         if (projectTasksSnapshot != null) {
             for (TaskEntity pt : projectTasksSnapshot) {
                 if (pt == null || pt.getStatus() == null) {
@@ -6762,6 +6763,10 @@ public class ProjectFlowService {
                 if (st == TaskStatus.claimed || st == TaskStatus.in_progress) {
                     activeWorkerSlots++;
                     totalProjectWip++;
+                    java.util.List<String> ptScope = parseTaskScopePaths(pt.getFileScope());
+                    if (!ptScope.isEmpty() && pt.getId() != null) {
+                        activeTaskScopes.put(pt.getId(), ptScope);
+                    }
                 } else if (st == TaskStatus.pending_review || st == TaskStatus.review) {
                     totalProjectWip++;
                 }
@@ -6772,6 +6777,8 @@ public class ProjectFlowService {
                 }
             }
         }
+        com.eneik.production.services.compiler.ContractSkeletonExtractor.RepoContractGraph contractGraph =
+                loadProjectContractGraph(project);
         boolean mainUnstable = mainBroken || hasOpenMainCiRecovery;
 
         for (TaskEntity task : queuedTasks) {
@@ -7034,14 +7041,68 @@ public class ProjectFlowService {
             // eneikdru, while six other accounts accepted sessions in the same window - and the refusals
             // arrived on this branch's own log line, not the pinned compiler one. The rotation that fixes
             // it was already written here; it was simply never called from this loop.
+            // Pass 6.1 (LARGER/CodeNib Semantic Conflict Lock — DONALD_DEVIDSON_01 / SOL_KRIPKE_01):
+            // Defer parallel WIP dispatch when candidate's 1-hop contract closure overlaps an active worker slot.
+            java.util.List<String> candidateScopePaths = parseTaskScopePaths(task.getFileScope());
+            if (!isFactoryCarrier(task)
+                    && !com.eneik.production.services.toc.TocSubordinationLever.isMainCiRecoveryTask(task)
+                    && !candidateScopePaths.isEmpty()
+                    && !activeTaskScopes.isEmpty()) {
+                var semanticConflict = com.eneik.production.services.compiler.ContractSkeletonExtractor
+                        .detectSemanticConflict(contractGraph, candidateScopePaths, activeTaskScopes);
+                if (semanticConflict.isPresent()) {
+                    var c = semanticConflict.get();
+                    log.info("ProjectFlowService [SEMANTIC_CONFLICT_LOCK]: deferring task {} due to 1-hop contract overlap with active task {} on {} (direct={})",
+                            task.getId(), c.conflictingTaskId(), c.overlappingPaths(), c.directFileOverlap());
+                    continue;
+                }
+            }
+
             if (dispatchToGeneralPool(task)) {
                 activeWorkerSlots++;
                 totalProjectWip++;
                 if (featureRoleKey != null) {
                     activeFeatureRoles.add(featureRoleKey);
                 }
+                if (!candidateScopePaths.isEmpty() && task.getId() != null) {
+                    activeTaskScopes.put(task.getId(), candidateScopePaths);
+                }
             }
         }
+    }
+
+    static java.util.List<String> parseTaskScopePaths(String rawFileScope) {
+        if (rawFileScope == null || rawFileScope.isBlank()) {
+            return java.util.List.of();
+        }
+        String trimmed = rawFileScope.trim();
+        if ("[]".equals(trimmed)) {
+            return java.util.List.of();
+        }
+        java.util.List<String> paths = new java.util.ArrayList<>();
+        String cleaned = trimmed.replace('[', ' ').replace(']', ' ').replace('"', ' ').replace('\'', ' ');
+        for (String part : cleaned.split("[,\\r\\n]+")) {
+            String p = part.trim();
+            if (!p.isEmpty()) {
+                paths.add(p);
+            }
+        }
+        return paths;
+    }
+
+    static com.eneik.production.services.compiler.ContractSkeletonExtractor.RepoContractGraph loadProjectContractGraph(ProjectEntity project) {
+        if (project == null) {
+            return null;
+        }
+        java.io.File ws = (project.getWorkspacePath() != null && !project.getWorkspacePath().isBlank())
+                ? new java.io.File(project.getWorkspacePath())
+                : null;
+        java.io.File mirror = null;
+        if (project.getName() != null && !project.getName().isBlank()) {
+            String sanitized = project.getName().trim().replaceAll("[^a-zA-Z0-9._-]", "_") + ".git";
+            mirror = new java.io.File("/var/lib/eneik/mirrors", sanitized);
+        }
+        return com.eneik.production.services.compiler.ContractSkeletonExtractor.loadGraphForProject(ws, mirror);
     }
 
     /**

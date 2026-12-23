@@ -17,7 +17,9 @@ import com.eneik.production.services.worker.WorkerExecutionEngine;
 import com.eneik.production.services.worker.WorkerPollResult;
 import com.eneik.production.services.worker.deepseek.DeepSeekResponse;
 import com.eneik.production.services.worker.deepseek.ScopeStatus;
+import com.eneik.production.services.compiler.ContractSkeletonExtractor;
 import com.eneik.production.services.worker.verification.DuhemQuineDetector;
+import com.eneik.production.services.worker.verification.FailureDigestFormatter;
 import com.eneik.production.services.worker.verification.LocalVerificationRunner;
 import com.eneik.production.services.worker.verification.VerificationResult;
 import com.eneik.production.services.worker.worktree.ExclusionaryReasonViolationException;
@@ -149,9 +151,22 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                     ? selectGroundedFilesFromTree(task, repoFiles)
                     : declaredScope;
             String rawScopedContent = worktreeManager.readScopedFiles(worktreePath, filesToRead);
-            String scopedFilesContent = repoTreeBlock.isEmpty()
-                    ? rawScopedContent
-                    : (rawScopedContent == null || rawScopedContent.isBlank() ? repoTreeBlock : repoTreeBlock + "\n\n" + rawScopedContent);
+            ContractSkeletonExtractor.OneHopContractResult oneHop =
+                    ContractSkeletonExtractor.extractForWorkspace(worktreePath, filesToRead, filesToRead);
+            String skeletonBlock = oneHop != null ? oneHop.skeletonBlock() : "";
+            StringBuilder contextBuilder = new StringBuilder();
+            if (!repoTreeBlock.isEmpty()) {
+                contextBuilder.append(repoTreeBlock);
+            }
+            if (skeletonBlock != null && !skeletonBlock.isBlank()) {
+                if (!contextBuilder.isEmpty()) contextBuilder.append("\n\n");
+                contextBuilder.append(skeletonBlock);
+            }
+            if (rawScopedContent != null && !rawScopedContent.isBlank()) {
+                if (!contextBuilder.isEmpty()) contextBuilder.append("\n\n");
+                contextBuilder.append(rawScopedContent);
+            }
+            String scopedFilesContent = contextBuilder.toString();
 
             // Mechanism #14 (D014/D010/D001): Assemble dynamic BARCAN role charter + Memorilla K=16 once before draft attempts
             String workerDoctrineContext = workerContextAssembler != null
@@ -281,8 +296,11 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                         break;
                     }
 
-                    reflectionFeedback = "Popperian verification failed with signature: " + vResult.errorSignature()
-                            + "\nOutput excerpt:\n" + LocalVerificationRunner.extractFailureFeedback(vResult.output(), 1500);
+                    reflectionFeedback = "Popperian verification failed (Observation-Masked Failure Digest):\n"
+                            + FailureDigestFormatter.format(
+                                    vResult.output(),
+                                    vResult.errorSignature(),
+                                    task != null ? task.getDescription() : null);
 
                     // Clean worktree before next draft attempt
                     fileScopeEnforcer.rollbackWorktree(worktreePath);
