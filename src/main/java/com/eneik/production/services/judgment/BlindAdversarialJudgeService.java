@@ -237,8 +237,7 @@ public class BlindAdversarialJudgeService {
                 llmResult.text(), llmResult.source(), commitSha, conformal.cutoff(), initialJudgeModel, false);
 
         boolean belowConformalCutoff = decision.belnapStatus() == BelnapStatus.TRUE
-                && decision.confidence() != null
-                && decision.confidence() < conformal.cutoff();
+                && (decision.confidence() == null || decision.confidence() < conformal.cutoff());
         boolean tdmContradiction = decision.belnapStatus() == BelnapStatus.NEITHER
                 && decision.reason() != null
                 && decision.reason().contains("TDM_COUNTEREXAMPLE_CONTRADICTION");
@@ -272,14 +271,16 @@ public class BlindAdversarialJudgeService {
                             escalatedResult.text(), escalatedResult.source(), commitSha,
                             conformal.cutoff(), escalatedJudgeModel, true);
                     if (escalatedDecision.belnapStatus() == BelnapStatus.TRUE
-                            && escalatedDecision.confidence() != null
-                            && escalatedDecision.confidence() < conformal.cutoff()) {
+                            && (escalatedDecision.confidence() == null || escalatedDecision.confidence() < conformal.cutoff())) {
+                        String escConfStr = escalatedDecision.confidence() == null
+                                ? "missing/null"
+                                : String.format(Locale.US, "%.4f", escalatedDecision.confidence());
                         decision = new BlindJudgeDecision(
                                 BelnapStatus.NEITHER,
                                 "UNDECIDABLE",
                                 String.format(Locale.US,
-                                        "SCOPE conformal abstention after escalation to %s: confidence %.4f < %s cutoff %.4f (%s)",
-                                        escalatedJudgeModel, escalatedDecision.confidence(),
+                                        "SCOPE conformal abstention after escalation to %s: confidence %s < %s cutoff %.4f (%s)",
+                                        escalatedJudgeModel, escConfStr,
                                         conformal.mode(), conformal.cutoff(), escalatedDecision.reason()),
                                 escalatedDecision.source(),
                                 commitSha,
@@ -293,12 +294,15 @@ public class BlindAdversarialJudgeService {
                     }
                 }
             } else if (belowConformalCutoff) {
+                String confStr = decision.confidence() == null
+                        ? "missing/null"
+                        : String.format(Locale.US, "%.4f", decision.confidence());
                 decision = new BlindJudgeDecision(
                         BelnapStatus.NEITHER,
                         "UNDECIDABLE",
                         String.format(Locale.US,
-                                "SCOPE conformal abstention at top judge rank %s: confidence %.4f < %s cutoff %.4f (%s)",
-                                initialJudgeModel, decision.confidence(), conformal.mode(), conformal.cutoff(), decision.reason()),
+                                "SCOPE conformal abstention at top judge rank %s: confidence %s < %s cutoff %.4f (%s)",
+                                initialJudgeModel, confStr, conformal.mode(), conformal.cutoff(), decision.reason()),
                         decision.source(),
                         commitSha,
                         decision.confidence(),

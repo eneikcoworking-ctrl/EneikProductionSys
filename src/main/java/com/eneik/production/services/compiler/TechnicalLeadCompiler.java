@@ -810,16 +810,15 @@ public class TechnicalLeadCompiler {
         if (fileScopeResult.collisionNotes() != null && !fileScopeResult.collisionNotes().isBlank()) {
             task.setDescription(task.getDescription() + "\n\n" + fileScopeResult.collisionNotes());
         }
-        // Pass 6.1 (LARGER / CodeNib 0-tok): Attach 1-hop contract skeleton & neighbor closure
+        // Pass 6.1 / 6.6 (LARGER / CodeNib 0-tok): Record 1-hop neighbor metadata in payload;
+        // the live worktree execution engines inject the fresh 1-hop skeleton once from current HEAD
+        // (avoids duplicating the skeleton block in both task.description and scopedFilesContent).
         if (!fileScopeResult.namespaceRefusal() && fileScopeResult.finalPaths() != null && !fileScopeResult.finalPaths().isEmpty()) {
             ContractSkeletonExtractor.OneHopContractResult oneHop = extractContractSkeletonForProject(project, fileScopeResult.finalPaths());
             if (oneHop != null && !oneHop.neighborFiles().isEmpty()) {
                 payload.set("one_hop_neighbors", objectMapper.valueToTree(oneHop.neighborFiles()));
                 if (oneHop.headSha() != null && !oneHop.headSha().isBlank()) {
                     payload.put("contract_skeleton_head_sha", oneHop.headSha());
-                }
-                if (oneHop.skeletonBlock() != null && !oneHop.skeletonBlock().isBlank()) {
-                    task.setDescription(task.getDescription() + "\n\n" + oneHop.skeletonBlock());
                 }
             }
         }

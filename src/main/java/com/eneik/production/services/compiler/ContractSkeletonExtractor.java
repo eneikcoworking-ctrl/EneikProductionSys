@@ -776,14 +776,18 @@ public final class ContractSkeletonExtractor {
         return built;
     }
 
+    private static long cachedEntryBytes(RepoContractGraph graph) {
+        return graph == null ? 0L : Math.max(256L, graph.estimatedBytes());
+    }
+
     private static synchronized void putInCache(String cacheKey, RepoContractGraph graph) {
-        long entryBytes = Math.max(256L, graph.estimatedBytes());
+        long entryBytes = cachedEntryBytes(graph);
         if (entryBytes > MAX_CACHE_BYTES) {
             return;
         }
         RepoContractGraph prev = GRAPH_CACHE.remove(cacheKey);
         if (prev != null) {
-            currentCacheBytes = Math.max(0L, currentCacheBytes - prev.estimatedBytes());
+            currentCacheBytes = Math.max(0L, currentCacheBytes - cachedEntryBytes(prev));
         }
         while (!GRAPH_CACHE.isEmpty() && currentCacheBytes + entryBytes > MAX_CACHE_BYTES) {
             Iterator<Map.Entry<String, RepoContractGraph>> it = GRAPH_CACHE.entrySet().iterator();
@@ -792,7 +796,7 @@ public final class ContractSkeletonExtractor {
             }
             Map.Entry<String, RepoContractGraph> eldest = it.next();
             it.remove();
-            currentCacheBytes = Math.max(0L, currentCacheBytes - eldest.getValue().estimatedBytes());
+            currentCacheBytes = Math.max(0L, currentCacheBytes - cachedEntryBytes(eldest.getValue()));
         }
         GRAPH_CACHE.put(cacheKey, graph);
         currentCacheBytes += entryBytes;
@@ -848,32 +852,42 @@ public final class ContractSkeletonExtractor {
         if (dir == null || !dir.exists()) {
             return "";
         }
+        Process p = null;
         try {
             List<String> cmd = bare
                     ? List.of("git", "--git-dir=" + dir.getAbsolutePath(), "rev-parse", "HEAD")
                     : List.of("git", "-C", dir.getAbsolutePath(), "rev-parse", "HEAD");
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
             StringBuilder out = new StringBuilder();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String ln = r.readLine();
                 if (ln != null) out.append(ln.trim());
             }
             boolean ok = p.waitFor(5, TimeUnit.SECONDS);
-            if (ok && p.exitValue() == 0) {
+            if (!ok) {
+                p.destroyForcibly();
+                return "";
+            }
+            if (p.exitValue() == 0) {
                 String sha = out.toString();
                 if (sha.matches("[0-9a-fA-F]{7,40}")) {
                     return sha;
                 }
             }
         } catch (Exception ignored) {
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
         }
         return "";
     }
 
     private static List<String> listBareMirrorFiles(File bareMirrorDir, String headSha) {
         List<String> res = new ArrayList<>();
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("git", "--git-dir=" + bareMirrorDir.getAbsolutePath(),
+            p = new ProcessBuilder("git", "--git-dir=" + bareMirrorDir.getAbsolutePath(),
                     "ls-tree", "-r", "--name-only", headSha)
                     .redirectErrorStream(true)
                     .start();
@@ -886,24 +900,39 @@ public final class ContractSkeletonExtractor {
                     }
                 }
             }
-            p.waitFor(8, TimeUnit.SECONDS);
+            if (!p.waitFor(8, TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+            }
         } catch (Exception ignored) {
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
         }
         return res;
     }
 
     private static String readBareMirrorFile(File bareMirrorDir, String headSha, String relPath) {
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("git", "--git-dir=" + bareMirrorDir.getAbsolutePath(),
+            p = new ProcessBuilder("git", "--git-dir=" + bareMirrorDir.getAbsolutePath(),
                     "show", headSha + ":" + relPath)
                     .redirectErrorStream(false)
                     .start();
             byte[] bytes = p.getInputStream().readNBytes(MAX_FILE_READ_BYTES + 1);
             boolean ok = p.waitFor(5, TimeUnit.SECONDS);
-            if (ok && p.exitValue() == 0 && bytes.length <= MAX_FILE_READ_BYTES) {
+            if (!ok) {
+                p.destroyForcibly();
+                return null;
+            }
+            if (p.exitValue() == 0 && bytes.length <= MAX_FILE_READ_BYTES) {
                 return new String(bytes, StandardCharsets.UTF_8);
             }
         } catch (Exception ignored) {
+        } finally {
+            if (p != null && p.isAlive()) {
+                p.destroyForcibly();
+            }
         }
         return null;
     }

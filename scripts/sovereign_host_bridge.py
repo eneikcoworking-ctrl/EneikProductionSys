@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -312,7 +313,7 @@ def mask_retry_observations(prompt: str, attempt: int = 1) -> tuple[str, dict]:
         return prompt, {"masked": False, "omitted_lines": 0, "chars_saved": 0}
 
     section_pattern = re.compile(
-        r"(###\s+(?:PREVIOUS ATTEMPT FEEDBACK|BLIND ADVERSARIAL JUDGE REFUTATION)[^\n]*\n)(.*?)(?=\n###\s+[A-Z]|\Z)",
+        r"(###\s+(?:PREVIOUS ATTEMPT FEEDBACK|BLIND ADVERSARIAL JUDGE REFUTATION)[^\n]*\n)(.*?)(?=\n###\s+[A-Z]|\nOriginal task brief:|\Z)",
         re.DOTALL,
     )
     total_omitted = 0
@@ -425,7 +426,8 @@ def select_agy_models(raw_model, payload):
         attempt = max(1, int(payload.get("attempt") or payload.get("retryCount") or 1))
     except (TypeError, ValueError):
         attempt = 1
-    escalate = bool(payload.get("escalate", False)) or attempt >= 2
+    pre_escalated = bool(payload.get("modelPreEscalated", False))
+    escalate = (not pre_escalated) and (bool(payload.get("escalate", False)) or attempt >= 2)
 
     idx = MODEL_LADDER.index(base_model) if base_model in MODEL_LADDER else 0
     if escalate:
@@ -1291,6 +1293,7 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                             "stderr": "",
                             "durationMs": duration_ms,
                             "provider": f"agy:{agy_model}",
+                            "modelUsed": agy_model,
                             "tokensUsed": int(recorded_tokens),
                             "promptTokens": prompt_toks,
                             "completionTokens": completion_toks,
@@ -1338,6 +1341,7 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                                 "stderr": "",
                                 "durationMs": duration_ms,
                                 "provider": f"deepseek_reserve:{ds_model}",
+                                "modelUsed": ds_model,
                                 "tokensUsed": ds_tokens,
                                 "fallbackReason": agy_fail_reason,
                             })
@@ -1407,8 +1411,10 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             else:
                 docker_image = "maven:3.9.9-eclipse-temurin-21"
 
+        container_name = f"eneik-verify-{uuid.uuid4().hex[:12]}"
         cmd = [
             "docker", "run", "--rm",
+            "--name", container_name,
             "--memory=1200m",
             "--memory-swap=1600m",
             "--cpus=1.5",
@@ -1420,19 +1426,21 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
             cmd.extend(["-v", "/root/.m2:/root/.m2"])
         elif docker_image.startswith("python:"):
             os.makedirs("/root/.cache/pip", exist_ok=True)
-            cmd.extend(["-v", "/root/.cache/pip:/root/.cache/pip"])
+            cmd.extend(["-e", "PYTHONDONTWRITEBYTECODE=1", "-v", "/root/.cache/pip:/root/.cache/pip"])
         cmd.append(docker_image)
         if docker_image.startswith("python:") and build_command and build_command[0].lower() in ("pytest", "python", "python3"):
             import shlex
             if build_command[0].lower() == "pytest":
                 py_args = " ".join(shlex.quote(a) for a in build_command[1:])
-                py_run = f"PYTHONPATH=/workspace python -m pytest {py_args}".strip()
+                py_run = f"PYTHONPATH=/workspace PYTHONDONTWRITEBYTECODE=1 python -B -m pytest {py_args}".strip()
             else:
-                py_run = "PYTHONPATH=/workspace " + " ".join(shlex.quote(a) for a in build_command)
+                py_args = " ".join(shlex.quote(a) for a in build_command[1:])
+                py_run = f"PYTHONPATH=/workspace PYTHONDONTWRITEBYTECODE=1 python -B {py_args}".strip()
             bootstrap = (
                 "set -e; "
+                "find /workspace -name '*.pyc' -delete 2>/dev/null || true; "
                 "if [ -f requirements.txt ]; then pip install -q -r requirements.txt; fi; "
-                "python -c 'import pytest' >/dev/null 2>&1 || pip install -q pytest; "
+                "python -B -c 'import pytest' >/dev/null 2>&1 || pip install -q pytest; "
                 + py_run
             )
             cmd.extend(["sh", "-c", bootstrap])
@@ -1445,6 +1453,16 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
                 "exitCode": proc.returncode,
                 "image": docker_image,
                 "output": (proc.stdout or "") + "\n" + (proc.stderr or ""),
+            })
+        except subprocess.TimeoutExpired as e:
+            try:
+                subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, text=True, timeout=15)
+            except Exception:
+                pass
+            self._send_json(500, {
+                "exitCode": 124,
+                "image": docker_image,
+                "output": f"Host bridge verification timed out after 280s (container {container_name} killed): {str(e)}",
             })
         except Exception as e:
             self._send_json(500, {

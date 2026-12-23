@@ -523,6 +523,17 @@ public class ProcessControlService {
         }
         var records = factoryRecordService.findByProjectAndType(
                 projectId, com.eneik.production.services.verification.FactoryRecordService.TYPE_BLIND_JUDGE);
+        java.util.Set<UUID> postMergeRefutedTaskIds = new java.util.HashSet<>();
+        if (taskRepository != null) {
+            var projectTasks = taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
+            if (projectTasks != null) {
+                for (var t : projectTasks) {
+                    if (t != null && t.getId() != null && !t.isBaselineArchived() && t.deliveryRefuted()) {
+                        postMergeRefutedTaskIds.add(t.getId());
+                    }
+                }
+            }
+        }
         List<ConformalObservation> observations = new ArrayList<>();
         for (var rec : records) {
             if (rec == null || rec.getPayloadJson() == null) continue;
@@ -532,22 +543,32 @@ public class ProcessControlService {
             if (!Double.isFinite(conf) || conf < 0.0 || conf > 1.0) continue;
             String belnap = payload.path("belnapStatus").asText("").trim().toUpperCase(java.util.Locale.ROOT);
             String verdict = payload.path("verdict").asText("").trim().toUpperCase(java.util.Locale.ROOT);
-            boolean adverse = "FALSE".equals(belnap) || "NEITHER".equals(belnap)
-                    || "REFUTED".equals(verdict) || "UNDECIDABLE".equals(verdict);
-            observations.add(new ConformalObservation(conf, adverse, verdict));
+            // Pass 6.6: Exclude pre-merge REFUTED (confidence in rejection, not false approval) and
+            // SCOPE conformal abstentions (NEITHER/UNDECIDABLE) to prevent cutoff self-erosion.
+            boolean isCorroborated = "TRUE".equals(belnap) || "CORROBORATED".equals(verdict);
+            if (!isCorroborated) {
+                continue;
+            }
+            boolean postMergeRefuted = payload.path("postMergeRefuted").asBoolean(false)
+                    || (rec.getTaskId() != null && postMergeRefutedTaskIds.contains(rec.getTaskId()));
+            observations.add(new ConformalObservation(conf, postMergeRefuted, "CORROBORATED"));
         }
         return computeDerivedConformalCutoffFromObservations(projectId, observations);
     }
 
     /**
      * Pure deterministic SCOPE Split Conformal cutoff derivation (ALONZO_CHERCH_21_DERIVED_CUTOFF):
+     * - Calibrates strictly on CORROBORATED verdicts (excluding pre-merge REFUTED and NEITHER/UNDECIDABLE
+     *   abstentions to prevent self-erosion).
      * - When N < minSample (default 10): returns declared fallback cutoff with mode=DECLARED_COLD_START.
      * - When empirical spread == 0 (all scores identical): returns declared fallback cutoff with mode=DECLARED_ZERO_SPREAD.
      * - When N >= minSample and spread > 0:
-     *     * If adverse (REFUTED/UNDECIDABLE) observations >= 3, derives the finite-sample (1 - alpha)
-     *       split-conformal upper quantile of adverse confidences to bound false-approval risk <= alpha.
-     *     * Otherwise derives the finite-sample (1 - alpha) split-conformal boundary of nonconformity scores
-     *       s_i = 1 - c_i across the project's own distribution: cutoff = 1 - q_{1-alpha}(s).
+     *     * If confirmed post-merge false approvals (adverse CORROBORATED) >= 3, derives the finite-sample
+     *       (1 - alpha) split-conformal upper quantile of false-approval confidences (bounded below by fallback).
+     *     * If 1..2 confirmed post-merge false approvals exist, raises the risk barrier to max(fallback, maxFalseConf).
+     *     * If 0 false approvals exist, keeps the risk barrier at fallback for consistently high confidence
+     *       (no penalty for stable high accuracy) and tightens UPWARD only when judge uncertainty
+     *       q_{1-alpha}(1 - C) exceeds (1 - fallback) (eliminating the inverted lower-quantile bug).
      */
     public ConformalCutoffResult computeDerivedConformalCutoffFromObservations(
             UUID projectId, List<ConformalObservation> observations) {
@@ -557,6 +578,11 @@ public class ProcessControlService {
 
         List<ConformalObservation> valid = observations == null ? List.of() : observations.stream()
                 .filter(o -> o != null && Double.isFinite(o.confidence()) && o.confidence() >= 0.0 && o.confidence() <= 1.0)
+                .filter(o -> {
+                    String v = o.verdict() == null ? "" : o.verdict().trim().toUpperCase(java.util.Locale.ROOT);
+                    // Exclude pre-merge REFUTED and UNDECIDABLE/NEITHER conformal abstentions
+                    return !"REFUTED".equals(v) && !"UNDECIDABLE".equals(v) && !"NEITHER".equals(v);
+                })
                 .toList();
         int n = valid.size();
 
@@ -596,7 +622,7 @@ public class ProcessControlService {
             );
         }
 
-        List<Double> adverseConfs = valid.stream()
+        List<Double> falseApprovalConfs = valid.stream()
                 .filter(ConformalObservation::adverse)
                 .map(ConformalObservation::confidence)
                 .sorted()
@@ -604,21 +630,30 @@ public class ProcessControlService {
 
         double rawCutoff;
         String derivationBasis;
-        if (adverseConfs.size() >= 3) {
-            rawCutoff = splitConformalUpperQuantile(adverseConfs, alpha);
+        if (falseApprovalConfs.size() >= 3) {
+            double qFalseApproval = splitConformalUpperQuantile(falseApprovalConfs, alpha);
+            rawCutoff = Math.max(fallback, qFalseApproval);
             derivationBasis = String.format(java.util.Locale.US,
-                    "adverse split-conformal (1-alpha=%.2f) quantile over %d refuted/undecidable verdicts (N=%d, spread=%.4f)",
-                    1.0 - alpha, adverseConfs.size(), n, spread);
+                    "post-merge false-approval split-conformal (1-alpha=%.2f) quantile over %d refuted approvals (N=%d, spread=%.4f)",
+                    1.0 - alpha, falseApprovalConfs.size(), n, spread);
+        } else if (!falseApprovalConfs.isEmpty()) {
+            double maxFalseApproval = falseApprovalConfs.get(falseApprovalConfs.size() - 1);
+            rawCutoff = Math.max(fallback, maxFalseApproval);
+            derivationBasis = String.format(java.util.Locale.US,
+                    "post-merge false-approval upper risk barrier over %d refuted approval(s) (max=%.4f, N=%d, spread=%.4f)",
+                    falseApprovalConfs.size(), maxFalseApproval, n, spread);
         } else {
             List<Double> nonconformitySorted = valid.stream()
                     .map(o -> 1.0 - o.confidence())
                     .sorted()
                     .toList();
             double qNonconformity = splitConformalUpperQuantile(nonconformitySorted, alpha);
-            rawCutoff = 1.0 - qNonconformity;
+            double allowedUncertainty = 1.0 - fallback;
+            double excessUncertainty = Math.max(0.0, qNonconformity - allowedUncertainty);
+            rawCutoff = fallback + 0.5 * excessUncertainty;
             derivationBasis = String.format(java.util.Locale.US,
-                    "project nonconformity (1-alpha=%.2f) quantile over N=%d verdicts (spread=%.4f, range=[%.2f, %.2f])",
-                    1.0 - alpha, n, spread, minConf, maxConf);
+                    "zero-refutation upper risk barrier (1-alpha=%.2f, q_nonconf=%.4f, N=%d, spread=%.4f, range=[%.2f, %.2f])",
+                    1.0 - alpha, qNonconformity, n, spread, minConf, maxConf);
         }
 
         double bounded = round4(clampConformal(rawCutoff));

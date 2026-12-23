@@ -133,33 +133,55 @@ class Pass63TdmConformalJudgeTest {
         assertEquals(0.0, zeroSpread.spread(), 1e-6);
         assertEquals(0.75, zeroSpread.cutoff(), 1e-6);
 
-        // 3. Empirical clean distribution (N = 10, [0.82..0.98], alpha = 0.10) -> derived from distribution (0.82)
-        double[] cleanVals = {0.82, 0.85, 0.88, 0.90, 0.91, 0.92, 0.94, 0.95, 0.96, 0.98};
-        List<ConformalObservation> cleanSample = new ArrayList<>();
-        for (double v : cleanVals) {
-            cleanSample.add(new ConformalObservation(v, false, "CORROBORATED"));
+        // 3. Pass 6.6: Consistently high accuracy [0.96..0.99] with 0 post-merge refutations MUST NOT
+        //    punish the judge by inflating cutoff to 0.95 — valid PRs at 0.94 must still pass at fallback 0.75!
+        double[] highAccuracyVals = {0.96, 0.965, 0.97, 0.972, 0.975, 0.98, 0.982, 0.985, 0.988, 0.99};
+        List<ConformalObservation> highAccuracySample = new ArrayList<>();
+        for (double v : highAccuracyVals) {
+            highAccuracySample.add(new ConformalObservation(v, false, "CORROBORATED"));
         }
-        ConformalCutoffResult cleanDerived = pcs.computeDerivedConformalCutoffFromObservations(projectId, cleanSample);
-        assertTrue(cleanDerived.derived());
-        assertEquals("EMPIRICAL_CONFORMAL", cleanDerived.mode());
-        assertEquals(0.82, cleanDerived.cutoff(), 1e-4);
-        assertEquals(0.16, cleanDerived.spread(), 1e-4);
+        ConformalCutoffResult highAccDerived = pcs.computeDerivedConformalCutoffFromObservations(projectId, highAccuracySample);
+        assertTrue(highAccDerived.derived());
+        assertEquals("EMPIRICAL_CONFORMAL", highAccDerived.mode());
+        assertEquals(0.75, highAccDerived.cutoff(), 1e-4, "High accuracy must not inflate cutoff to 0.95");
 
-        // 4. Empirical adverse distribution (N = 10 with 4 REFUTED/UNDECIDABLE at [0.68, 0.76, 0.81, 0.87])
-        // Split-conformal upper quantile at alpha=0.10 -> ceil(5*0.9)=5 -> clamped to max adverse 0.87
-        List<ConformalObservation> adverseSample = List.of(
+        // 4. Pass 6.6: Judge degradation / noisy low confidences [0.35..0.45] MUST tighten cutoff UPWARD
+        //    (> 0.75), NEVER drop it down to 0.55!
+        double[] degradedVals = {0.35, 0.36, 0.37, 0.38, 0.39, 0.40, 0.41, 0.42, 0.44, 0.45};
+        List<ConformalObservation> degradedSample = new ArrayList<>();
+        for (double v : degradedVals) {
+            degradedSample.add(new ConformalObservation(v, false, "CORROBORATED"));
+        }
+        ConformalCutoffResult degradedDerived = pcs.computeDerivedConformalCutoffFromObservations(projectId, degradedSample);
+        assertTrue(degradedDerived.derived());
+        assertTrue(degradedDerived.cutoff() > 0.85,
+                "Degraded low confidence distribution must tighten cutoff upward, got " + degradedDerived.cutoff());
+
+        // 5. Pass 6.6: Pre-merge REFUTED (0.97) and conformal NEITHER/UNDECIDABLE abstentions (0.68)
+        //    MUST be excluded from calibration (no self-erosion of cutoff down to 0.68).
+        List<ConformalObservation> mixedWithPreMergeRejects = new ArrayList<>(highAccuracySample);
+        mixedWithPreMergeRejects.add(new ConformalObservation(0.97, true, "REFUTED"));
+        mixedWithPreMergeRejects.add(new ConformalObservation(0.68, true, "UNDECIDABLE"));
+        mixedWithPreMergeRejects.add(new ConformalObservation(0.67, true, "UNDECIDABLE"));
+        mixedWithPreMergeRejects.add(new ConformalObservation(0.66, true, "NEITHER"));
+        ConformalCutoffResult noSelfErosion = pcs.computeDerivedConformalCutoffFromObservations(projectId, mixedWithPreMergeRejects);
+        assertEquals(0.75, noSelfErosion.cutoff(), 1e-4, "Pre-merge REFUTED / NEITHER abstentions must not erode or inflate cutoff");
+
+        // 6. Confirmed post-merge false approvals (adverse=true on CORROBORATED verdicts at [0.68, 0.76, 0.81, 0.87])
+        //    -> split-conformal upper quantile at alpha=0.10 -> 0.87
+        List<ConformalObservation> postMergeRefutedSample = List.of(
                 new ConformalObservation(0.95, false, "CORROBORATED"),
                 new ConformalObservation(0.94, false, "CORROBORATED"),
                 new ConformalObservation(0.92, false, "CORROBORATED"),
                 new ConformalObservation(0.91, false, "CORROBORATED"),
                 new ConformalObservation(0.90, false, "CORROBORATED"),
                 new ConformalObservation(0.89, false, "CORROBORATED"),
-                new ConformalObservation(0.68, true, "REFUTED"),
-                new ConformalObservation(0.76, true, "REFUTED"),
-                new ConformalObservation(0.81, true, "UNDECIDABLE"),
-                new ConformalObservation(0.87, true, "REFUTED")
+                new ConformalObservation(0.68, true, "CORROBORATED"),
+                new ConformalObservation(0.76, true, "CORROBORATED"),
+                new ConformalObservation(0.81, true, "CORROBORATED"),
+                new ConformalObservation(0.87, true, "CORROBORATED")
         );
-        ConformalCutoffResult adverseDerived = pcs.computeDerivedConformalCutoffFromObservations(projectId, adverseSample);
+        ConformalCutoffResult adverseDerived = pcs.computeDerivedConformalCutoffFromObservations(projectId, postMergeRefutedSample);
         assertTrue(adverseDerived.derived());
         assertEquals("EMPIRICAL_CONFORMAL", adverseDerived.mode());
         assertEquals(0.87, adverseDerived.cutoff(), 1e-4);
@@ -251,13 +273,13 @@ class Pass63TdmConformalJudgeTest {
             assertTrue(receivedRequests.get(1).path("commitSha").asText().contains(":tdm-escalated:"));
             assertTrue(receivedRequests.get(0).path("prompt").asText().contains("PHASE A"));
 
-            // Escalated Carbon (Medium) refuted the stub
+            // Escalated Carbon (Medium) refuted the stub (0.68 < 0.75 risk barrier triggered escalation)
             assertEquals(BelnapStatus.FALSE, decision.belnapStatus());
             assertEquals("REFUTED", decision.verdict());
             assertFalse(decision.permitsMerge());
             assertTrue(decision.escalated());
             assertEquals("Gemini Carbon (Medium)", decision.judgeModel());
-            assertEquals(0.82, decision.conformalCutoff(), 1e-4);
+            assertEquals(0.75, decision.conformalCutoff(), 1e-4);
         } finally {
             server.stop(0);
         }
@@ -308,6 +330,52 @@ class Pass63TdmConformalJudgeTest {
             assertFalse(decision.permitsMerge());
             assertTrue(decision.reason().contains("SCOPE conformal abstention"));
             assertEquals(0.75, decision.conformalCutoff(), 1e-4);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void nullConfidenceCorroboratedNeverBypassesConformalCutoffAndEscalatesOrAbstains() throws Exception {
+        List<JsonNode> receivedRequests = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/judge", exchange -> {
+            String reqStr = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            receivedRequests.add(objectMapper.readTree(reqStr));
+
+            ObjectNode resp = objectMapper.createObjectNode();
+            resp.put("outcome", "TEXT");
+            resp.put("source", "agy:Gemini Carbon (High)");
+            // Omitted CONFIDENCE line -> decision.confidence() == null
+            resp.put("text", "VERDICT: CORROBORATED\nEVIDENCE: Looks good without confidence score.");
+            byte[] out = resp.toString().getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        server.start();
+        try {
+            UUID projectId = UUID.randomUUID();
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            JudgmentAgentClient client = new JudgmentAgentClient(objectMapper, baseUrl);
+            BlindAdversarialJudgeService judge = new BlindAdversarialJudgeService(client);
+
+            TaskEntity task = sampleTask(projectId, "Сервис замеров на Python 3.12");
+            // Author Neon (Medium) -> initial Neon (High) omits CONFIDENCE -> MUST escalate to Carbon (Medium)
+            // -> Carbon (Medium) also omits CONFIDENCE -> MUST fail-closed as BelnapStatus.NEITHER!
+            var decision = judge.judgeBeforeMerge(
+                    task, UUID.randomUUID(), "sha-null-conf",
+                    "diff --git a/server.py b/server.py\n+def handle(): pass",
+                    "Ran 3 tests OK",
+                    "Gemini Neon (Medium)");
+
+            assertEquals(2, receivedRequests.size(), "Missing CONFIDENCE must trigger escalation");
+            assertEquals(BelnapStatus.NEITHER, decision.belnapStatus(),
+                    "Missing CONFIDENCE must never silently merge as CORROBORATED");
+            assertFalse(decision.permitsMerge());
+            assertTrue(decision.reason().contains("missing/null"));
         } finally {
             server.stop(0);
         }

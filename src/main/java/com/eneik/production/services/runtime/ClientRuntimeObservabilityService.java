@@ -212,6 +212,8 @@ public class ClientRuntimeObservabilityService {
             observation.setHealthLatencyMs(health.latencyMs());
             if (health.error() != null) {
                 observation.setErrorText(health.error());
+            } else if (Boolean.FALSE.equals(health.boundarySmokePassed())) {
+                observation.setErrorText("BOUNDARY_SMOKE_5XX: boundary smoke failed on live runtime instance");
             }
 
             // Design shop Stage 4 (additive, DesignDriftMonitorService): piggyback on this same
@@ -384,6 +386,10 @@ public class ClientRuntimeObservabilityService {
 
     private boolean isHealthy(ClientRuntimeObservationEntity observation) {
         if (!observation.isLaunchSuccess()) {
+            return false;
+        }
+        String err = observation.getErrorText();
+        if (err != null && err.contains("BOUNDARY_SMOKE_")) {
             return false;
         }
         Integer status = observation.getHealthStatusCode();

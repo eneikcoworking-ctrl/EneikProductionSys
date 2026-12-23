@@ -57,7 +57,10 @@ public class RuntimeLauncherClient {
         }
     }
 
-    public record HealthCheckResult(Integer statusCode, long latencyMs, String error) {
+    public record HealthCheckResult(Integer statusCode, long latencyMs, String error, Boolean boundarySmokePassed) {
+        public HealthCheckResult(Integer statusCode, long latencyMs, String error) {
+            this(statusCode, latencyMs, error, null);
+        }
     }
 
     public record FetchResult(Integer statusCode, String body, long latencyMs, String error) {
@@ -89,19 +92,26 @@ public class RuntimeLauncherClient {
     }
 
     public HealthCheckResult healthcheck(String url) {
+        return healthcheck(url, true);
+    }
+
+    public HealthCheckResult healthcheck(String url, boolean runBoundarySmoke) {
         try {
-            Map<String, Object> body = Map.of("url", url);
+            Map<String, Object> body = Map.of("url", url, "run_boundary_smoke", runBoundarySmoke);
             var response = restTemplate.postForObject(baseUrl + "/healthcheck", body, Map.class);
             if (response == null) {
-                return new HealthCheckResult(null, 0, "empty response from runtime-launcher");
+                return new HealthCheckResult(null, 0, "empty response from runtime-launcher", null);
             }
             Object statusCode = response.get("status_code");
+            Object smokePassedObj = response.get("boundary_smoke_passed");
+            Boolean smokePassed = smokePassedObj instanceof Boolean b ? b : null;
             return new HealthCheckResult(
                     statusCode == null ? null : ((Number) statusCode).intValue(),
                     ((Number) response.getOrDefault("latency_ms", 0)).longValue(),
-                    (String) response.get("error"));
+                    (String) response.get("error"),
+                    smokePassed);
         } catch (RestClientException e) {
-            return new HealthCheckResult(null, 0, "runtime-launcher unreachable: " + e.getMessage());
+            return new HealthCheckResult(null, 0, "runtime-launcher unreachable: " + e.getMessage(), null);
         }
     }
 

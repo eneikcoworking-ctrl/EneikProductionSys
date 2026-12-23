@@ -215,10 +215,10 @@ class Pass64ReasoningBankGepaTest {
         capsule.setBaselineTokensPerMerged(95_000.0);
         capsule.setCreatedAt(Instant.now().minusSeconds(600));
 
-        // Source task + only 2 follow-up terminal tasks -> sourceTaskId MUST NOT count, so stay ACTIVE
-        TaskEntity sourceTask = terminalTask(project, sourceTaskId, Instant.now().minusSeconds(590));
-        TaskEntity follow1 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(300));
-        TaskEntity follow2 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(200));
+        // Source task + only 2 tagged follow-up tasks -> sourceTaskId MUST NOT count, so stay ACTIVE
+        TaskEntity sourceTask = terminalTask(project, sourceTaskId, Instant.now().minusSeconds(590), capsule.getId());
+        TaskEntity follow1 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(300), capsule.getId());
+        TaskEntity follow2 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(200), capsule.getId());
         when(taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId))
                 .thenReturn(List.of(follow2, follow1, sourceTask));
 
@@ -228,11 +228,11 @@ class Pass64ReasoningBankGepaTest {
         assertThat(capsule.getStatus()).isEqualTo(KaizenExperienceCapsuleEntity.STATUS_ACTIVE);
         assertThat(capsule.getTasksObservedAfterActivation()).isEqualTo(2);
 
-        // 3rd follow-up task completes, but Pareto front did NOT improve (FPY unchanged 0.75, tokens worsened 102k) -> REVERTED
-        TaskEntity follow3 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(60));
+        // 3rd tagged follow-up task completes, but Pareto front did NOT improve (FPY unchanged 0.75, tokens worsened 102k) -> REVERTED
+        TaskEntity follow3 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(60), capsule.getId());
         when(taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId))
                 .thenReturn(List.of(follow3, follow2, follow1, sourceTask));
-        when(sixSigmaAuditService.computePhysicalKpis(projectId))
+        when(sixSigmaAuditService.computePhysicalKpisFromEntities(eq(projectId), anyList(), eq(0L)))
                 .thenReturn(kpis(projectId, 0.75, 102_000.0, true, true));
 
         KaizenService.ParetoEvaluationSummary reverted = kaizenService.evaluateActiveCapsulesOnParetoFront(projectId);
@@ -255,7 +255,12 @@ class Pass64ReasoningBankGepaTest {
         goodCapsule.setBaselineFpy(0.75);
         goodCapsule.setBaselineTokensPerMerged(95_000.0);
         goodCapsule.setCreatedAt(Instant.now().minusSeconds(600));
-        when(sixSigmaAuditService.computePhysicalKpis(projectId))
+        TaskEntity g1 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(300), goodCapsule.getId());
+        TaskEntity g2 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(200), goodCapsule.getId());
+        TaskEntity g3 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(100), goodCapsule.getId());
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId))
+                .thenReturn(List.of(g3, g2, g1, sourceTask));
+        when(sixSigmaAuditService.computePhysicalKpisFromEntities(eq(projectId), anyList(), eq(0L)))
                 .thenReturn(kpis(projectId, 0.88, 72_000.0, true, true));
 
         KaizenService.ParetoEvaluationSummary confirmed = kaizenService.evaluateActiveCapsulesOnParetoFront(projectId);
@@ -264,6 +269,54 @@ class Pass64ReasoningBankGepaTest {
         assertThat(goodCapsule.getUtilityScore()).isGreaterThan(0.55);
         assertThat(goodCapsule.getCausalWitnessCount()).isEqualTo(2);
         assertThat(goodCapsule.getTokensDelta()).isEqualTo(-23_000.0);
+    }
+
+    @Test
+    void blockedTasksCountAsNegativeOutcomesAndUntaggedServiceTasksAreIgnored() {
+        UUID projectId = UUID.randomUUID();
+        ProjectEntity project = project(projectId, "pass66-blocked-capsule");
+
+        KaizenExperienceCapsuleEntity toxic = seedCapsule(projectId, "python", "D008",
+                "Toxic rule that breaks worker builds", "Bad advice", 0.60,
+                KaizenExperienceCapsuleEntity.STATUS_ACTIVE, 0.0);
+        toxic.setBaselineFpy(0.70);
+        toxic.setBaselineTokensPerMerged(65_000.0);
+        toxic.setCreatedAt(Instant.now().minusSeconds(600));
+
+        // 1. Untagged product tasks + service wishlistCompiler task MUST NOT count toward 3/3
+        TaskEntity untagged1 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(300), null);
+        TaskEntity untagged2 = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(250), null);
+        TaskEntity serviceTask = terminalTask(project, UUID.randomUUID(), Instant.now().minusSeconds(200), toxic.getId());
+        RoleEntity compilerRole = new RoleEntity();
+        compilerRole.setTag("wishlistCompiler");
+        serviceTask.setRole(compilerRole);
+
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId))
+                .thenReturn(List.of(serviceTask, untagged2, untagged1));
+
+        KaizenService.ParetoEvaluationSummary stillPending = kaizenService.evaluateActiveCapsulesOnParetoFront(projectId);
+        assertThat(stillPending.pendingCount()).isEqualTo(1);
+        assertThat(toxic.getTasksObservedAfterActivation()).isZero();
+        assertThat(toxic.getStatus()).isEqualTo(KaizenExperienceCapsuleEntity.STATUS_ACTIVE);
+
+        // 2. Three tagged product tasks enter TaskStatus.blocked (blocked_escalation after 2 failures):
+        //    MUST be counted as negative outcomes (window FPY = 0/3 = 0.0) -> auto-REVERTED!
+        TaskEntity blocked1 = blockedTask(project, UUID.randomUUID(), Instant.now().minusSeconds(150), toxic.getId());
+        TaskEntity blocked2 = blockedTask(project, UUID.randomUUID(), Instant.now().minusSeconds(120), toxic.getId());
+        TaskEntity blocked3 = blockedTask(project, UUID.randomUUID(), Instant.now().minusSeconds(90), toxic.getId());
+        when(taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId))
+                .thenReturn(List.of(blocked3, blocked2, blocked1, serviceTask, untagged1));
+        when(sixSigmaAuditService.computePhysicalKpisFromEntities(eq(projectId), anyList(), eq(0L)))
+                .thenReturn(new SixSigmaAuditService.PhysicalKpis(
+                        projectId, 0.0, 0.0, 0L, 0L, false,
+                        0.0, 120_000L, 0L, 0L, false,
+                        0.0, 0.0, 0L, false, 0L));
+
+        KaizenService.ParetoEvaluationSummary reverted = kaizenService.evaluateActiveCapsulesOnParetoFront(projectId);
+        assertThat(reverted.revertedCount()).isEqualTo(1);
+        assertThat(toxic.getTasksObservedAfterActivation()).isEqualTo(3);
+        assertThat(toxic.getPostFpy()).isEqualTo(0.0);
+        assertThat(toxic.getStatus()).isEqualTo(KaizenExperienceCapsuleEntity.STATUS_REVERTED);
     }
 
     @Test
@@ -394,13 +447,33 @@ class Pass64ReasoningBankGepaTest {
         return t;
     }
 
-    private TaskEntity terminalTask(ProjectEntity project, UUID id, Instant ts) {
+    private TaskEntity terminalTask(ProjectEntity project, UUID id, Instant ts, UUID taggedCapsuleId) {
         TaskEntity t = new TaskEntity();
         t.setId(id);
         t.setProject(project);
         t.setStatus(TaskStatus.done);
         t.setCreatedAt(ts);
         t.setUpdatedAt(ts);
+        if (taggedCapsuleId != null) {
+            ObjectNode p = objectMapper.createObjectNode();
+            p.set("kaizen_capsule_ids", objectMapper.createArrayNode().add(taggedCapsuleId.toString()));
+            t.setPayload(p);
+        }
+        return t;
+    }
+
+    private TaskEntity blockedTask(ProjectEntity project, UUID id, Instant ts, UUID taggedCapsuleId) {
+        TaskEntity t = new TaskEntity();
+        t.setId(id);
+        t.setProject(project);
+        t.setStatus(TaskStatus.blocked);
+        t.setCreatedAt(ts);
+        t.setUpdatedAt(ts);
+        if (taggedCapsuleId != null) {
+            ObjectNode p = objectMapper.createObjectNode();
+            p.set("kaizen_capsule_ids", objectMapper.createArrayNode().add(taggedCapsuleId.toString()));
+            t.setPayload(p);
+        }
         return t;
     }
 

@@ -6769,6 +6769,10 @@ public class ProjectFlowService {
                     }
                 } else if (st == TaskStatus.pending_review || st == TaskStatus.review) {
                     totalProjectWip++;
+                    java.util.List<String> ptScope = parseTaskScopePaths(pt.getFileScope());
+                    if (!ptScope.isEmpty() && pt.getId() != null) {
+                        activeTaskScopes.put(pt.getId(), ptScope);
+                    }
                 }
                 if ((st == TaskStatus.claimed || st == TaskStatus.in_progress
                         || st == TaskStatus.pending_review || st == TaskStatus.review)

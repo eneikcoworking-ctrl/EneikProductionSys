@@ -281,3 +281,107 @@ def test_pass51_judge_agy_endpoint_uses_gemini_subscription_and_blocks_claude():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_pass66_mask_retry_observations_never_amputates_original_task_brief():
+    verbose_refutation = "\n".join([f"Refutation detail line {i}: verbose trace" for i in range(45)])
+    brief_body = (
+        "Сервис замеров на Python 3.12 stdlib.\n"
+        "Endpoints:\n"
+        "- GET /health -> 200 OK\n"
+        "- POST /measurements -> 201 Created, validates numeric value\n"
+        "- GET /measurements -> 200 OK\n"
+    )
+    # Case 1: New Pass 6.6 explicit ### ORIGINAL TASK BRIEF heading
+    prompt_v2 = (
+        "### TASK DEFINITION\n"
+        "### BLIND ADVERSARIAL JUDGE REFUTATION FEEDBACK (Attempt #2/2, escalated to Carbon):\n"
+        f"{verbose_refutation}\n\n"
+        "### ORIGINAL TASK BRIEF\n"
+        f"{brief_body}\n"
+        "### EXISTING FILES IN SCOPE:\napp/server.py\n"
+    )
+    masked_v2, stats_v2 = bridge.mask_retry_observations(prompt_v2, attempt=2)
+    assert stats_v2["masked"] is True
+    assert "### ORIGINAL TASK BRIEF" in masked_v2
+    assert "POST /measurements" in masked_v2
+    assert "GET /health" in masked_v2
+
+    # Case 2: Legacy format without ### before Original task brief: (defense in depth)
+    prompt_legacy = (
+        "### TASK DEFINITION\n"
+        "### BLIND ADVERSARIAL JUDGE REFUTATION FEEDBACK (Attempt #2/2):\n"
+        f"{verbose_refutation}\n\n"
+        "Original task brief:\n"
+        f"{brief_body}\n"
+        "### EXISTING FILES IN SCOPE:\napp/server.py\n"
+    )
+    masked_legacy, stats_legacy = bridge.mask_retry_observations(prompt_legacy, attempt=2)
+    assert stats_legacy["masked"] is True
+    assert "Original task brief:" in masked_legacy
+    assert "POST /measurements" in masked_legacy
+    assert "GET /health" in masked_legacy
+
+
+def test_pass66_select_agy_models_no_double_shift_when_pre_escalated():
+    # When Java LocalAgyCommandBuilder already shifted Neon Medium -> Neon High on attempt=2,
+    # the bridge must NOT shift a second time to Carbon Medium.
+    cascade = bridge.select_agy_models(
+        "Gemini 4 Neon (High)",
+        {"attempt": 2, "escalate": False, "modelPreEscalated": True},
+    )
+    assert cascade == ["Gemini Neon (High)", "Gemini Carbon (Medium)"]
+
+
+def test_pass66_verify_worktree_disables_pyc_and_cleans_container_on_timeout():
+    import subprocess
+    import threading
+    import urllib.error
+    import urllib.request
+
+    server = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.SovereignBridgeHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    captured_cmds = []
+
+    def fake_run(cmd, **kwargs):
+        captured_cmds.append(cmd)
+        if cmd[:2] == ["docker", "run"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=280)
+        return subprocess.CompletedProcess(cmd, 0, stdout="removed", stderr="")
+
+    try:
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/verify-worktree",
+                data=json.dumps({
+                    "worktreePath": "/tmp/fake-wt",
+                    "command": ["python3", "-m", "unittest", "discover", "-s", "tests"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req)
+                assert False, "Expected HTTP 500 on timeout"
+            except urllib.error.HTTPError as e:
+                assert e.code == 500
+                body = json.loads(e.read().decode("utf-8"))
+                assert body["exitCode"] == 124
+
+        assert len(captured_cmds) == 2
+        run_cmd, rm_cmd = captured_cmds[0], captured_cmds[1]
+        assert "-e" in run_cmd and "PYTHONDONTWRITEBYTECODE=1" in run_cmd
+        assert "--name" in run_cmd
+        cname = run_cmd[run_cmd.index("--name") + 1]
+        assert cname.startswith("eneik-verify-")
+        assert rm_cmd == ["docker", "rm", "-f", cname]
+        # Ensure python bootstrap strips stale .pyc and runs with -B
+        sh_script = run_cmd[-1]
+        assert "*.pyc" in sh_script
+        assert "python -B" in sh_script
+    finally:
+        server.shutdown()
+        server.server_close()

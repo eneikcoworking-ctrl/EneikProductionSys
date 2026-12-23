@@ -1547,9 +1547,14 @@ public class AutoMergeService {
 
             String origDesc = reviewTask.getDescription() != null ? reviewTask.getDescription() : "";
             String marker = "### BLIND ADVERSARIAL JUDGE REFUTATION FEEDBACK";
-            String briefSeparator = "Original task brief:\n";
-            if (origDesc.contains(marker) && origDesc.contains(briefSeparator)) {
-                origDesc = origDesc.substring(origDesc.indexOf(briefSeparator) + briefSeparator.length());
+            String briefSeparator = "### ORIGINAL TASK BRIEF\n";
+            String legacyBriefSeparator = "Original task brief:\n";
+            if (origDesc.contains(marker)) {
+                if (origDesc.contains(briefSeparator)) {
+                    origDesc = origDesc.substring(origDesc.indexOf(briefSeparator) + briefSeparator.length());
+                } else if (origDesc.contains(legacyBriefSeparator)) {
+                    origDesc = origDesc.substring(origDesc.indexOf(legacyBriefSeparator) + legacyBriefSeparator.length());
+                }
             }
             String compactJudgeDigest = com.eneik.production.services.worker.verification.FailureDigestFormatter
                     .formatJudgeRefutation(safeReason, origDesc);

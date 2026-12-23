@@ -174,9 +174,14 @@ public class DeepSeekWorktreeExecutionEngine implements WorkerExecutionEngine {
             List<String> parsedDeclaredScope = fileScopeEnforcer.parseDeclaredScope(task.getFileScope());
             List<String> declaredScope = new ArrayList<>(parsedDeclaredScope != null ? parsedDeclaredScope : List.of());
             String rawScopedContent = worktreeManager.readScopedFiles(worktreePath, declaredScope);
-            ContractSkeletonExtractor.OneHopContractResult oneHop =
-                    ContractSkeletonExtractor.extractForWorkspace(worktreePath, declaredScope, declaredScope);
-            String skeletonBlock = oneHop != null ? oneHop.skeletonBlock() : "";
+            boolean descriptionAlreadyHasSkeleton = task.getDescription() != null
+                    && task.getDescription().contains("### 1-HOP CONTRACT SKELETON");
+            String skeletonBlock = "";
+            if (!descriptionAlreadyHasSkeleton) {
+                ContractSkeletonExtractor.OneHopContractResult oneHop =
+                        ContractSkeletonExtractor.extractForWorkspace(worktreePath, declaredScope, declaredScope);
+                skeletonBlock = oneHop != null ? oneHop.skeletonBlock() : "";
+            }
             StringBuilder contextBuilder = new StringBuilder();
             if (!repoTreeBlock.isEmpty()) {
                 contextBuilder.append(repoTreeBlock);

@@ -61,6 +61,13 @@ public class ProductLaunchabilityService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private SimulationStubDetector stubDetector;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.repositories.TaskRepository taskRepository;
+
+    public void setTaskRepository(com.eneik.production.repositories.TaskRepository taskRepository) {
+        this.taskRepository = taskRepository;
+    }
+
     // Self-injected proxy reference (2026-08-14, same pattern/reason as JulesDispatchService.self): a plain
     // `this.recordLaunchabilityResult(...)` call bypasses the Spring AOP proxy entirely, so
     // @Transactional(REQUIRES_NEW) on it would silently never activate. @Lazy breaks the constructor
@@ -117,6 +124,12 @@ public class ProductLaunchabilityService {
                 .fetchFileContent(project, project.getDefaultBranch(), COMPOSE_FILE_PATH)
                 .isPresent();
 
+        if (!hasComposeFile && hasPendingBuildPipelineTask(project.getId())) {
+            log.info("ProductLaunchabilityService: deferring runtime_observability_gap for project {} while planned Build Pipeline/Docker task is still open",
+                    project.getId());
+            return;
+        }
+
         String dockerfile = null;
         boolean hasFrontendMarker = false;
         if (hasComposeFile) {
@@ -170,6 +183,45 @@ public class ProductLaunchabilityService {
 
         project.setLaunchabilityCheckedAt(Instant.now());
         projectRepository.save(project);
+    }
+
+    boolean hasPendingBuildPipelineTask(java.util.UUID projectId) {
+        if (taskRepository == null || projectId == null) {
+            return false;
+        }
+        List<com.eneik.production.models.persistence.TaskEntity> tasks =
+                taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId);
+        if (tasks == null || tasks.isEmpty()) {
+            return false;
+        }
+        for (com.eneik.production.models.persistence.TaskEntity t : tasks) {
+            if (t == null || t.isTerminal() || t.isBaselineArchived()) {
+                continue;
+            }
+            if (isBuildPipelineOrDockerTask(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean isBuildPipelineOrDockerTask(com.eneik.production.models.persistence.TaskEntity task) {
+        if (task == null) {
+            return false;
+        }
+        if (task.getRole() != null && task.getRole().getTag() != null) {
+            String tag = task.getRole().getTag().toLowerCase(java.util.Locale.ROOT);
+            if (tag.contains("build") || tag.contains("devops") || tag.contains("deploy") || tag.contains("infra")) {
+                return true;
+            }
+        }
+        String combined = ((task.getTitle() != null ? task.getTitle() : "") + " "
+                + (task.getFileScope() != null ? task.getFileScope() : "") + " "
+                + (task.getDescription() != null ? task.getDescription() : ""))
+                .toLowerCase(java.util.Locale.ROOT);
+        return combined.contains("build pipeline")
+                || combined.contains("dockerfile")
+                || combined.contains("docker-compose");
     }
 
     /**

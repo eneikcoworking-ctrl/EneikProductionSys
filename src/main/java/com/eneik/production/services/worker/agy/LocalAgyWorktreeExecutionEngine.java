@@ -151,9 +151,14 @@ public class LocalAgyWorktreeExecutionEngine implements WorkerExecutionEngine {
                     ? selectGroundedFilesFromTree(task, repoFiles)
                     : declaredScope;
             String rawScopedContent = worktreeManager.readScopedFiles(worktreePath, filesToRead);
-            ContractSkeletonExtractor.OneHopContractResult oneHop =
-                    ContractSkeletonExtractor.extractForWorkspace(worktreePath, filesToRead, filesToRead);
-            String skeletonBlock = oneHop != null ? oneHop.skeletonBlock() : "";
+            boolean descriptionAlreadyHasSkeleton = task.getDescription() != null
+                    && task.getDescription().contains("### 1-HOP CONTRACT SKELETON");
+            String skeletonBlock = "";
+            if (!descriptionAlreadyHasSkeleton) {
+                ContractSkeletonExtractor.OneHopContractResult oneHop =
+                        ContractSkeletonExtractor.extractForWorkspace(worktreePath, filesToRead, filesToRead);
+                skeletonBlock = oneHop != null ? oneHop.skeletonBlock() : "";
+            }
             StringBuilder contextBuilder = new StringBuilder();
             if (!repoTreeBlock.isEmpty()) {
                 contextBuilder.append(repoTreeBlock);

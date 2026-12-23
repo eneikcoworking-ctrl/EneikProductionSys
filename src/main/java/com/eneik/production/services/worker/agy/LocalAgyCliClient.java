@@ -125,9 +125,15 @@ public class LocalAgyCliClient {
     }
 
     public record ProcessResult(int exitCode, String stdout, String stderr,
-                                int promptTokens, int completionTokens, int cachedTokens, int tokensUsed) {
+                                int promptTokens, int completionTokens, int cachedTokens, int tokensUsed,
+                                String actualModel) {
         public ProcessResult(int exitCode, String stdout, String stderr) {
-            this(exitCode, stdout, stderr, 0, 0, 0, 0);
+            this(exitCode, stdout, stderr, 0, 0, 0, 0, null);
+        }
+
+        public ProcessResult(int exitCode, String stdout, String stderr,
+                             int promptTokens, int completionTokens, int cachedTokens, int tokensUsed) {
+            this(exitCode, stdout, stderr, promptTokens, completionTokens, cachedTokens, tokensUsed, null);
         }
     }
 
@@ -264,7 +270,10 @@ public class LocalAgyCliClient {
         if (promptTokens == 0 && completionTokens == 0 && tokensUsed > 0) {
             promptTokens = tokensUsed;
         }
-        return outputParser.parse(stdout, model, cachedTokens, promptTokens, completionTokens);
+        String effectiveModel = (result.actualModel() != null && !result.actualModel().isBlank())
+                ? result.actualModel()
+                : model;
+        return outputParser.parse(stdout, effectiveModel, cachedTokens, promptTokens, completionTokens);
     }
 
     public static int resolveTaskAttempt(TaskEntity task) {
@@ -296,7 +305,10 @@ public class LocalAgyCliClient {
             req.put("user", executionUser);
             req.put("model", model);
             req.put("attempt", effectiveAttempt);
-            req.put("escalate", effectiveAttempt >= 2);
+            // LocalAgyCommandBuilder.resolveModel(cynefin, effectiveAttempt) already applied the
+            // attempt >= 2 rung shift on the Java side; tell the bridge not to double-shift.
+            req.put("escalate", false);
+            req.put("modelPreEscalated", true);
             if (taskId != null && !taskId.isBlank()) {
                 req.put("taskId", taskId);
             }
@@ -335,7 +347,8 @@ public class LocalAgyCliClient {
                     int promptTokens = root.has("promptTokens") ? Math.max(0, root.get("promptTokens").asInt(0)) : 0;
                     int completionTokens = root.has("completionTokens") ? Math.max(0, root.get("completionTokens").asInt(0)) : 0;
                     int cachedTokens = root.has("cachedTokens") ? Math.max(0, root.get("cachedTokens").asInt(0)) : 0;
-                    return new ProcessResult(exitCode, stdout, stderr, promptTokens, completionTokens, cachedTokens, tokensUsed);
+                    String actualModel = extractActualModelFromBridgeResponse(root);
+                    return new ProcessResult(exitCode, stdout, stderr, promptTokens, completionTokens, cachedTokens, tokensUsed, actualModel);
                 }
 
                 // 503 (operator pause / Quota Governor) and 429 (task token cap / quota exhausted) are
@@ -370,6 +383,26 @@ public class LocalAgyCliClient {
         }
 
         throw new IOException("All Sovereign Host Bridge endpoints failed. Last error: " + (lastException != null ? lastException.getMessage() : "unknown"), lastException);
+    }
+
+    static String extractActualModelFromBridgeResponse(com.fasterxml.jackson.databind.JsonNode root) {
+        if (root == null) {
+            return null;
+        }
+        String modelUsed = root.path("modelUsed").asText("").trim();
+        if (!modelUsed.isEmpty()) {
+            return modelUsed;
+        }
+        String provider = root.path("provider").asText("").trim();
+        if (provider.isEmpty()) {
+            return null;
+        }
+        int colon = provider.indexOf(':');
+        if (colon >= 0 && colon + 1 < provider.length()) {
+            String stripped = provider.substring(colon + 1).trim();
+            return stripped.isEmpty() ? null : stripped;
+        }
+        return provider;
     }
 
     static final class BridgePolicyRejectionException extends IOException {

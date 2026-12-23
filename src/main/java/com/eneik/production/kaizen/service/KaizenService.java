@@ -1542,20 +1542,19 @@ public class KaizenService {
                     ? capsule.getProjectId()
                     : (projectId != null ? projectId : (sixSigmaAuditService != null ? sixSigmaAuditService.getActiveProjectId() : null));
 
-            int observed = countPostCapsuleTerminalTasks(capsule, capsuleProjectId);
+            List<TaskEntity> observedTasks = findPostCapsuleObservedTasks(capsule, capsuleProjectId);
+            int observed = observedTasks.size();
             capsule.setTasksObservedAfterActivation(observed);
             int required = Math.max(1, capsule.getRequiredConfirmationTasks());
             if (observed < required) {
                 experienceCapsuleRepository.save(capsule);
                 pending++;
-                log.info("[KAIZEN-CAPSULE][PARETO-PENDING] Capsule {} ({}/{}) awaits confirmation ({}/{} follow-up tasks).",
+                log.info("[KAIZEN-CAPSULE][PARETO-PENDING] Capsule {} ({}/{}) awaits confirmation ({}/{} tagged follow-up tasks).",
                         capsule.getId(), capsule.getStackTag(), capsule.getDefectCode(), observed, required);
                 continue;
             }
 
-            SixSigmaAuditService.PhysicalKpis postKpis = sixSigmaAuditService != null
-                    ? sixSigmaAuditService.computePhysicalKpis(capsuleProjectId)
-                    : null;
+            SixSigmaAuditService.PhysicalKpis postKpis = computePostCapsuleWindowKpis(capsuleProjectId, observedTasks);
             boolean improved = isParetoFrontImproved(
                     capsule.getBaselineFpy(),
                     capsule.getBaselineTokensPerMerged(),
@@ -1667,40 +1666,139 @@ public class KaizenService {
         return fpyStrictlyImproved || tokensStrictlyImproved;
     }
 
-    private int countPostCapsuleTerminalTasks(KaizenExperienceCapsuleEntity capsule, UUID projectId) {
-        if (capsule == null || capsule.getCreatedAt() == null) {
-            return 0;
+    /**
+     * Pass 6.6: Selects ONLY real product follow-up tasks explicitly tagged with this capsule's ID in
+     * {@code payload.kaizen_capsule_ids} after {@code capsule.createdAt}, including {@link TaskStatus#blocked}
+     * (e.g. {@code blocked_escalation} after 2 failed attempts) as negative outcomes so toxic capsules
+     * cannot hide in non-terminal blocked state, while service tasks (wishlistCompiler/carrier) and
+     * untagged tasks never pollute the 3-task evaluation window.
+     */
+    private List<TaskEntity> findPostCapsuleObservedTasks(KaizenExperienceCapsuleEntity capsule, UUID projectId) {
+        if (capsule == null || capsule.getId() == null || capsule.getCreatedAt() == null) {
+            return List.of();
         }
         List<TaskEntity> candidates = projectId != null
                 ? taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId)
-                : taskRepository.findByStatusIn(List.of(TaskStatus.done, TaskStatus.failed, TaskStatus.spike_completed));
+                : taskRepository.findByStatusIn(List.of(
+                        TaskStatus.done, TaskStatus.failed, TaskStatus.spike_completed, TaskStatus.blocked));
         if (candidates == null || candidates.isEmpty()) {
-            return 0;
+            return List.of();
         }
-        String capsuleIdStr = capsule.getId() != null ? capsule.getId().toString() : null;
-        int count = 0;
+        String capsuleIdStr = capsule.getId().toString();
+        List<TaskEntity> observed = new ArrayList<>();
         for (TaskEntity t : candidates) {
-            if (t == null || t.isBaselineArchived() || !t.isTerminal()) {
+            if (t == null || t.isBaselineArchived()) {
                 continue;
             }
             if (capsule.getSourceTaskId() != null && capsule.getSourceTaskId().equals(t.getId())) {
                 continue;
             }
-            boolean explicitlyTagged = false;
-            if (capsuleIdStr != null && t.getPayload() != null && t.getPayload().path("kaizen_capsule_ids").isArray()) {
-                for (var n : t.getPayload().path("kaizen_capsule_ids")) {
-                    if (capsuleIdStr.equals(n.asText())) {
-                        explicitlyTagged = true;
-                        break;
-                    }
-                }
+            TaskStatus st = t.getStatus();
+            boolean isObservedOutcome = t.isTerminal() || st == TaskStatus.blocked;
+            if (!isObservedOutcome) {
+                continue;
+            }
+            if (isServiceOrNonProductTask(t)) {
+                continue;
+            }
+            if (!isTaskTaggedWithCapsule(t, capsuleIdStr)) {
+                continue;
             }
             Instant ts = t.getUpdatedAt() != null ? t.getUpdatedAt() : t.getCreatedAt();
-            if (explicitlyTagged || (ts != null && !ts.isBefore(capsule.getCreatedAt()))) {
-                count++;
+            if (ts == null || !ts.isBefore(capsule.getCreatedAt())) {
+                observed.add(t);
             }
         }
-        return count;
+        return observed;
+    }
+
+    private static boolean isTaskTaggedWithCapsule(TaskEntity task, String capsuleIdStr) {
+        if (task == null || capsuleIdStr == null || task.getPayload() == null) {
+            return false;
+        }
+        var idsNode = task.getPayload().path("kaizen_capsule_ids");
+        if (!idsNode.isArray()) {
+            return false;
+        }
+        for (var n : idsNode) {
+            if (capsuleIdStr.equals(n.asText())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isServiceOrNonProductTask(TaskEntity task) {
+        if (task == null) {
+            return true;
+        }
+        if (task.getRole() != null && task.getRole().getTag() != null) {
+            String roleTag = task.getRole().getTag().trim().toLowerCase(Locale.ROOT);
+            if (roleTag.contains("wishlistcompiler") || roleTag.contains("carrier")
+                    || roleTag.equals("system") || roleTag.equals("orchestrator")) {
+                return true;
+            }
+        }
+        String title = task.getTitle() != null ? task.getTitle().trim().toLowerCase(Locale.ROOT) : "";
+        return title.startsWith("[carrier]") || title.startsWith("wishlistcompiler:");
+    }
+
+    /**
+     * Computes windowed PhysicalKpis strictly over the capsule's tagged post-activation tasks
+     * (never diluted by cumulative project history before capsule activation), counting
+     * {@link TaskStatus#blocked} tasks in the FPY denominator as failed outcomes.
+     */
+    private SixSigmaAuditService.PhysicalKpis computePostCapsuleWindowKpis(UUID projectId, List<TaskEntity> observedTasks) {
+        if (observedTasks == null || observedTasks.isEmpty()) {
+            return null;
+        }
+        long blockedCount = observedTasks.stream()
+                .filter(t -> t != null && t.getStatus() == TaskStatus.blocked)
+                .count();
+
+        SixSigmaAuditService.PhysicalKpis windowKpis = sixSigmaAuditService != null
+                ? sixSigmaAuditService.computePhysicalKpisFromEntities(projectId, observedTasks, 0L)
+                : null;
+
+        if (windowKpis == null) {
+            long doneFirstPass = observedTasks.stream()
+                    .filter(t -> t != null
+                            && (t.getStatus() == TaskStatus.done || t.getStatus() == TaskStatus.spike_completed)
+                            && t.getRetryCount() == 0
+                            && !t.deliveryRefuted())
+                    .count();
+            long denom = observedTasks.size();
+            double fpy = denom > 0 ? (double) doneFirstPass / denom : 0.0;
+            return new SixSigmaAuditService.PhysicalKpis(
+                    projectId, fpy, fpy * 100.0, doneFirstPass, denom, denom > 0,
+                    0.0, 0L, 0L, 0L, false,
+                    0.0, 0.0, 0L, false, 0L);
+        }
+
+        if (blockedCount == 0L) {
+            return windowKpis;
+        }
+
+        long adjustedDenom = windowKpis.terminalSampleSize() + blockedCount;
+        double adjustedFpy = adjustedDenom > 0 ? (double) windowKpis.firstPassSuccessCount() / adjustedDenom : 0.0;
+        return new SixSigmaAuditService.PhysicalKpis(
+                windowKpis.projectId(),
+                adjustedFpy,
+                adjustedFpy * 100.0,
+                windowKpis.firstPassSuccessCount(),
+                adjustedDenom,
+                adjustedDenom > 0,
+                windowKpis.tokensPerMergedTask(),
+                windowKpis.totalBillableTokens(),
+                windowKpis.totalCachedTokens(),
+                windowKpis.mergedTasksCount(),
+                windowKpis.tokensMeasured(),
+                windowKpis.postMergeRefutationRate(),
+                windowKpis.postMergeRefutationPercent(),
+                windowKpis.refutedMergedCount(),
+                windowKpis.refutationMeasured(),
+                windowKpis.archivedBaselineTasksExcluded()
+        );
     }
 
     private static double scoreCapsuleForSelection(
