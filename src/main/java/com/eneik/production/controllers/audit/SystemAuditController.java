@@ -102,11 +102,13 @@ public class SystemAuditController {
         out.put("projectId", pId);
         if (processControlService != null) {
             var decision = processControlService.evaluatePhysicalKpiControl(pId, false);
+            var conformal = processControlService.computeDerivedConformalCutoff(pId);
             out.put("lineStopRequired", decision.lineStopRequired());
             out.put("summaryReason", decision.summaryReason());
             out.put("physicalKpis", decision.physicalKpis());
             out.put("breaches", decision.breaches());
             out.put("controlLimits", decision.controlLimits());
+            out.put("conformalCutoff", conformal);
             out.put("evaluatedAt", decision.evaluatedAt());
         } else {
             out.put("lineStopRequired", false);

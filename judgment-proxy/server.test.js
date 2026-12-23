@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const {
   loadConfig,
+  resolveAgyJudgeModel,
   createJudgmentProxy,
   sanitizeJsonControlChars,
   parseJsonResilient,
@@ -591,6 +592,85 @@ test('Pass 5.1: default primary is AGY Gemini subscription via bridge, with Deep
     await closeServer(proxy.server);
     await closeServer(mockBridge.server);
     await closeServer(mockDeepSeek.server);
+    fs.rmSync(shadowDir, { recursive: true, force: true });
+  }
+});
+
+test('Pass 6.3: TDM asymmetric judge model escalation and cache isolation per judge model', async () => {
+  const cfg = loadConfig({ JUDGMENT_PRIMARY: 'agy', JUDGMENT_AGY_MODEL: 'Gemini Neon (High)' });
+
+  // Strict asymmetric ladder: judge > author wherever ladder permits; Claude/Hydrogen rejected
+  assert.equal(resolveAgyJudgeModel({ authorModel: 'Gemini Neon (Medium)' }, cfg), 'Gemini Neon (High)');
+  assert.equal(resolveAgyJudgeModel({ authorModel: 'Gemini Neon (High)' }, cfg), 'Gemini Carbon (Medium)');
+  assert.equal(resolveAgyJudgeModel({ authorModel: 'Gemini Carbon (Medium)' }, cfg), 'Gemini Carbon (High)');
+  assert.equal(resolveAgyJudgeModel({ authorModel: 'Gemini Carbon (High)' }, cfg), 'Gemini Carbon (High)');
+  assert.equal(resolveAgyJudgeModel({ authorModel: 'Gemini Neon (High)', model: 'Claude Sonnet 5.5' }, cfg), 'Gemini Carbon (Medium)');
+  assert.equal(resolveAgyJudgeModel({ authorModel: 'Gemini Neon (Medium)', model: 'Gemini Hydrogen (Low)' }, cfg), 'Gemini Neon (High)');
+
+  const seenBridgeCalls = [];
+  const mockBridge = await startMockHttpServer((req, res, body) => {
+    if (req.url === '/judge-agy') {
+      seenBridgeCalls.push({ model: body.model, authorModel: body.authorModel });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        text: `VERDICT: CORROBORATED\nCONFIDENCE: ${body.model.includes('Carbon') ? '0.94' : '0.66'}\nCOUNTEREXAMPLES_CHECKED: 3/3`,
+        provider: `agy:${body.model}`,
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const shadowDir = createTempShadowDir();
+  const proxy = createJudgmentProxy({
+    shadowDir,
+    primary: 'agy',
+    bridgeBaseUrl: mockBridge.baseUrl,
+    agyModel: 'Gemini Neon (High)',
+    deepseekApiKey: '',
+    geminiApiKey: '',
+    allowHeuristicFallback: false,
+  });
+  const url = await startServer(proxy.server);
+
+  try {
+    // 1. Author Neon (High) automatically escalates judge to Carbon (Medium)
+    const r1 = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'TDM prompt for PR',
+        schema: {},
+        commitSha: 'sha-tdm-1',
+        authorModel: 'Gemini Neon (High)',
+      }),
+    }).then((r) => r.json());
+    assert.equal(r1.outcome, 'TEXT');
+    assert.equal(r1.source, 'agy:Gemini Carbon (Medium)');
+    assert.equal(seenBridgeCalls[0].model, 'Gemini Carbon (Medium)');
+    assert.equal(seenBridgeCalls[0].authorModel, 'Gemini Neon (High)');
+
+    // 2. Explicit escalation to Carbon (High) for the SAME commitSha must NOT hit the Carbon (Medium) cache
+    const r2 = await fetch(`${url}/judge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'TDM prompt for PR',
+        schema: {},
+        commitSha: 'sha-tdm-1',
+        authorModel: 'Gemini Neon (High)',
+        model: 'Gemini Carbon (High)',
+      }),
+    }).then((r) => r.json());
+    assert.equal(r2.outcome, 'TEXT');
+    assert.equal(r2.source, 'agy:Gemini Carbon (High)');
+    assert.equal(seenBridgeCalls.length, 2);
+    assert.equal(seenBridgeCalls[1].model, 'Gemini Carbon (High)');
+  } finally {
+    await closeServer(proxy.server);
+    await closeServer(mockBridge.server);
     fs.rmSync(shadowDir, { recursive: true, force: true });
   }
 });

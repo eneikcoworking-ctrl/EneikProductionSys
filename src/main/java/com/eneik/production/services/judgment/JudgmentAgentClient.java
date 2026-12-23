@@ -313,6 +313,14 @@ public class JudgmentAgentClient {
      * (fail-closed: retry/escalate, NEVER fake SATISFIED).
      */
     public TextJudgmentResult judgeBlindText(String prompt, String systemInstruction, String commitSha) {
+        return judgeBlindText(prompt, systemInstruction, commitSha, null, null);
+    }
+
+    /**
+     * Pass 6.3 (TDM): Blind text judgment with explicit judge model escalation and PR author model metadata.
+     */
+    public TextJudgmentResult judgeBlindText(String prompt, String systemInstruction, String commitSha,
+                                             String judgeModel, String authorModel) {
         try {
             ObjectNode body = objectMapper.createObjectNode();
             body.put("prompt", withinChannel(
@@ -320,6 +328,12 @@ public class JudgmentAgentClient {
             body.set("schema", objectMapper.createObjectNode()); // no schema: the caller parses its own format
             if (commitSha != null && !commitSha.isBlank()) {
                 body.put("commitSha", commitSha.trim());
+            }
+            if (judgeModel != null && !judgeModel.isBlank()) {
+                body.put("model", judgeModel.trim());
+            }
+            if (authorModel != null && !authorModel.isBlank()) {
+                body.put("authorModel", authorModel.trim());
             }
 
             HttpRequest request = HttpRequest.newBuilder(URI.create(sidecarUrl + "/judge"))

@@ -178,13 +178,41 @@ public class FactoryRecordService {
     public FactoryRecordEntity recordBlindJudgeVerdict(TaskEntity task, UUID sessionId, String commitSha,
                                                        String belnapStatus, String verdict, String reason,
                                                        String source) {
+        return recordBlindJudgeVerdict(task, sessionId, commitSha, belnapStatus, verdict, reason, source,
+                null, null, null, null, false, false);
+    }
+
+    /**
+     * Pass 6.3: Records TDM blind judge verdict with calibration confidence, derived SCOPE cutoff,
+     * and asymmetric judge/author model metadata into factory_records (no DB migration required).
+     */
+    public FactoryRecordEntity recordBlindJudgeVerdict(TaskEntity task, UUID sessionId, String commitSha,
+                                                       String belnapStatus, String verdict, String reason,
+                                                       String source,
+                                                       Double confidence, Double conformalCutoff,
+                                                       String judgeModel, String authorModel,
+                                                       boolean tdmStructured, boolean escalated) {
         ObjectNode payload = objectMapper.createObjectNode();
         payload.put("belnapStatus", belnapStatus != null ? belnapStatus : "NEITHER");
         payload.put("verdict", verdict != null ? verdict : "UNDECIDABLE");
         payload.put("reason", reason != null ? reason : "");
         payload.put("source", source != null ? source : "unknown");
+        payload.put("tdmStructured", tdmStructured);
+        payload.put("escalated", escalated);
         if (commitSha != null) {
             payload.put("commitSha", commitSha);
+        }
+        if (confidence != null && Double.isFinite(confidence)) {
+            payload.put("confidence", confidence);
+        }
+        if (conformalCutoff != null && Double.isFinite(conformalCutoff)) {
+            payload.put("conformalCutoff", conformalCutoff);
+        }
+        if (judgeModel != null && !judgeModel.isBlank()) {
+            payload.put("judgeModel", judgeModel);
+        }
+        if (authorModel != null && !authorModel.isBlank()) {
+            payload.put("authorModel", authorModel);
         }
 
         FactoryRecordEntity entity = new FactoryRecordEntity();
@@ -201,6 +229,13 @@ public class FactoryRecordService {
         entity.setCommitSha(commitSha);
         entity.setCreatedAt(Instant.now());
         return repository.save(entity);
+    }
+
+    public List<FactoryRecordEntity> findByProjectAndType(UUID projectId, String recordType) {
+        if (projectId == null || recordType == null) {
+            return List.of();
+        }
+        return repository.findByProjectIdAndRecordTypeOrderByCreatedAtDesc(projectId, recordType);
     }
 
     public Optional<FactoryRecordEntity> findLatestByTaskAndType(UUID taskId, String recordType) {

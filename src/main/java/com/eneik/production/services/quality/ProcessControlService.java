@@ -67,6 +67,35 @@ public class ProcessControlService {
     public static final long DEFAULT_SPC_MIN_TOKENS_SAMPLE = 3L;
     public static final long DEFAULT_SPC_MIN_REFUTATION_SAMPLE = 4L;
 
+    // Pass 6.3: SCOPE Conformal Risk Control (ALONZO_CHERCH_21_DERIVED_CUTOFF)
+    public static final double DEFAULT_CONFORMAL_ALPHA = 0.10;
+    public static final int DEFAULT_CONFORMAL_MIN_SAMPLE = 10;
+    public static final double DEFAULT_CONFORMAL_FALLBACK_CUTOFF = 0.75;
+    public static final double DEFAULT_CONFORMAL_FLOOR = 0.55;
+    public static final double DEFAULT_CONFORMAL_CEILING = 0.95;
+
+    @Value("${spc.conformal.alpha:0.10}")
+    private double conformalAlpha = DEFAULT_CONFORMAL_ALPHA;
+
+    @Value("${spc.conformal.min-sample:10}")
+    private int conformalMinSample = DEFAULT_CONFORMAL_MIN_SAMPLE;
+
+    @Value("${spc.conformal.fallback-cutoff:0.75}")
+    private double conformalFallbackCutoff = DEFAULT_CONFORMAL_FALLBACK_CUTOFF;
+
+    @Value("${spc.conformal.floor:0.55}")
+    private double conformalFloor = DEFAULT_CONFORMAL_FLOOR;
+
+    @Value("${spc.conformal.ceiling:0.95}")
+    private double conformalCeiling = DEFAULT_CONFORMAL_CEILING;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.services.verification.FactoryRecordService factoryRecordService;
+
+    public void setFactoryRecordService(com.eneik.production.services.verification.FactoryRecordService factoryRecordService) {
+        this.factoryRecordService = factoryRecordService;
+    }
+
     @Value("${spc.min-fpy:0.50}")
     private double spcMinFpy = DEFAULT_SPC_MIN_FPY;
 
@@ -428,6 +457,10 @@ public class ProcessControlService {
         limits.put("minTokensSample", spcMinTokensSample);
         limits.put("maxPostMergeRefutationRate", spcMaxPostMergeRefutationRate);
         limits.put("minRefutationSample", spcMinRefutationSample);
+        ConformalCutoffResult conformal = computeDerivedConformalCutoff(projectId);
+        limits.put("conformalCutoff", conformal.cutoff());
+        limits.put("conformalMode", conformal.mode());
+        limits.put("conformalDerived", conformal.derived());
 
         return new SpcLineControlDecision(
                 projectId,
@@ -441,6 +474,187 @@ public class ProcessControlService {
 
     public boolean isLineStopActive(UUID projectId) {
         return evaluatePhysicalKpiControl(projectId, false).lineStopRequired();
+    }
+
+    /**
+     * Pass 6.3 (SCOPE Conformal Risk Control / ALONZO_CHERCH_21_DERIVED_CUTOFF):
+     * Single historical blind-judge calibration observation belonging strictly to one project.
+     */
+    public record ConformalObservation(double confidence, boolean adverse, String verdict) {}
+
+    /**
+     * Pass 6.3: Result of Church's derived cutoff derivation from the project's own score distribution.
+     * Explicitly distinguishes empirical derivation (N >= minSample & spread > 0) from declared cold-start
+     * or zero-spread fallbacks so no cutoff ever masquerades as empirical without data.
+     */
+    public record ConformalCutoffResult(
+            UUID projectId,
+            double cutoff,
+            double alpha,
+            int sampleSize,
+            int minSampleSize,
+            boolean derived,
+            String mode,
+            double spread,
+            String explanation
+    ) {}
+
+    public static ConformalCutoffResult coldStartFallbackCutoff(UUID projectId) {
+        return new ConformalCutoffResult(
+                projectId,
+                DEFAULT_CONFORMAL_FALLBACK_CUTOFF,
+                DEFAULT_CONFORMAL_ALPHA,
+                0,
+                DEFAULT_CONFORMAL_MIN_SAMPLE,
+                false,
+                "DECLARED_COLD_START",
+                0.0,
+                "Declared fallback cutoff (0.75) used because calibration sample size 0 < 10 (ALONZO_CHERCH_21_DERIVED_CUTOFF)."
+        );
+    }
+
+    /**
+     * Computes the project-scoped SCOPE conformal cutoff from persisted blind-judge verdicts in factory_records.
+     * Strictly scoped to {@code projectId} — never mixes calibration distributions across projects.
+     */
+    public ConformalCutoffResult computeDerivedConformalCutoff(UUID projectId) {
+        if (projectId == null || factoryRecordService == null) {
+            return computeDerivedConformalCutoffFromObservations(projectId, List.of());
+        }
+        var records = factoryRecordService.findByProjectAndType(
+                projectId, com.eneik.production.services.verification.FactoryRecordService.TYPE_BLIND_JUDGE);
+        List<ConformalObservation> observations = new ArrayList<>();
+        for (var rec : records) {
+            if (rec == null || rec.getPayloadJson() == null) continue;
+            var payload = rec.getPayloadJson();
+            if (!payload.has("confidence") || !payload.get("confidence").isNumber()) continue;
+            double conf = payload.get("confidence").asDouble();
+            if (!Double.isFinite(conf) || conf < 0.0 || conf > 1.0) continue;
+            String belnap = payload.path("belnapStatus").asText("").trim().toUpperCase(java.util.Locale.ROOT);
+            String verdict = payload.path("verdict").asText("").trim().toUpperCase(java.util.Locale.ROOT);
+            boolean adverse = "FALSE".equals(belnap) || "NEITHER".equals(belnap)
+                    || "REFUTED".equals(verdict) || "UNDECIDABLE".equals(verdict);
+            observations.add(new ConformalObservation(conf, adverse, verdict));
+        }
+        return computeDerivedConformalCutoffFromObservations(projectId, observations);
+    }
+
+    /**
+     * Pure deterministic SCOPE Split Conformal cutoff derivation (ALONZO_CHERCH_21_DERIVED_CUTOFF):
+     * - When N < minSample (default 10): returns declared fallback cutoff with mode=DECLARED_COLD_START.
+     * - When empirical spread == 0 (all scores identical): returns declared fallback cutoff with mode=DECLARED_ZERO_SPREAD.
+     * - When N >= minSample and spread > 0:
+     *     * If adverse (REFUTED/UNDECIDABLE) observations >= 3, derives the finite-sample (1 - alpha)
+     *       split-conformal upper quantile of adverse confidences to bound false-approval risk <= alpha.
+     *     * Otherwise derives the finite-sample (1 - alpha) split-conformal boundary of nonconformity scores
+     *       s_i = 1 - c_i across the project's own distribution: cutoff = 1 - q_{1-alpha}(s).
+     */
+    public ConformalCutoffResult computeDerivedConformalCutoffFromObservations(
+            UUID projectId, List<ConformalObservation> observations) {
+        double alpha = Math.max(0.01, Math.min(0.49, conformalAlpha));
+        int minSample = Math.max(2, conformalMinSample);
+        double fallback = clampConformal(conformalFallbackCutoff);
+
+        List<ConformalObservation> valid = observations == null ? List.of() : observations.stream()
+                .filter(o -> o != null && Double.isFinite(o.confidence()) && o.confidence() >= 0.0 && o.confidence() <= 1.0)
+                .toList();
+        int n = valid.size();
+
+        if (n < minSample) {
+            return new ConformalCutoffResult(
+                    projectId,
+                    fallback,
+                    alpha,
+                    n,
+                    minSample,
+                    false,
+                    "DECLARED_COLD_START",
+                    0.0,
+                    String.format(java.util.Locale.US,
+                            "Declared fallback cutoff %.2f used because project calibration sample %d < minSample %d (ALONZO_CHERCH_21_DERIVED_CUTOFF).",
+                            fallback, n, minSample)
+            );
+        }
+
+        double minConf = valid.stream().mapToDouble(ConformalObservation::confidence).min().orElse(0.0);
+        double maxConf = valid.stream().mapToDouble(ConformalObservation::confidence).max().orElse(0.0);
+        double spread = Math.max(0.0, maxConf - minConf);
+
+        if (spread < 1e-6) {
+            return new ConformalCutoffResult(
+                    projectId,
+                    fallback,
+                    alpha,
+                    n,
+                    minSample,
+                    false,
+                    "DECLARED_ZERO_SPREAD",
+                    0.0,
+                    String.format(java.util.Locale.US,
+                            "Declared fallback cutoff %.2f used because calibration scores have zero spread (all %.4f across N=%d; ALONZO_CHERCH_21_DERIVED_CUTOFF).",
+                            fallback, minConf, n)
+            );
+        }
+
+        List<Double> adverseConfs = valid.stream()
+                .filter(ConformalObservation::adverse)
+                .map(ConformalObservation::confidence)
+                .sorted()
+                .toList();
+
+        double rawCutoff;
+        String derivationBasis;
+        if (adverseConfs.size() >= 3) {
+            rawCutoff = splitConformalUpperQuantile(adverseConfs, alpha);
+            derivationBasis = String.format(java.util.Locale.US,
+                    "adverse split-conformal (1-alpha=%.2f) quantile over %d refuted/undecidable verdicts (N=%d, spread=%.4f)",
+                    1.0 - alpha, adverseConfs.size(), n, spread);
+        } else {
+            List<Double> nonconformitySorted = valid.stream()
+                    .map(o -> 1.0 - o.confidence())
+                    .sorted()
+                    .toList();
+            double qNonconformity = splitConformalUpperQuantile(nonconformitySorted, alpha);
+            rawCutoff = 1.0 - qNonconformity;
+            derivationBasis = String.format(java.util.Locale.US,
+                    "project nonconformity (1-alpha=%.2f) quantile over N=%d verdicts (spread=%.4f, range=[%.2f, %.2f])",
+                    1.0 - alpha, n, spread, minConf, maxConf);
+        }
+
+        double bounded = round4(clampConformal(rawCutoff));
+        return new ConformalCutoffResult(
+                projectId,
+                bounded,
+                alpha,
+                n,
+                minSample,
+                true,
+                "EMPIRICAL_CONFORMAL",
+                round4(spread),
+                String.format(java.util.Locale.US,
+                        "Derived SCOPE conformal cutoff %.4f from %s (raw=%.4f, bounds=[%.2f, %.2f]).",
+                        bounded, derivationBasis, rawCutoff, conformalFloor, conformalCeiling)
+        );
+    }
+
+    static double splitConformalUpperQuantile(List<Double> sortedAsc, double alpha) {
+        if (sortedAsc == null || sortedAsc.isEmpty()) {
+            return DEFAULT_CONFORMAL_FALLBACK_CUTOFF;
+        }
+        int n = sortedAsc.size();
+        int rank = (int) Math.ceil((n + 1) * (1.0 - alpha));
+        int idx = Math.max(0, Math.min(n - 1, rank - 1));
+        return sortedAsc.get(idx);
+    }
+
+    private double clampConformal(double value) {
+        double floor = Math.max(0.0, Math.min(0.99, conformalFloor));
+        double ceiling = Math.max(floor, Math.min(1.0, conformalCeiling));
+        return Math.max(floor, Math.min(ceiling, value));
+    }
+
+    private static double round4(double v) {
+        return Math.round(v * 10_000.0) / 10_000.0;
     }
 
     // Engineering invariant #13 (docs/ENGINEERING_INVARIANTS_CHARTER.md, Frege substitutivity salva

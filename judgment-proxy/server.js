@@ -55,17 +55,90 @@ function loadConfig(env = process.env) {
   };
 }
 
-function stableBody(payload) {
+function stableBody(payload, resolvedModel) {
   const commitSha = payload.commitSha ? String(payload.commitSha).trim() : '';
+  const explicitModel = resolvedModel ? String(resolvedModel).trim() : '';
+  const authorModel = payload.authorModel ? String(payload.authorModel).trim() : '';
   return JSON.stringify({
     prompt: String(payload.prompt || ''),
     schema: payload.schema || {},
     ...(commitSha ? { commitSha } : {}),
+    ...(explicitModel ? { model: explicitModel } : {}),
+    ...(authorModel ? { authorModel } : {}),
   });
 }
 
-function requestHash(payload) {
-  return crypto.createHash('sha256').update(stableBody(payload)).digest('hex').slice(0, 24);
+function requestHash(payload, resolvedModel) {
+  return crypto.createHash('sha256').update(stableBody(payload, resolvedModel)).digest('hex').slice(0, 24);
+}
+
+const JUDGE_MODEL_LADDER = [
+  'Gemini Neon (Medium)',
+  'Gemini Neon (High)',
+  'Gemini Carbon (Medium)',
+  'Gemini Carbon (High)',
+];
+
+function canonicalJudgeModel(rawModel) {
+  const s = String(rawModel || '').trim().toLowerCase();
+  if (!s) return '';
+  // Hard policy: never allow Claude or Hydrogen Low/Medium on judgment
+  if (s.includes('claude') || s.includes('hydrogen')) {
+    return '';
+  }
+  if (s.includes('carbon') && (s.includes('high') || s.includes('xhigh'))) {
+    return 'Gemini Carbon (High)';
+  }
+  if (s.includes('carbon')) {
+    return 'Gemini Carbon (Medium)';
+  }
+  if (s.includes('orchestrator')) {
+    return 'Gemini Carbon (High)';
+  }
+  if (s.includes('neon') && (s.includes('high') || s.includes('xhigh'))) {
+    return 'Gemini Neon (High)';
+  }
+  if (s.includes('neon')) {
+    return 'Gemini Neon (Medium)';
+  }
+  return '';
+}
+
+function modelRank(canonicalModel) {
+  const idx = JUDGE_MODEL_LADDER.indexOf(canonicalModel);
+  return idx >= 0 ? idx : 0;
+}
+
+/**
+ * Pass 6.3 (TDM Asymmetric Judge Model Escalation):
+ * Ensures the judge model is strictly stronger than the PR author model wherever the AGY ladder permits:
+ *   - author Neon (Medium) / unknown / deepseek -> judge Neon (High)
+ *   - author Neon (High)                        -> judge Carbon (Medium)
+ *   - author Carbon (Medium)                    -> judge Carbon (High)
+ *   - author Carbon (High) / Orchestrator       -> judge Carbon (High)
+ * Explicit requested `payload.model` is respected if allowed and >= asymmetric floor.
+ */
+function resolveAgyJudgeModel(payload, config) {
+  const defaultModel = canonicalJudgeModel(config.agyModel) || 'Gemini Neon (High)';
+  const authorCanonical = canonicalJudgeModel(payload?.authorModel);
+  const requestedCanonical = canonicalJudgeModel(payload?.model);
+
+  let asymmetricFloor = defaultModel;
+  if (authorCanonical) {
+    const authorIdx = modelRank(authorCanonical);
+    const nextIdx = Math.min(JUDGE_MODEL_LADDER.length - 1, authorIdx + 1);
+    asymmetricFloor = JUDGE_MODEL_LADDER[nextIdx];
+  }
+
+  let selected = asymmetricFloor;
+  if (requestedCanonical && modelRank(requestedCanonical) >= modelRank(asymmetricFloor)) {
+    selected = requestedCanonical;
+  }
+  // Never downgrade below Neon (High) for blind judgment
+  if (modelRank(selected) < modelRank('Gemini Neon (High)')) {
+    selected = 'Gemini Neon (High)';
+  }
+  return selected;
 }
 
 function hasSchema(schema) {
@@ -302,18 +375,24 @@ async function callAgyBridgePrimary(payload, mode, config) {
 
   const url = `${config.bridgeBaseUrl}/judge-agy`;
   const timeoutMs = Math.max(30000, Number(config.requestTimeoutMs || 120000));
+  const resolvedModel = resolveAgyJudgeModel(payload, config);
+  const authorModel = payload?.authorModel ? String(payload.authorModel).trim() : '';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    console.log(`[judgment-proxy] Evaluating via Gemini subscription AGY bridge (${config.agyModel})...`);
+    console.log(
+      `[judgment-proxy] Evaluating via Gemini subscription AGY bridge (judge=${resolvedModel}` +
+      `${authorModel ? `, author=${authorModel}` : ''})...`
+    );
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt: userPrompt,
         mode,
-        model: config.agyModel || 'Gemini Neon (High)',
+        model: resolvedModel,
+        ...(authorModel ? { authorModel } : {}),
         timeoutSeconds: Math.max(20, Math.floor((timeoutMs - 5000) / 1000)),
       }),
       signal: controller.signal,
@@ -663,7 +742,9 @@ function createJudgmentProxy(overrides = {}) {
     const schemaMode = hasSchema(payload.schema);
     const mode = schemaMode ? 'schema' : 'text';
     const commitSha = payload.commitSha ? String(payload.commitSha).trim() : '';
-    const hash = requestHash(payload);
+    const hasModelRouting = Boolean(payload.model || payload.authorModel);
+    const resolvedModel = hasModelRouting ? resolveAgyJudgeModel(payload, config) : '';
+    const hash = requestHash(payload, resolvedModel);
 
     // 1. Check if a pre-existing or manual verdict already exists (bound to commitSha + TTL)
     const manual = readVerdict(hash, mode, commitSha);
@@ -755,6 +836,7 @@ if (require.main === module) {
 module.exports = {
   loadConfig,
   buildHealthStatus,
+  resolveAgyJudgeModel,
   sanitizeJsonControlChars,
   parseJsonResilient,
   parseSchemaVerdict,

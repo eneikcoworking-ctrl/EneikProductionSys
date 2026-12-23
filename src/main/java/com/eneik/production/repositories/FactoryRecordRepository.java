@@ -12,6 +12,7 @@ import java.util.UUID;
 public interface FactoryRecordRepository extends JpaRepository<FactoryRecordEntity, UUID> {
     List<FactoryRecordEntity> findByTaskIdOrderByCreatedAtDesc(UUID taskId);
     List<FactoryRecordEntity> findByTaskIdAndRecordTypeOrderByCreatedAtDesc(UUID taskId, String recordType);
+    List<FactoryRecordEntity> findByProjectIdAndRecordTypeOrderByCreatedAtDesc(UUID projectId, String recordType);
     Optional<FactoryRecordEntity> findFirstByTaskIdAndRecordTypeOrderByCreatedAtDesc(UUID taskId, String recordType);
     Optional<FactoryRecordEntity> findFirstByTaskIdAndLogicalPathOrderByCreatedAtDesc(UUID taskId, String logicalPath);
 }

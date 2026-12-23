@@ -378,6 +378,40 @@ def normalize_model_name(model_str):
     return "Gemini Neon (Medium)"
 
 
+def select_judge_agy_models(raw_model, author_model=""):
+    """Pass 6.3 (TDM Asymmetric Judge Model Escalation):
+    Guarantees the Blind Judge runs on a strictly stronger AGY rung than the PR author wherever possible
+    (and never below Gemini Neon (High), never Hydrogen Low/Medium, never Claude).
+    Returns up to 2 distinct rungs stepping UP (never downgrading below the asymmetric floor).
+    """
+    requested = normalize_model_name(raw_model or "Gemini Neon (High)")
+    req_idx = MODEL_LADDER.index(requested) if requested in MODEL_LADDER else 1
+
+    asymmetric_idx = 1  # Floor for blind judgment: Gemini Neon (High)
+    author_str = str(author_model or "").strip()
+    if author_str:
+        low_author = author_str.lower()
+        if any(tok in low_author for tok in ("neon", "carbon", "orchestrator", "argon")):
+            if "orchestrator" in low_author:
+                author_idx = len(MODEL_LADDER) - 1
+            else:
+                try:
+                    author_norm = normalize_model_name(author_str)
+                    author_idx = MODEL_LADDER.index(author_norm)
+                except ValueError:
+                    author_idx = 0
+            asymmetric_idx = min(len(MODEL_LADDER) - 1, author_idx + 1)
+
+    primary_idx = max(req_idx, asymmetric_idx, 1)
+    primary = MODEL_LADDER[primary_idx]
+    cascade = [primary]
+    if primary_idx + 1 < len(MODEL_LADDER):
+        cascade.append(MODEL_LADDER[primary_idx + 1])
+    elif primary_idx - 1 >= asymmetric_idx:
+        cascade.append(MODEL_LADDER[primary_idx - 1])
+    return cascade
+
+
 def select_agy_models(raw_model, payload):
     """Builds the ordered AGY model cascade honoring requested `model` and `attempt` escalation.
 
@@ -999,21 +1033,16 @@ class SovereignBridgeHandler(BaseHTTPRequestHandler):
 
         mode = str(payload.get("mode") or "text").strip().lower()
         raw_model = str(payload.get("model") or "Gemini Neon (High)").strip()
+        author_model = str(payload.get("authorModel") or "").strip()
         user = str(payload.get("user") or "remotecli3").strip().lower()
         if user in FORBIDDEN_USERS or user not in ALLOWED_WORKER_USERS:
             user = "remotecli3"
 
         try:
-            primary_model = normalize_model_name(raw_model)
+            judge_cascade = select_judge_agy_models(raw_model, author_model)
         except ValueError as ve:
             self._send_json(403, {"ok": False, "error": str(ve)})
             return
-
-        judge_cascade = [primary_model]
-        for fallback_rung in ("Gemini Carbon (Medium)", "Gemini Neon (High)"):
-            if fallback_rung not in judge_cascade:
-                judge_cascade.append(fallback_rung)
-        judge_cascade = judge_cascade[:2]
 
         timeout_sec = max(20, min(240, int(payload.get("timeoutSeconds") or 110)))
         start_time = time.time()

@@ -1381,8 +1381,9 @@ public class AutoMergeService {
                         ? githubPr.headRef()
                         : "pr-" + pullRequestTarget.pullNumber();
                 String commitKey = headMarker + ":" + Integer.toHexString(prDiff.hashCode());
+                String authorModel = reviewSession.getModelName();
                 var blindDecision = blindAdversarialJudgeService.judgeBeforeMerge(
-                        reviewTask, reviewSession.getId(), commitKey, prDiff, checks.detail());
+                        reviewTask, reviewSession.getId(), commitKey, prDiff, checks.detail(), authorModel);
                 if (!blindDecision.permitsMerge()) {
                     if (blindDecision.belnapStatus() == com.eneik.production.services.worker.BelnapStatus.FALSE) {
                         handleBlindJudgeRefutation(review, reviewSession, reviewTask, githubPr, blindDecision.reason());
