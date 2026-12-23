@@ -1,12 +1,17 @@
 package com.eneik.production.kaizen.service;
 
 import com.eneik.production.kaizen.model.DefectJournalEntity;
+import com.eneik.production.kaizen.model.KaizenExperienceCapsuleEntity;
 import com.eneik.production.kaizen.model.KaizenPolicyAdjustmentEntity;
 import com.eneik.production.kaizen.model.KaizenProposal;
 import com.eneik.production.kaizen.model.KaizenProposalEntity;
+import com.eneik.production.kaizen.repository.KaizenExperienceCapsuleRepository;
 import com.eneik.production.kaizen.repository.KaizenPolicyAdjustmentRepository;
 import com.eneik.production.kaizen.repository.KaizenProposalRepository;
 import com.eneik.production.models.persistence.EvidenceNodeEntity;
+import com.eneik.production.models.persistence.JulesSessionEntity;
+import com.eneik.production.models.persistence.PrReviewEntity;
+import com.eneik.production.models.persistence.ProjectEntity;
 import com.eneik.production.models.persistence.TaskEntity;
 import com.eneik.production.models.persistence.TaskStatus;
 import com.eneik.production.repositories.EvidenceNodeRepository;
@@ -56,12 +61,40 @@ public class KaizenService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private KaizenPolicyAdjustmentRepository policyAdjustmentRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private KaizenExperienceCapsuleRepository experienceCapsuleRepository;
+
     public static final String F1_KAIZEN_CTQ_TARGETING = "F1_KAIZEN_CTQ_TARGETING";
     public static final int DEFAULT_CONFIRMATION_TASKS = 3;
     public static final long MAX_WIP_BUFFER_CAP = 3L;
+    public static final int MAX_INJECTED_CAPSULES = 2;
+    public static final int MAX_INJECTED_CAPSULE_TOKENS = 180;
+    public static final int MAX_ACTIVE_CAPSULES_PER_BUCKET = 2;
+    private static final double PARETO_EPSILON = 1e-6;
+
+    public record CapsulePromptBundle(
+            List<UUID> capsuleIds,
+            String formattedBlock,
+            int estimatedTokens
+    ) {
+        public static CapsulePromptBundle empty() {
+            return new CapsulePromptBundle(List.of(), "", 0);
+        }
+    }
+
+    public record ParetoEvaluationSummary(
+            int evaluatedCount,
+            int confirmedCount,
+            int revertedCount,
+            int pendingCount
+    ) {}
 
     public void setPolicyAdjustmentRepository(KaizenPolicyAdjustmentRepository policyAdjustmentRepository) {
         this.policyAdjustmentRepository = policyAdjustmentRepository;
+    }
+
+    public void setExperienceCapsuleRepository(KaizenExperienceCapsuleRepository experienceCapsuleRepository) {
+        this.experienceCapsuleRepository = experienceCapsuleRepository;
     }
 
     public List<KaizenPolicyAdjustmentEntity> getPolicyAdjustments(UUID projectId) {
@@ -1089,6 +1122,8 @@ public class KaizenService {
                     evaluateAndStandardize(applied.getId());
                 }
             }
+            // 1b. Pass 6.4 (ReasoningBank + GEPA): evaluate ACTIVE contrastive capsules on Pareto front (FPY, Tokens/Merged)
+            evaluateActiveCapsulesOnParetoFront(null);
             // 2. Plan & Do new opportunities (do NOT instantaneously standardize on 0 follow-up tasks)
             List<KaizenProposal> scanned = scanForOpportunities();
             for (KaizenProposal p : scanned) {
@@ -1283,5 +1318,628 @@ public class KaizenService {
 
     public KaizenProposal getProposal(String id) {
         return findProposal(id).orElse(null);
+    }
+
+    // =================================================================================================
+    // Pass 6.4 — Contrastive Kaizen Experience Memory on Pareto Front (ReasoningBank + GEPA, 0 LLM tok)
+    // =================================================================================================
+
+    /**
+     * Distills and persists a contrastive experience capsule ONLY when an Attempt #2+ task that
+     * previously failed Blind Adversarial Judge review ({@code judge_refuted}) reaches a real
+     * {@code MERGED} PR. Runs deterministically with 0 LLM tokens.
+     */
+    public Optional<KaizenExperienceCapsuleEntity> recordContrastiveCapsuleFromMergedRecovery(
+            TaskEntity task,
+            PrReviewEntity review,
+            JulesSessionEntity mergedSession,
+            List<JulesSessionEntity> allTaskSessions) {
+        if (experienceCapsuleRepository == null || task == null || review == null || !Boolean.TRUE.equals(review.getMerged())) {
+            return Optional.empty();
+        }
+        var payload = task.getPayload();
+        int judgeRefutations = payload != null ? payload.path("judge_refutations").asInt(0) : 0;
+        String lastRefutation = payload != null ? payload.path("last_judge_refutation").asText("").trim() : "";
+        int attemptNumber = com.eneik.production.services.worker.agy.LocalAgyCliClient.resolveTaskAttempt(task);
+        int recoveryAttempts = payload != null
+                ? payload.path(com.eneik.production.services.OpsAuditorService.RECOVERY_ATTEMPTS_KEY).asInt(0)
+                : 0;
+        boolean isRecoveryAfterRefutation = judgeRefutations >= 1
+                && !lastRefutation.isBlank()
+                && (attemptNumber >= 2 || task.getRetryCount() >= 1 || recoveryAttempts >= 1);
+        if (!isRecoveryAfterRefutation) {
+            return Optional.empty();
+        }
+
+        if (task.getId() != null) {
+            Optional<KaizenExperienceCapsuleEntity> existingForTask =
+                    experienceCapsuleRepository.findFirstBySourceTaskId(task.getId());
+            if (existingForTask != null && existingForTask.isPresent()) {
+                return existingForTask;
+            }
+        }
+
+        UUID projectId = task.getProject() != null ? task.getProject().getId() : null;
+        String defectCode = classifyDefectCode(lastRefutation);
+        String stackTag = detectStackTag(task.getProject(), task.getFileScope(),
+                review.getDiffSummary(), task.getDescription());
+        String antiPatternDigest = compactCapsuleClause(lastRefutation, 200);
+        String verifiedFixRule = buildVerifiedFixRule(defectCode, task, review, antiPatternDigest);
+        double tokensDelta = computeRetryTokensDelta(mergedSession, allTaskSessions);
+
+        // Deduplicate / GEPA-evolve within the same (projectId, stackTag, defectCode) bucket
+        List<String> liveStatuses = List.of(
+                KaizenExperienceCapsuleEntity.STATUS_ACTIVE,
+                KaizenExperienceCapsuleEntity.STATUS_PARETO_CONFIRMED);
+        List<KaizenExperienceCapsuleEntity> stackCapsules =
+                experienceCapsuleRepository.findByStackTagAndStatusInOrderByUtilityScoreDescCausalWitnessCountDescCreatedAtDesc(
+                        stackTag, liveStatuses);
+        List<KaizenExperienceCapsuleEntity> bucket = new ArrayList<>();
+        if (stackCapsules != null) {
+            for (KaizenExperienceCapsuleEntity c : stackCapsules) {
+                if (Objects.equals(c.getProjectId(), projectId) && defectCode.equalsIgnoreCase(c.getDefectCode())) {
+                    bucket.add(c);
+                }
+            }
+        }
+
+        String normalizedDigest = normalizeCapsuleKey(antiPatternDigest);
+        for (KaizenExperienceCapsuleEntity existing : bucket) {
+            if (normalizeCapsuleKey(existing.getAntiPatternDigest()).equals(normalizedDigest)) {
+                existing.setCausalWitnessCount(existing.getCausalWitnessCount() + 1);
+                existing.setUtilityScore(clampUnit(existing.getUtilityScore() + 0.08));
+                if (verifiedFixRule.length() < existing.getVerifiedFixRule().length() || existing.getVerifiedFixRule().isBlank()) {
+                    existing.setVerifiedFixRule(verifiedFixRule);
+                }
+                KaizenExperienceCapsuleEntity updated = experienceCapsuleRepository.save(existing);
+                log.info("[KAIZEN-CAPSULE] Reinforced existing capsule {} ({}/{}, witnesses={}, q={}).",
+                        updated.getId(), stackTag, defectCode, updated.getCausalWitnessCount(), updated.getUtilityScore());
+                return Optional.of(updated);
+            }
+        }
+
+        UUID supersedesId = null;
+        if (bucket.size() >= MAX_ACTIVE_CAPSULES_PER_BUCKET) {
+            KaizenExperienceCapsuleEntity weakest = bucket.stream()
+                    .min(Comparator.comparingDouble(KaizenExperienceCapsuleEntity::getUtilityScore)
+                            .thenComparingInt(KaizenExperienceCapsuleEntity::getCausalWitnessCount))
+                    .orElse(null);
+            if (weakest != null) {
+                weakest.setStatus(KaizenExperienceCapsuleEntity.STATUS_SUPERSEDED);
+                weakest.setResolvedAt(Instant.now());
+                experienceCapsuleRepository.save(weakest);
+                supersedesId = weakest.getId();
+            }
+        }
+
+        SixSigmaAuditService.PhysicalKpis baselineKpis = (sixSigmaAuditService != null && projectId != null)
+                ? sixSigmaAuditService.computePhysicalKpis(projectId)
+                : null;
+
+        KaizenExperienceCapsuleEntity capsule = new KaizenExperienceCapsuleEntity();
+        capsule.setProjectId(projectId);
+        capsule.setSourceTaskId(task.getId());
+        capsule.setDefectCode(defectCode);
+        capsule.setStackTag(stackTag);
+        capsule.setAntiPatternDigest(antiPatternDigest);
+        capsule.setVerifiedFixRule(verifiedFixRule);
+        capsule.setUtilityScore(tokensDelta < 0.0 ? 0.60 : 0.55);
+        capsule.setTokensDelta(tokensDelta);
+        capsule.setCausalWitnessCount(1);
+        capsule.setTasksObservedAfterActivation(0);
+        capsule.setRequiredConfirmationTasks(DEFAULT_CONFIRMATION_TASKS);
+        if (baselineKpis != null) {
+            if (baselineKpis.fpyMeasured()) {
+                capsule.setBaselineFpy(baselineKpis.fpy());
+            }
+            if (baselineKpis.tokensMeasured() && baselineKpis.tokensPerMergedTask() > 0.0) {
+                capsule.setBaselineTokensPerMerged(baselineKpis.tokensPerMergedTask());
+            }
+        }
+        capsule.setSupersedesId(supersedesId);
+        capsule.setStatus(KaizenExperienceCapsuleEntity.STATUS_ACTIVE);
+        capsule.setCreatedAt(Instant.now());
+
+        KaizenExperienceCapsuleEntity saved = experienceCapsuleRepository.save(capsule);
+        log.info("[KAIZEN-CAPSULE] Recorded contrastive capsule {} from merged Attempt #2 task {} ({}/{}, baselineFpy={}, baselineTok={}, supersedes={}).",
+                saved.getId(), task.getId(), stackTag, defectCode,
+                saved.getBaselineFpy(), saved.getBaselineTokensPerMerged(), supersedesId);
+        return Optional.of(saved);
+    }
+
+    /**
+     * Selects at most {@value #MAX_INJECTED_CAPSULES} active/confirmed experience capsules matching
+     * the task's stack and defect class, formatted strictly within {@value #MAX_INJECTED_CAPSULE_TOKENS} tokens.
+     */
+    public CapsulePromptBundle selectTopCapsulesForTask(
+            UUID projectId,
+            String stackTag,
+            Collection<String> defectCodes) {
+        if (experienceCapsuleRepository == null) {
+            return CapsulePromptBundle.empty();
+        }
+        String normalizedStack = normalizeStackTag(stackTag);
+        Set<String> targetDefects = new LinkedHashSet<>();
+        if (defectCodes != null) {
+            for (String code : defectCodes) {
+                if (code != null && !code.isBlank()) {
+                    targetDefects.add(code.trim().toUpperCase(Locale.ROOT));
+                }
+            }
+        }
+
+        List<String> eligibleStatuses = List.of(
+                KaizenExperienceCapsuleEntity.STATUS_PARETO_CONFIRMED,
+                KaizenExperienceCapsuleEntity.STATUS_ACTIVE);
+        List<KaizenExperienceCapsuleEntity> allLive =
+                experienceCapsuleRepository.findByStatusInOrderByUtilityScoreDescCausalWitnessCountDescCreatedAtDesc(
+                        eligibleStatuses);
+        if (allLive == null || allLive.isEmpty()) {
+            return CapsulePromptBundle.empty();
+        }
+
+        List<KaizenExperienceCapsuleEntity> eligible = new ArrayList<>();
+        for (KaizenExperienceCapsuleEntity c : allLive) {
+            if (c == null) {
+                continue;
+            }
+            // Project isolation: current project or global (null) capsules only
+            if (c.getProjectId() != null && projectId != null && !c.getProjectId().equals(projectId)) {
+                continue;
+            }
+            if (c.getProjectId() != null && projectId == null) {
+                continue;
+            }
+            // Stack isolation: exact stack match or generic fallback (never cross-stack e.g. java -> python)
+            String capStack = normalizeStackTag(c.getStackTag());
+            if (!capStack.equals(normalizedStack) && !"generic".equals(capStack)) {
+                continue;
+            }
+            eligible.add(c);
+        }
+        if (eligible.isEmpty()) {
+            return CapsulePromptBundle.empty();
+        }
+
+        eligible.sort(Comparator.comparingDouble((KaizenExperienceCapsuleEntity c) ->
+                scoreCapsuleForSelection(c, normalizedStack, targetDefects)).reversed());
+
+        List<KaizenExperienceCapsuleEntity> topCandidates = eligible.subList(
+                0, Math.min(MAX_INJECTED_CAPSULES, eligible.size()));
+        return formatExperienceCapsulesWithinBudget(topCandidates, MAX_INJECTED_CAPSULE_TOKENS);
+    }
+
+    /**
+     * Evaluates ACTIVE capsules on the Pareto front {@code (FPY, Tokens/Merged)} once at least
+     * {@code requiredConfirmationTasks} (default 3) follow-up terminal tasks have completed.
+     * Any capsule that fails to strictly improve the Pareto front without degrading either axis
+     * is automatically {@code REVERTED} and excluded from future task prompts.
+     */
+    public ParetoEvaluationSummary evaluateActiveCapsulesOnParetoFront(UUID projectId) {
+        if (experienceCapsuleRepository == null) {
+            return new ParetoEvaluationSummary(0, 0, 0, 0);
+        }
+        List<KaizenExperienceCapsuleEntity> activeCapsules = projectId != null
+                ? experienceCapsuleRepository.findByProjectIdAndStatusOrderByCreatedAtDesc(
+                        projectId, KaizenExperienceCapsuleEntity.STATUS_ACTIVE)
+                : experienceCapsuleRepository.findByStatusOrderByCreatedAtDesc(
+                        KaizenExperienceCapsuleEntity.STATUS_ACTIVE);
+        if (activeCapsules == null || activeCapsules.isEmpty()) {
+            return new ParetoEvaluationSummary(0, 0, 0, 0);
+        }
+
+        int evaluated = 0;
+        int confirmed = 0;
+        int reverted = 0;
+        int pending = 0;
+
+        for (KaizenExperienceCapsuleEntity capsule : activeCapsules) {
+            if (capsule == null || !KaizenExperienceCapsuleEntity.STATUS_ACTIVE.equals(capsule.getStatus())) {
+                continue;
+            }
+            evaluated++;
+            UUID capsuleProjectId = capsule.getProjectId() != null
+                    ? capsule.getProjectId()
+                    : (projectId != null ? projectId : (sixSigmaAuditService != null ? sixSigmaAuditService.getActiveProjectId() : null));
+
+            int observed = countPostCapsuleTerminalTasks(capsule, capsuleProjectId);
+            capsule.setTasksObservedAfterActivation(observed);
+            int required = Math.max(1, capsule.getRequiredConfirmationTasks());
+            if (observed < required) {
+                experienceCapsuleRepository.save(capsule);
+                pending++;
+                log.info("[KAIZEN-CAPSULE][PARETO-PENDING] Capsule {} ({}/{}) awaits confirmation ({}/{} follow-up tasks).",
+                        capsule.getId(), capsule.getStackTag(), capsule.getDefectCode(), observed, required);
+                continue;
+            }
+
+            SixSigmaAuditService.PhysicalKpis postKpis = sixSigmaAuditService != null
+                    ? sixSigmaAuditService.computePhysicalKpis(capsuleProjectId)
+                    : null;
+            boolean improved = isParetoFrontImproved(
+                    capsule.getBaselineFpy(),
+                    capsule.getBaselineTokensPerMerged(),
+                    postKpis);
+
+            if (postKpis != null) {
+                if (postKpis.fpyMeasured()) {
+                    capsule.setPostFpy(postKpis.fpy());
+                }
+                if (postKpis.tokensMeasured() && postKpis.tokensPerMergedTask() > 0.0) {
+                    capsule.setPostTokensPerMerged(postKpis.tokensPerMergedTask());
+                    if (capsule.getBaselineTokensPerMerged() != null && capsule.getBaselineTokensPerMerged() > 0.0) {
+                        capsule.setTokensDelta(postKpis.tokensPerMergedTask() - capsule.getBaselineTokensPerMerged());
+                    }
+                }
+            }
+            capsule.setResolvedAt(Instant.now());
+
+            if (improved) {
+                capsule.setStatus(KaizenExperienceCapsuleEntity.STATUS_PARETO_CONFIRMED);
+                capsule.setUtilityScore(clampUnit(capsule.getUtilityScore() + 0.15));
+                capsule.setCausalWitnessCount(capsule.getCausalWitnessCount() + 1);
+                experienceCapsuleRepository.save(capsule);
+                confirmed++;
+                log.info("[KAIZEN-CAPSULE][PARETO-CONFIRMED] Capsule {} ({}/{}) improved Pareto front (FPY {} -> {}, Tok/Merged {} -> {}).",
+                        capsule.getId(), capsule.getStackTag(), capsule.getDefectCode(),
+                        capsule.getBaselineFpy(), capsule.getPostFpy(),
+                        capsule.getBaselineTokensPerMerged(), capsule.getPostTokensPerMerged());
+            } else {
+                capsule.setStatus(KaizenExperienceCapsuleEntity.STATUS_REVERTED);
+                capsule.setUtilityScore(clampUnit(capsule.getUtilityScore() - 0.30));
+                experienceCapsuleRepository.save(capsule);
+                reverted++;
+                if (defectJournalService != null) {
+                    defectJournalService.recordDefect(
+                            capsuleProjectId, null, null, "D014",
+                            "MEDIUM", "KAIZEN_CAPSULE", capsule.getStackTag() + "/" + capsule.getDefectCode(),
+                            "KAIZEN_CAPSULE_PARETO_REVERTED",
+                            "Auto-reverted experience capsule " + capsule.getId()
+                                    + " after " + observed + " follow-up tasks without Pareto improvement"
+                                    + " (FPY " + capsule.getBaselineFpy() + " -> " + capsule.getPostFpy()
+                                    + ", Tok " + capsule.getBaselineTokensPerMerged() + " -> " + capsule.getPostTokensPerMerged() + ")",
+                            capsule.getPostFpy() != null ? capsule.getPostFpy() : 0.0);
+                }
+                log.warn("[KAIZEN-CAPSULE][PARETO-REVERTED] Auto-reverted capsule {} ({}/{}) after {} tasks: no Pareto improvement (FPY {} -> {}, Tok/Merged {} -> {}).",
+                        capsule.getId(), capsule.getStackTag(), capsule.getDefectCode(), observed,
+                        capsule.getBaselineFpy(), capsule.getPostFpy(),
+                        capsule.getBaselineTokensPerMerged(), capsule.getPostTokensPerMerged());
+            }
+        }
+
+        return new ParetoEvaluationSummary(evaluated, confirmed, reverted, pending);
+    }
+
+    public List<KaizenExperienceCapsuleEntity> getExperienceCapsules(UUID projectId, String stackTag) {
+        if (experienceCapsuleRepository == null) {
+            return List.of();
+        }
+        List<KaizenExperienceCapsuleEntity> base = projectId != null
+                ? experienceCapsuleRepository.findByProjectIdOrderByUtilityScoreDescCreatedAtDesc(projectId)
+                : experienceCapsuleRepository.findAllByOrderByUtilityScoreDescCreatedAtDesc();
+        if (base == null || base.isEmpty()) {
+            return List.of();
+        }
+        if (stackTag == null || stackTag.isBlank()) {
+            return base;
+        }
+        String normalized = normalizeStackTag(stackTag);
+        return base.stream()
+                .filter(c -> c != null && normalized.equals(normalizeStackTag(c.getStackTag())))
+                .toList();
+    }
+
+    /**
+     * Pure Pareto dominance check on {@code (FPY ↑, Tokens/Merged ↓)}:
+     * requires non-degradation on both axes AND strict improvement on at least one axis.
+     */
+    public static boolean isParetoFrontImproved(
+            Double baselineFpy,
+            Double baselineTokensPerMerged,
+            SixSigmaAuditService.PhysicalKpis postKpis) {
+        if (postKpis == null || !postKpis.fpyMeasured()) {
+            return false;
+        }
+        double postFpy = postKpis.fpy();
+        boolean postHasTokens = postKpis.tokensMeasured() && postKpis.tokensPerMergedTask() > 0.0;
+        double postTokens = postKpis.tokensPerMergedTask();
+
+        boolean hasBaselineFpy = baselineFpy != null;
+        boolean hasBaselineTokens = baselineTokensPerMerged != null && baselineTokensPerMerged > 0.0;
+
+        if (!hasBaselineFpy && !hasBaselineTokens) {
+            boolean tokenHealthy = !postHasTokens || postTokens <= 350_000.0;
+            return postFpy >= 0.50 && tokenHealthy;
+        }
+
+        boolean fpyNotWorse = !hasBaselineFpy || (postFpy >= baselineFpy - PARETO_EPSILON);
+        boolean tokensNotWorse = !hasBaselineTokens || !postHasTokens
+                || (postTokens <= baselineTokensPerMerged + PARETO_EPSILON);
+        if (!fpyNotWorse || !tokensNotWorse) {
+            return false;
+        }
+
+        boolean fpyStrictlyImproved = hasBaselineFpy
+                ? (postFpy > baselineFpy + PARETO_EPSILON)
+                : (postFpy >= 0.50);
+        boolean tokensStrictlyImproved = hasBaselineTokens && postHasTokens
+                && (postTokens < baselineTokensPerMerged - PARETO_EPSILON);
+        return fpyStrictlyImproved || tokensStrictlyImproved;
+    }
+
+    private int countPostCapsuleTerminalTasks(KaizenExperienceCapsuleEntity capsule, UUID projectId) {
+        if (capsule == null || capsule.getCreatedAt() == null) {
+            return 0;
+        }
+        List<TaskEntity> candidates = projectId != null
+                ? taskRepository.findByProjectIdOrderByCreatedAtDesc(projectId)
+                : taskRepository.findByStatusIn(List.of(TaskStatus.done, TaskStatus.failed, TaskStatus.spike_completed));
+        if (candidates == null || candidates.isEmpty()) {
+            return 0;
+        }
+        String capsuleIdStr = capsule.getId() != null ? capsule.getId().toString() : null;
+        int count = 0;
+        for (TaskEntity t : candidates) {
+            if (t == null || t.isBaselineArchived() || !t.isTerminal()) {
+                continue;
+            }
+            if (capsule.getSourceTaskId() != null && capsule.getSourceTaskId().equals(t.getId())) {
+                continue;
+            }
+            boolean explicitlyTagged = false;
+            if (capsuleIdStr != null && t.getPayload() != null && t.getPayload().path("kaizen_capsule_ids").isArray()) {
+                for (var n : t.getPayload().path("kaizen_capsule_ids")) {
+                    if (capsuleIdStr.equals(n.asText())) {
+                        explicitlyTagged = true;
+                        break;
+                    }
+                }
+            }
+            Instant ts = t.getUpdatedAt() != null ? t.getUpdatedAt() : t.getCreatedAt();
+            if (explicitlyTagged || (ts != null && !ts.isBefore(capsule.getCreatedAt()))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static double scoreCapsuleForSelection(
+            KaizenExperienceCapsuleEntity capsule,
+            String normalizedStack,
+            Set<String> targetDefects) {
+        double score = 0.0;
+        String capStack = normalizeStackTag(capsule.getStackTag());
+        score += capStack.equals(normalizedStack) ? 3.0 : 0.5;
+        if (!targetDefects.isEmpty() && capsule.getDefectCode() != null
+                && targetDefects.contains(capsule.getDefectCode().trim().toUpperCase(Locale.ROOT))) {
+            score += 2.5;
+        }
+        score += KaizenExperienceCapsuleEntity.STATUS_PARETO_CONFIRMED.equals(capsule.getStatus()) ? 1.5 : 0.5;
+        score += clampUnit(capsule.getUtilityScore()) * 2.0;
+        score += Math.min(Math.max(1, capsule.getCausalWitnessCount()), 5) * 0.25;
+        if (capsule.getTokensDelta() < 0.0) {
+            score += 0.30;
+        }
+        return score;
+    }
+
+    static CapsulePromptBundle formatExperienceCapsulesWithinBudget(
+            List<KaizenExperienceCapsuleEntity> candidates,
+            int maxTokens) {
+        if (candidates == null || candidates.isEmpty() || maxTokens <= 0) {
+            return CapsulePromptBundle.empty();
+        }
+        String header = "Kaizen Experience Capsules (verified contrastive fixes, <= " + maxTokens + " tok):\n";
+        List<UUID> selectedIds = new ArrayList<>();
+        StringBuilder sb = new StringBuilder(header);
+        int maxLines = Math.min(MAX_INJECTED_CAPSULES, candidates.size());
+        int perCapsuleCharBudget = 220;
+
+        for (int i = 0; i < maxLines; i++) {
+            KaizenExperienceCapsuleEntity c = candidates.get(i);
+            String line = renderCapsuleLine(c, perCapsuleCharBudget);
+            if (estimateTokenCount(sb + line) <= maxTokens) {
+                sb.append(line);
+                if (c.getId() != null) {
+                    selectedIds.add(c.getId());
+                }
+            } else {
+                // Shrink clause length to fit remaining token budget cleanly
+                String compactLine = renderCapsuleLine(c, 110);
+                if (estimateTokenCount(sb + compactLine) <= maxTokens) {
+                    sb.append(compactLine);
+                    if (c.getId() != null) {
+                        selectedIds.add(c.getId());
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        if (selectedIds.isEmpty()) {
+            return CapsulePromptBundle.empty();
+        }
+        String block = sb.toString().trim();
+        int tokens = estimateTokenCount(block);
+        return new CapsulePromptBundle(List.copyOf(selectedIds), block, tokens);
+    }
+
+    private static String renderCapsuleLine(KaizenExperienceCapsuleEntity c, int clauseLimit) {
+        int half = Math.max(40, clauseLimit / 2);
+        String anti = compactCapsuleClause(c.getAntiPatternDigest(), half);
+        String fix = compactCapsuleClause(c.getVerifiedFixRule(), half);
+        return "- [" + c.getDefectCode() + "/" + c.getStackTag() + "] Avoid: " + anti + " -> Fix: " + fix + "\n";
+    }
+
+    /**
+     * Conservative deterministic token estimator (covers both ASCII and Cyrillic text safely):
+     * uses {@code max(ceil(chars / 3.5), words * 1.3)} so injected blocks never breach 180 real tokens.
+     */
+    public static int estimateTokenCount(String text) {
+        if (text == null || text.isBlank()) {
+            return 0;
+        }
+        int byChars = (int) Math.ceil(text.length() / 3.5);
+        int words = text.trim().split("\\s+").length;
+        int byWords = (int) Math.ceil(words * 1.3);
+        return Math.max(byChars, byWords);
+    }
+
+    public static String classifyDefectCode(String refutationReason) {
+        String lower = refutationReason == null ? "" : refutationReason.toLowerCase(Locale.ROOT);
+        if (lower.contains("tautolog") || lower.contains("mutant") || lower.contains("zero_tests")
+                || lower.contains("fake test") || lower.contains("untested") || lower.contains("assertion")) {
+            return "D008";
+        }
+        if (lower.contains("read_only_test_lock") || lower.contains("namespace")
+                || lower.contains("file_scope") || lower.contains("out of scope") || lower.contains("boundary")) {
+            return "D006";
+        }
+        if (lower.contains("contract") || lower.contains("schema") || lower.contains("migration")
+                || lower.contains("endpoint") || lower.contains("status code") || lower.contains("http 5")) {
+            return "D003";
+        }
+        if (lower.contains("lineage") || lower.contains("brief") || lower.contains("invented")
+                || lower.contains("gqm") || lower.contains("fabricat")) {
+            return "D010";
+        }
+        if (lower.contains("runtime") || lower.contains("docker") || lower.contains("ci ")
+                || lower.contains("healthcheck") || lower.contains("python:3.11")) {
+            return "D013";
+        }
+        if (lower.contains("state") || lower.contains("status") || lower.contains("transition")
+                || lower.contains("race") || lower.contains("concurrent")) {
+            return "D002";
+        }
+        if (lower.contains("token") || lower.contains("bloat") || lower.contains("excessive")) {
+            return "D014";
+        }
+        return "D001";
+    }
+
+    public static String detectStackTag(ProjectEntity project, String fileScopeJson, String diffSummary, String description) {
+        String combined = ((fileScopeJson != null ? fileScopeJson : "") + " "
+                + (diffSummary != null ? diffSummary : "") + " "
+                + (description != null ? description : "")).toLowerCase(Locale.ROOT);
+        if (combined.contains(".py") || combined.contains("pytest") || combined.contains("fastapi")
+                || combined.contains("unittest") || combined.contains("python")) {
+            return "python";
+        }
+        if (combined.contains(".java") || combined.contains("pom.xml") || combined.contains("spring")
+                || combined.contains("mvn ")) {
+            return "java";
+        }
+        if (combined.contains(".ts") || combined.contains(".tsx") || combined.contains(".js")
+                || combined.contains(".svelte") || combined.contains("package.json") || combined.contains("vitest")) {
+            return "node";
+        }
+        if (combined.contains(".sql") || combined.contains("flyway")) {
+            return "sql";
+        }
+        if (project != null && project.getWorkspacePath() != null) {
+            java.io.File ws = new java.io.File(project.getWorkspacePath());
+            if (new java.io.File(ws, "pyproject.toml").exists() || new java.io.File(ws, "requirements.txt").exists()) {
+                return "python";
+            }
+            if (new java.io.File(ws, "pom.xml").exists()) {
+                return "java";
+            }
+            if (new java.io.File(ws, "package.json").exists()) {
+                return "node";
+            }
+        }
+        return "generic";
+    }
+
+    public static String normalizeStackTag(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "generic";
+        }
+        String lower = raw.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains("py")) return "python";
+        if (lower.contains("java") || lower.contains("spring") || lower.contains("maven")) return "java";
+        if (lower.contains("node") || lower.contains("ts") || lower.contains("js") || lower.contains("next") || lower.contains("svelte")) return "node";
+        if (lower.contains("sql") || lower.contains("flyway")) return "sql";
+        return lower;
+    }
+
+    private static String buildVerifiedFixRule(
+            String defectCode,
+            TaskEntity task,
+            PrReviewEntity review,
+            String antiPatternDigest) {
+        String diffHint = review != null && review.getDiffSummary() != null
+                ? review.getDiffSummary().replaceAll("\\s+", " ").trim()
+                : "";
+        if (diffHint.startsWith(PrReviewEntity.REJECTION_PREFIX)) {
+            diffHint = "";
+        }
+        String baseRule = switch (defectCode) {
+            case "D008" -> "Write behavior-asserting tests that fail on logic mutations and execute non-zero test cases";
+            case "D006" -> "Keep changes strictly inside declared fileScope and never weaken/delete existing HEAD tests";
+            case "D003" -> "Match declared HTTP/API/SQL contract and return 4xx (never 5xx) on invalid boundary inputs";
+            case "D010" -> "Implement only requirements explicitly grounded in LineageEnvelope without invented extras";
+            case "D013" -> "Verify runtime/Docker/CI toolchain versions match the project brief and pass clean startup";
+            case "D002" -> "Guard terminal state transitions atomically and verify edge-case state invariants";
+            default -> "Keep diff minimal, brief-aligned, and verified by targeted failing-to-passing tests";
+        };
+        String combined = !diffHint.isBlank()
+                ? baseRule + "; verified via: " + compactCapsuleClause(diffHint, 90)
+                : baseRule;
+        return compactCapsuleClause(combined, 200);
+    }
+
+    private static double computeRetryTokensDelta(
+            JulesSessionEntity mergedSession,
+            List<JulesSessionEntity> allTaskSessions) {
+        long attempt2Tokens = sessionBillableTokens(mergedSession);
+        if (attempt2Tokens <= 0L || allTaskSessions == null || allTaskSessions.size() < 2) {
+            return 0.0;
+        }
+        long attempt1Tokens = 0L;
+        for (JulesSessionEntity s : allTaskSessions) {
+            if (s == null || (mergedSession != null && Objects.equals(s.getId(), mergedSession.getId()))) {
+                continue;
+            }
+            long t = sessionBillableTokens(s);
+            if (t > 0L) {
+                attempt1Tokens = Math.max(attempt1Tokens, t);
+            }
+        }
+        if (attempt1Tokens <= 0L) {
+            return 0.0;
+        }
+        return (double) (attempt2Tokens - attempt1Tokens);
+    }
+
+    private static long sessionBillableTokens(JulesSessionEntity session) {
+        if (session == null) {
+            return 0L;
+        }
+        long p = session.getPromptTokens() != null ? session.getPromptTokens() : 0L;
+        long c = session.getCompletionTokens() != null ? session.getCompletionTokens() : 0L;
+        return Math.max(0L, p + c);
+    }
+
+    private static String compactCapsuleClause(String text, int maxChars) {
+        if (text == null || text.isBlank()) {
+            return "unspecified";
+        }
+        String clean = text.replaceAll("[\\r\\n]+", " ").replaceAll("\\s{2,}", " ").trim();
+        if (clean.length() <= maxChars) {
+            return clean;
+        }
+        return clean.substring(0, Math.max(12, maxChars - 3)).trim() + "...";
+    }
+
+    private static String normalizeCapsuleKey(String text) {
+        if (text == null) {
+            return "";
+        }
+        return text.toLowerCase(Locale.ROOT).replaceAll("[^a-zа-я0-9]+", " ").trim();
+    }
+
+    private static double clampUnit(double value) {
+        return Math.max(0.0, Math.min(1.0, Math.round(value * 1000.0) / 1000.0));
     }
 }

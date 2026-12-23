@@ -167,6 +167,13 @@ public class AutoMergeService {
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.kaizen.service.KaizenService kaizenService;
+
+    public void setKaizenService(com.eneik.production.kaizen.service.KaizenService kaizenService) {
+        this.kaizenService = kaizenService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private OpsAuditorService opsAuditorService;
 
     public void setOpsAuditorService(OpsAuditorService opsAuditorService) {
@@ -1734,6 +1741,21 @@ public class AutoMergeService {
                             claimService.releaseTerminalClaim(taskId);
                         });
                         log.info("AutoMergeService: Marked task {} as DONE because its PR was merged", taskId);
+
+                        // Pass 6.4 (ReasoningBank + GEPA): distill contrastive capsule ONLY when Attempt #2+
+                        // after judge_refuted reaches real MERGED, then re-evaluate active capsules on Pareto front.
+                        if (kaizenService != null) {
+                            try {
+                                List<com.eneik.production.models.persistence.JulesSessionEntity> taskSessions =
+                                        julesSessionRepository.findByTaskId(taskId);
+                                kaizenService.recordContrastiveCapsuleFromMergedRecovery(task, review, session, taskSessions);
+                                UUID projId = task.getProject() != null ? task.getProject().getId() : null;
+                                kaizenService.evaluateActiveCapsulesOnParetoFront(projId);
+                            } catch (Exception e) {
+                                log.warn("AutoMergeService: Kaizen contrastive capsule hook failed for task {}: {}",
+                                        taskId, e.getMessage());
+                            }
+                        }
 
                         classifyAndHandleBranch(review, mergedPrTarget, task, session);
 

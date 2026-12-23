@@ -61,6 +61,19 @@ public class KaizenController {
         return ResponseEntity.ok(kaizenService.getPolicyAdjustments(projectId));
     }
 
+    @GetMapping("/capsules")
+    public ResponseEntity<List<com.eneik.production.kaizen.model.KaizenExperienceCapsuleEntity>> getExperienceCapsules(
+            @RequestParam(name = "projectId", required = false) java.util.UUID projectId,
+            @RequestParam(name = "stackTag", required = false) String stackTag) {
+        return ResponseEntity.ok(kaizenService.getExperienceCapsules(projectId, stackTag));
+    }
+
+    @PostMapping("/capsules/evaluate")
+    public ResponseEntity<KaizenService.ParetoEvaluationSummary> evaluateExperienceCapsules(
+            @RequestParam(name = "projectId", required = false) java.util.UUID projectId) {
+        return ResponseEntity.ok(kaizenService.evaluateActiveCapsulesOnParetoFront(projectId));
+    }
+
     @PostMapping("/scan")
     public ResponseEntity<Map<String, Object>> scanOpportunities(@RequestParam(name = "projectId", required = false) java.util.UUID projectId) {
         List<KaizenProposal> scanned = kaizenService.scanForOpportunities(projectId);

@@ -90,6 +90,12 @@ class GateOrchestratorIntegrationTest {
     @Autowired
     private PrReviewRepository prReviewRepository;
 
+    @Autowired
+    private com.eneik.production.kaizen.service.KaizenService kaizenService;
+
+    @Autowired
+    private com.eneik.production.kaizen.repository.KaizenExperienceCapsuleRepository kaizenExperienceCapsuleRepository;
+
     // 2026-08-02 (Charter Pattern #12): BackendContractGate no longer reads a self-reported
     // payload.changedFiles list - it resolves the task's real implementer session and fetches the real
     // PR diff via GitHubPullRequestService. Mocked here (real GitHub calls are disabled in the test
@@ -354,6 +360,70 @@ class GateOrchestratorIntegrationTest {
         assertThat(StreamSupport.stream(stages.spliterator(), false).map(JsonNode::asText).toList())
                 .containsExactlyInAnyOrderElementsOf(
                         java.util.Arrays.stream(GateStage.values()).map(Enum::name).toList());
+    }
+
+    @Test
+    void flywayV152PersistsContrastiveExperienceCapsulesAndEnforcesParetoAutoRevertInH2() {
+        TaskEntity attempt2Task = createTask("BARCAN-TAG-02", basePayload());
+        ObjectNode payload = (ObjectNode) attempt2Task.getPayload();
+        payload.put("attempt_number", 2);
+        payload.put("recovery_attempts", 1);
+        payload.put("judge_refutations", 1);
+        payload.put("last_judge_refutation", "Contract drift: POST /measurements returned HTTP 500 on invalid JSON");
+        attempt2Task.setPayload(payload);
+        attempt2Task.setRetryCount(1);
+        attempt2Task.setFileScope("[\"app/server.py\",\"tests/test_server.py\"]");
+        attempt2Task.setStatus(TaskStatus.done);
+        attempt2Task = taskRepository.saveAndFlush(attempt2Task);
+
+        PrReviewEntity mergedReview = new PrReviewEntity();
+        mergedReview.setPrUrl("https://github.com/eneikdru/pass64-h2/pull/42");
+        mergedReview.setPrNumber(42);
+        mergedReview.setMerged(true);
+        mergedReview.setDiffSummary("Validated JSON payload in app/server.py and added 400 test");
+
+        var recorded = kaizenService.recordContrastiveCapsuleFromMergedRecovery(
+                attempt2Task, mergedReview, null, List.of());
+        assertThat(recorded).isPresent();
+        var capsule = kaizenExperienceCapsuleRepository.findById(recorded.get().getId()).orElseThrow();
+        assertThat(capsule.getStatus()).isEqualTo(
+                com.eneik.production.kaizen.model.KaizenExperienceCapsuleEntity.STATUS_ACTIVE);
+        assertThat(capsule.getDefectCode()).isEqualTo("D003");
+        assertThat(capsule.getStackTag()).isEqualTo("python");
+
+        // Verify top-2 retrieval (<= 180 tokens) directly from H2 V152 table
+        var bundle = kaizenService.selectTopCapsulesForTask(
+                attempt2Task.getProject().getId(), "python", List.of("D003"));
+        assertThat(bundle.capsuleIds()).containsExactly(capsule.getId());
+        assertThat(bundle.estimatedTokens()).isLessThanOrEqualTo(
+                com.eneik.production.kaizen.service.KaizenService.MAX_INJECTED_CAPSULE_TOKENS);
+
+        // Set high baseline FPY=0.95 and create 3 failed follow-up tasks -> Pareto regression -> auto REVERTED in H2
+        capsule.setBaselineFpy(0.95);
+        capsule.setBaselineTokensPerMerged(80_000.0);
+        kaizenExperienceCapsuleRepository.saveAndFlush(capsule);
+
+        RoleEntity role = roleRepository.findById("BARCAN-TAG-02").orElseThrow();
+        for (int i = 0; i < 3; i++) {
+            TaskEntity follow = new TaskEntity();
+            follow.setProject(attempt2Task.getProject());
+            follow.setRole(role);
+            follow.setDescription("Follow-up task " + i);
+            ObjectNode fp = basePayload();
+            fp.set("kaizen_capsule_ids", objectMapper.createArrayNode().add(capsule.getId().toString()));
+            follow.setPayload(fp);
+            follow.setStatus(TaskStatus.failed);
+            taskRepository.saveAndFlush(follow);
+        }
+
+        var eval = kaizenService.evaluateActiveCapsulesOnParetoFront(attempt2Task.getProject().getId());
+        assertThat(eval.revertedCount()).isEqualTo(1);
+
+        var reloaded = kaizenExperienceCapsuleRepository.findById(capsule.getId()).orElseThrow();
+        assertThat(reloaded.getStatus()).isEqualTo(
+                com.eneik.production.kaizen.model.KaizenExperienceCapsuleEntity.STATUS_REVERTED);
+        assertThat(kaizenService.selectTopCapsulesForTask(
+                attempt2Task.getProject().getId(), "python", List.of("D003")).capsuleIds()).isEmpty();
     }
 
     private TaskEntity createTask(String roleTag, ObjectNode payload) {

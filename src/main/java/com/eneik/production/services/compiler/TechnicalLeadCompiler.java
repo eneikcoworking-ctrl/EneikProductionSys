@@ -339,6 +339,14 @@ public class TechnicalLeadCompiler {
         }
     }
 
+    static String detectStackTagForProject(ProjectEntity project,
+                                           java.util.Collection<String> fileScopePaths,
+                                           String taskDescription) {
+        String joinedPaths = fileScopePaths != null ? String.join(" ", fileScopePaths) : "";
+        return com.eneik.production.kaizen.service.KaizenService.detectStackTag(
+                project, joinedPaths, "", taskDescription);
+    }
+
     private final WishlistRepository wishlistRepository;
     private final TaskRepository taskRepository;
     private final ProjectRepository projectRepository;
@@ -360,6 +368,13 @@ public class TechnicalLeadCompiler {
 
     public void setBarcanPatternEngine(com.eneik.production.services.philosophy.BarcanMarcusPatternEngine barcanPatternEngine) {
         this.barcanPatternEngine = barcanPatternEngine;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.eneik.production.kaizen.service.KaizenService kaizenService;
+
+    public void setKaizenService(com.eneik.production.kaizen.service.KaizenService kaizenService) {
+        this.kaizenService = kaizenService;
     }
 
     private static final String TECH_LEAD_ROLE_TAG = "BARCAN-TAG-09";
@@ -806,6 +821,22 @@ public class TechnicalLeadCompiler {
                 if (oneHop.skeletonBlock() != null && !oneHop.skeletonBlock().isBlank()) {
                     task.setDescription(task.getDescription() + "\n\n" + oneHop.skeletonBlock());
                 }
+            }
+        }
+        // Pass 6.4 (ReasoningBank + GEPA, 0-tok): Inject at most top-2 verified contrastive capsules (<= 180 tok)
+        if (!fileScopeResult.namespaceRefusal() && kaizenService != null) {
+            String stackTag = detectStackTagForProject(project, fileScopeResult.finalPaths(), task.getDescription());
+            java.util.List<String> inferredDefects = barcanGuardrails != null && barcanGuardrails.inferredDefects() != null
+                    ? barcanGuardrails.inferredDefects()
+                    : java.util.List.of();
+            com.eneik.production.kaizen.service.KaizenService.CapsulePromptBundle capsuleBundle =
+                    kaizenService.selectTopCapsulesForTask(project.getId(), stackTag, inferredDefects);
+            if (capsuleBundle != null && !capsuleBundle.capsuleIds().isEmpty() && !capsuleBundle.formattedBlock().isBlank()) {
+                task.setDescription(task.getDescription() + "\n\n" + capsuleBundle.formattedBlock());
+                payload.set("kaizen_capsule_ids", objectMapper.valueToTree(
+                        capsuleBundle.capsuleIds().stream().map(UUID::toString).toList()));
+                payload.put("kaizen_capsule_tokens", capsuleBundle.estimatedTokens());
+                payload.put("kaizen_stack_tag", stackTag);
             }
         }
         if (fileScopeResult.namespaceRefusal()) {
